@@ -92,8 +92,8 @@ fn listen_fds(pid: Option<&str>, fds: Option<&str>, me: u32) -> Result<Vec<RawFd
     }
     let n: RawFd = fds
         .and_then(|n| n.parse().ok())
-        .filter(|&n| n >= 0)
-        .context("LISTEN_FDS is not a count")?;
+        .filter(|n| (0..=1024).contains(n))
+        .context("LISTEN_FDS is not a count from 0 to 1024")?;
     // sd_listen_fds(3): the first passed fd is always 3.
     Ok((3..3 + n).collect())
 }
@@ -162,6 +162,27 @@ fn role(fd: RawFd, cfg: &HoneypotConfig) -> Result<&'static str> {
     })
 }
 
+/// The passed sockets by role: tcp, which must be there, then dns-tcp
+/// and dns-udp if passed. One of each at most.
+fn roles(fds: &[RawFd], cfg: &HoneypotConfig) -> Result<(RawFd, Option<RawFd>, Option<RawFd>)> {
+    let mut by_role: Vec<(&str, RawFd)> = Vec::new();
+    for &fd in fds {
+        let r = role(fd, cfg)?;
+        if by_role.iter().any(|&(n, _)| n == r) {
+            bail!("two {r} sockets from systemd; check aegis-honeypot.socket");
+        }
+        by_role.push((r, fd));
+    }
+    let fd = |r: &str| by_role.iter().find(|&&(n, _)| n == r).map(|&(_, fd)| fd);
+    let tcp = fd("tcp").with_context(|| {
+        format!(
+            "systemd passed no listener on tcp_port {}; check aegis-honeypot.socket",
+            cfg.tcp_port
+        )
+    })?;
+    Ok((tcp, fd("dns-tcp"), fd("dns-udp")))
+}
+
 /// systemd's StateDirectory, the first one when it lists several. The
 /// CA lives here and the spool beneath it: aegisd walks only the spool.
 fn state(dirs: Option<&str>) -> PathBuf {
@@ -205,27 +226,14 @@ fn run() -> Result<()> {
             format!("{CONFIG} (aegisd writes it when quarantine.network = \"honeypot\")")
         })?;
     let env = |k| std::env::var(k).ok();
-    let mut by_role: Vec<(&str, RawFd)> = Vec::new();
-    for fd in listen_fds(
-        env("LISTEN_PID").as_deref(),
-        env("LISTEN_FDS").as_deref(),
-        std::process::id(),
-    )? {
-        let r = role(fd, &cfg)?;
-        if by_role.iter().any(|&(n, _)| n == r) {
-            bail!("two {r} sockets from systemd; check aegis-honeypot.socket");
-        }
-        by_role.push((r, fd));
-    }
-    let fd = |r: &str| by_role.iter().find(|&&(n, _)| n == r).map(|&(_, fd)| fd);
-    let tcp = fd("tcp").with_context(|| {
-        format!(
-            "systemd passed no listener on tcp_port {}; check aegis-honeypot.socket",
-            cfg.tcp_port
-        )
-    })?;
-    let dns = fd("dns-tcp");
-    let dns_udp = fd("dns-udp");
+    let (tcp, dns, dns_udp) = roles(
+        &listen_fds(
+            env("LISTEN_PID").as_deref(),
+            env("LISTEN_FDS").as_deref(),
+            std::process::id(),
+        )?,
+        &cfg,
+    )?;
     if let Some(d) = dns_udp {
         udp::pktinfo(d).context("dns-udp: IP_PKTINFO")?;
     }
@@ -470,6 +478,8 @@ mod tests {
             (Some("42"), None),
             (Some("42"), Some("x")),
             (Some("42"), Some("-1")),
+            (Some("42"), Some("1025")),
+            (Some("42"), Some("2147483647")),
         ] {
             assert!(listen_fds(pid, n, 42).is_err(), "{pid:?} {n:?}");
         }
@@ -505,5 +515,30 @@ mod tests {
         let conn = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
         let c = cfg(conn.local_addr().unwrap().port(), 2);
         assert!(role(conn.as_raw_fd(), &c).is_err());
+    }
+
+    #[test]
+    fn sockets_need_one_tcp_listener_and_no_role_twice() {
+        use std::os::fd::AsRawFd;
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let c = HoneypotConfig {
+            tcp_port: tcp.local_addr().unwrap().port(),
+            dns_port: udp.local_addr().unwrap().port(),
+            ..HoneypotConfig::default()
+        };
+        let (t, u) = (tcp.as_raw_fd(), udp.as_raw_fd());
+        assert_eq!(roles(&[t, u], &c).unwrap(), (t, None, Some(u)));
+        assert_eq!(roles(&[t], &c).unwrap(), (t, None, None));
+        // No tcp listener: nothing to serve redirected connections on.
+        let e = format!("{:#}", roles(&[u], &c).unwrap_err());
+        assert!(e.contains("no listener on tcp_port"), "{e}");
+        let e = format!("{:#}", roles(&[], &c).unwrap_err());
+        assert!(e.contains("no listener on tcp_port"), "{e}");
+        // The same role twice: a unit that isn't ours.
+        let e = format!("{:#}", roles(&[t, u, u], &c).unwrap_err());
+        assert!(e.contains("two dns-udp sockets"), "{e}");
+        let e = format!("{:#}", roles(&[t, t], &c).unwrap_err());
+        assert!(e.contains("two tcp sockets"), "{e}");
     }
 }
