@@ -113,6 +113,9 @@ pub struct Holds {
     /// open. None in tests.
     devs: Option<Array<MapData, u32>>,
     dev_errors: Arc<AtomicU64>,
+    /// Times `refresh_devs` ran, for tests.
+    #[cfg(test)]
+    pub refreshes: usize,
 }
 
 /// Character drivers, by their /proc/devices name, and misc devices, by
@@ -153,12 +156,45 @@ pub fn hold_devs(devices: &str, misc: &str) -> Vec<u32> {
     out
 }
 
+/// The writes, in order, that take `HOLD_DEVS` from `old` to hold the
+/// set `new` (at most `HOLD_DEVS` entries) without ever dropping an
+/// entry that is in both: those slots are left alone, new values go
+/// into empty slots first, then into slots of removed values, and the
+/// removed left over are cleared last.
+fn slot_writes(old: &[u32; aegis_common::HOLD_DEVS], new: &[u32]) -> Vec<(usize, u32)> {
+    let mut adds: Vec<u32> = new
+        .iter()
+        .copied()
+        .filter(|d| *d != 0 && !old.contains(d))
+        .collect();
+    adds.dedup();
+    let removed: Vec<usize> = (0..old.len())
+        .filter(|&i| old[i] != 0 && !new.contains(&old[i]))
+        .collect();
+    let free = (0..old.len()).filter(|&i| old[i] == 0);
+    let mut slots = free.chain(removed.iter().copied());
+    let mut out: Vec<(usize, u32)> = adds
+        .into_iter()
+        .zip(&mut slots)
+        .map(|(d, i)| (i, d))
+        .collect();
+    // What's still due for a removed value's slot: cleared.
+    out.extend(slots.filter(|i| removed.contains(i)).map(|i| (i, 0)));
+    out
+}
+
 impl Holds {
-    /// Rewrites `HOLD_DEVS` from /proc. A failure is logged and counted,
-    /// and the devices with fixed numbers stay refused whatever is in
-    /// the map. Run at start and before each hold, so a driver loaded
-    /// since is in the map before the next tree is held.
-    fn refresh_devs(&mut self) {
+    /// Rewrites `HOLD_DEVS` from /proc, keeping every entry still there
+    /// in place (`slot_writes`). A failure is logged and counted, and
+    /// the devices with fixed numbers stay refused whatever is in the
+    /// map. Run at start and once per quarantine before its first hold,
+    /// so a driver loaded since is in the map before the next tree is
+    /// held.
+    pub fn refresh_devs(&mut self) {
+        #[cfg(test)]
+        {
+            self.refreshes += 1;
+        }
         let Some(m) = &mut self.devs else {
             return;
         };
@@ -171,9 +207,12 @@ impl Holds {
                 devs.len(),
                 aegis_common::HOLD_DEVS
             );
-            for i in 0..aegis_common::HOLD_DEVS {
-                m.set(i as u32, devs.get(i).copied().unwrap_or(0), 0)
-                    .context("writing HOLD_DEVS")?;
+            let mut old = [0u32; aegis_common::HOLD_DEVS];
+            for (i, o) in old.iter_mut().enumerate() {
+                *o = m.get(&(i as u32), 0).context("reading HOLD_DEVS")?;
+            }
+            for (i, d) in slot_writes(&old, &devs) {
+                m.set(i as u32, d, 0).context("writing HOLD_DEVS")?;
             }
             Ok(())
         })();
@@ -247,7 +286,6 @@ impl Holds {
         {
             return Ok(());
         }
-        self.refresh_devs();
         let h = Hold {
             start_time_ns: k.start_time_ns,
             net_cgroup: 0,
@@ -557,6 +595,8 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
             ebpf.take_map("HOLD_DEVS").context("no HOLD_DEVS map")?,
         )?),
         dev_errors: hold_dev_errors.clone(),
+        #[cfg(test)]
+        refreshes: 0,
     };
     holds.refresh_devs();
     let ports = Array::try_from(ebpf.take_map("GUARD_PORTS").context("no GUARD_PORTS map")?)?;
@@ -633,6 +673,55 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refresh_never_drops_an_entry_that_stays() {
+        const N: usize = aegis_common::HOLD_DEVS;
+        let arr = |v: &[u32]| {
+            let mut a = [0u32; N];
+            a[..v.len()].copy_from_slice(v);
+            a
+        };
+        let full: Vec<u32> = (100..100 + N as u32).collect();
+        for (old, new) in [
+            // A lower major loads: 240 must not push 241 out of slot 0.
+            (arr(&[241]), vec![240, 241]),
+            (arr(&[241, 242, 509]), vec![10 << 20 | 60, 240, 242, 509]),
+            (arr(&[241, 242]), vec![242]),
+            (arr(&[241, 0, 242]), vec![243, 242, 244]),
+            (arr(&[]), vec![241]),
+            (arr(&[241]), vec![]),
+            // Full, one swapped: the new value takes the removed slot.
+            (arr(&full), [&full[1..], &[999]].concat()),
+        ] {
+            let mut map = old;
+            let keep: Vec<u32> = old
+                .iter()
+                .copied()
+                .filter(|d| *d != 0 && new.contains(d))
+                .collect();
+            for (i, d) in slot_writes(&old, &new) {
+                map[i] = d;
+                for k in &keep {
+                    assert!(
+                        map.contains(k),
+                        "{old:?} -> {new:?}: {k} gone after slot {i}"
+                    );
+                }
+            }
+            let mut got: Vec<u32> = map.iter().copied().filter(|d| *d != 0).collect();
+            let mut want = new.clone();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "{old:?} -> {new:?}");
+            // Kept entries never move.
+            for (i, d) in old.iter().enumerate() {
+                if keep.contains(d) {
+                    assert_eq!(map[i], *d);
+                }
+            }
+        }
+    }
 
     #[test]
     fn hold_devs_are_the_listed_drivers_numbers_only() {

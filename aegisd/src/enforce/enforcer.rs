@@ -674,6 +674,9 @@ impl Enforcer {
         let watched = self.observing.get(id).map(|o| o.cgroup_id);
 
         let (mut held, mut errs) = (Vec::new(), Vec::new());
+        // Once per job, before its first hold: a device driver loaded
+        // since the last is refused to this tree too.
+        self.holds.refresh_devs();
         for k in pids {
             match self.holds.hold(*k) {
                 Ok(()) => {
@@ -3938,6 +3941,15 @@ mod tests {
 
     fn unreadable(_: u16, _: u16) -> std::io::Result<Option<u32>> {
         Err(std::io::Error::other("no /proc"))
+    }
+
+    #[test]
+    fn a_quarantine_reads_the_device_list_once_before_its_holds() {
+        let mut f = hp("hp-refresh", ok);
+        f.e.children = |_| Vec::new();
+        observe(&mut f, &[10, 11, 12]);
+        assert_eq!(f.e.holds.held(), 3);
+        assert_eq!(f.e.holds.refreshes, 1);
     }
 
     #[test]
