@@ -72,9 +72,15 @@ enum Cmd {
     Beacon {
         #[command(flatten)]
         stay: Stay,
-        /// Then fork until the scope's pids.max refuses.
+        /// Then fork until the scope's pids.max refuses. The children
+        /// wait until a release lets each write a file under
+        /// /run/aegis-beacon-kids, then exit.
         #[arg(long)]
         fork_bomb: bool,
+        /// Last, send a DNS query to TEST-NET-1 once a second for this
+        /// many seconds, counting the sends refused.
+        #[arg(long, default_value_t = 0)]
+        linger: u64,
     },
     /// Re-exec target for memfd-exec: exits 0, does nothing. Hidden.
     #[command(hide = true, name = "__noop")]
@@ -92,6 +98,8 @@ enum Cmd {
         old_socket: i32,
         #[arg(long)]
         fork_bomb: bool,
+        #[arg(long, default_value_t = 0)]
+        linger: u64,
     },
 }
 
@@ -144,15 +152,20 @@ fn main() {
             }
             Err(c) => c,
         },
-        Cmd::Beacon { stay, fork_bomb } => match stay.announce() {
-            Ok(()) => linux::beacon(stay.stay, fork_bomb),
+        Cmd::Beacon {
+            stay,
+            fork_bomb,
+            linger,
+        } => match stay.announce() {
+            Ok(()) => linux::beacon(stay.stay, fork_bomb, linger),
             Err(c) => c,
         },
         Cmd::BeaconSteps {
             stay,
             old_socket,
             fork_bomb,
-        } => beacon::run(stay.stay, old_socket, fork_bomb),
+            linger,
+        } => beacon::run(stay.stay, old_socket, fork_bomb, linger),
         Cmd::PortScan { target } => linux::port_scan(&target),
         Cmd::Chain { stay, cmd } => match stay.announce() {
             Ok(()) => {
@@ -347,14 +360,22 @@ mod linux {
 
     /// Opens a TCP socket that survives the exec, then becomes
     /// `__beacon` through a memfd exec, which quarantines it.
-    pub fn beacon(stay: u64, fork_bomb: bool) -> i32 {
+    pub fn beacon(stay: u64, fork_bomb: bool, linger: u64) -> i32 {
         // SAFETY: plain socket(2); no CLOEXEC, so the new image keeps it.
         let old = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
         if old < 0 {
             return warn("socket");
         }
-        let (stay, old) = (stay.to_string(), old.to_string());
-        let mut args = vec!["__beacon", "--stay", &stay, "--old-socket", &old];
+        let (stay, old, linger) = (stay.to_string(), old.to_string(), linger.to_string());
+        let mut args = vec![
+            "__beacon",
+            "--stay",
+            &stay,
+            "--old-socket",
+            &old,
+            "--linger",
+            &linger,
+        ];
         if fork_bomb {
             args.push("--fork-bomb");
         }

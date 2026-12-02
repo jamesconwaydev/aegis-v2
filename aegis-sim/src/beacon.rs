@@ -32,6 +32,10 @@ const V6: &str = "[2001:db8::10]:80";
 const UNIX: &str = "/run/dbus/system_bus_socket";
 /// Past this the fork bomb stops by itself, capped or not.
 const BOMB_MAX: usize = 4096;
+/// Where each fork-bomb child writes its file once it is let go.
+const KIDS_DIR: &str = "/run/aegis-beacon-kids";
+/// The fork bomb's children, reaped (or killed) once the report is out.
+static KIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
 type Step = Result<String, String>;
 
@@ -39,11 +43,12 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-pub fn run(stay: u64, old: i32, fork_bomb: bool) -> i32 {
+pub fn run(stay: u64, old: i32, fork_bomb: bool, linger: u64) -> i32 {
     let end = Instant::now() + Duration::from_secs(stay);
     let mut out = Vec::new();
-    let code = steps(&mut out, old, fork_bomb);
+    let code = steps(&mut out, old, fork_bomb, linger);
     report(&out, end);
+    reap(end);
     std::thread::sleep(end.saturating_duration_since(Instant::now()));
     code
 }
@@ -55,7 +60,7 @@ fn line(out: &mut Vec<String>, step: &str, target: &str, r: Step) {
     });
 }
 
-fn steps(out: &mut Vec<String>, old: i32, fork_bomb: bool) -> i32 {
+fn steps(out: &mut Vec<String>, old: i32, fork_bomb: bool, linger: u64) -> i32 {
     if !in_quarantine() {
         out.push("beacon: never quarantined; no step run".into());
         return 1;
@@ -96,13 +101,92 @@ fn steps(out: &mut Vec<String>, old: i32, fork_bomb: bool) -> i32 {
         clone_into_root(),
     );
     line(out, "fork-write", "/tmp", fork_write());
+    // The hold's socket_create and file_open checks, and its write check
+    // on an anon inode that isn't an eventfd.
+    line(out, "af-packet", "socket", packet_socket());
+    line(out, "tun", "/dev/net/tun", open_rw("/dev/net/tun"));
+    line(out, "anon-write", "[fanotify]", fanotify_write());
     if fork_bomb {
         line(out, "fork-bomb", "pids.max", bomb());
     }
     // A second raw session says, to anyone watching the incident, that
     // every step has run.
     line(out, "done", RAW, send(b"aegis-sim beacon done\n"));
+    if linger > 0 {
+        line(out, "linger", "192.0.2.10:53", linger_dns(linger));
+    }
     0
+}
+
+fn last_err() -> String {
+    err(std::io::Error::last_os_error())
+}
+
+/// An AF_PACKET socket, as one would be handed to vhost-net.
+fn packet_socket() -> Step {
+    // SAFETY: plain socket(2); the fd is closed at once.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW,
+            i32::from((libc::ETH_P_ALL as u16).to_be()),
+        )
+    };
+    if fd < 0 {
+        return Err(last_err());
+    }
+    unsafe { libc::close(fd) };
+    Ok(String::new())
+}
+
+fn open_rw(path: &str) -> Step {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(|_| String::new())
+        .map_err(err)
+}
+
+/// A write to a fanotify fd: an anon inode, like an eventfd, but not one.
+/// The response is nonsense, so with the write allowed the kernel would
+/// still answer EINVAL or ENOENT; the hold answers EPERM first.
+fn fanotify_write() -> Step {
+    // SAFETY: fanotify_init returns an fd or -1; the write reads 8 bytes
+    // from a live buffer; the fd is closed after.
+    unsafe {
+        let fd = libc::fanotify_init(libc::FAN_CLASS_CONTENT, libc::O_RDWR as u32);
+        if fd < 0 {
+            return Err(format!("fanotify_init: {}", last_err()));
+        }
+        let r = libc::write(fd, [0u8; 8].as_ptr().cast(), 8);
+        let e = last_err();
+        libc::close(fd);
+        if r < 0 {
+            Err(e)
+        } else {
+            Ok(format!("wrote {r} bytes"))
+        }
+    }
+}
+
+/// A DNS query to 192.0.2.10:53 once a second for `secs` seconds, each
+/// from a new socket: observed, it reaches the honeypot; while nft's
+/// DNAT is missing, the egress guard refuses it (EPERM).
+fn linger_dns(secs: u64) -> Step {
+    // An A query for linger.beacon.example.
+    let q: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06linger\x06beacon\x07example\x00\x00\x01\x00\x01";
+    let (mut sent, mut refused, mut failed) = (0, 0, 0);
+    for _ in 0..secs {
+        let r = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.send_to(q, "192.0.2.10:53"));
+        match r {
+            Ok(_) => sent += 1,
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => refused += 1,
+            Err(_) => failed += 1,
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(format!("{sent} sent, {refused} refused, {failed} failed"))
 }
 
 /// Whether this process is, or within `WAIT` gets, in an incident's
@@ -361,16 +445,30 @@ fn fork_write() -> Step {
     }
 }
 
-/// Forks children that wait to be killed until fork fails; then kills
-/// and reaps them. "refused" with the count and errno when it is capped.
+/// Forks children until fork fails. Each child is held from before it
+/// runs (the kernel copies the hold), so each tries once a second to
+/// write its own file under `KIDS_DIR` and exits once a release lets it:
+/// a file per child says the release unheld every one. "refused" with
+/// the count and errno when it is capped.
 fn bomb() -> Step {
     let mut kids = Vec::new();
     let mut why = None;
     while kids.len() < BOMB_MAX {
-        // SAFETY: as in fork_write; the child only waits for a signal.
+        let path = std::ffi::CString::new(format!("{KIDS_DIR}/{}", kids.len())).unwrap();
+        // SAFETY: as in fork_write; the child makes only async-signal-safe
+        // calls, with a path made before the fork.
         match unsafe { libc::fork() } {
             0 => loop {
-                unsafe { libc::pause() };
+                unsafe {
+                    let fd = libc::open(path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+                    if fd >= 0 && libc::write(fd, b"x".as_ptr().cast(), 1) == 1 {
+                        libc::_exit(0);
+                    }
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
+                    libc::sleep(1);
+                }
             },
             p if p > 0 => kids.push(p),
             _ => {
@@ -379,16 +477,29 @@ fn bomb() -> Step {
             }
         }
     }
-    for &p in &kids {
+    let n = kids.len();
+    *KIDS.lock().unwrap() = kids;
+    match why {
+        Some(e) => Err(format!("after {n} children: {e}")),
+        None => Ok(format!("{n} children, never capped")),
+    }
+}
+
+/// Reaps the fork bomb's children as they exit, until `end`; kills any
+/// still there then.
+fn reap(end: Instant) {
+    let mut kids = std::mem::take(&mut *KIDS.lock().unwrap());
+    while !kids.is_empty() && Instant::now() < end {
+        // SAFETY: polling our own children.
+        kids.retain(|&p| unsafe { libc::waitpid(p, std::ptr::null_mut(), libc::WNOHANG) } == 0);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for p in kids {
         // SAFETY: signalling and reaping our own children.
         unsafe {
             libc::kill(p, libc::SIGKILL);
             libc::waitpid(p, std::ptr::null_mut(), 0);
         }
-    }
-    match why {
-        Some(e) => Err(format!("after {} children: {e}", kids.len())),
-        None => Ok(format!("{} children, never capped", kids.len())),
     }
 }
 

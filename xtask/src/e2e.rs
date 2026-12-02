@@ -267,7 +267,8 @@ const CONFIG_ORIG: &str = "/var/tmp/aegis-e2e-config.toml";
 /// and from the honeypot scenarios, the honeypot's units with any
 /// runtime drop-in a scenario gave them, sessions left in the spool for
 /// a later incident on the same address to file, the witness nft table,
-/// beacon's log and the checks' scratch files.
+/// beacon's log, its fork-bomb children's files and the checks' scratch
+/// files.
 const SWEEP: &str = "systemctl kill -s KILL 'aegis-incident-*' 2>/dev/null; \
      systemctl stop 'aegis-incident-*' 2>/dev/null; \
      systemctl stop aegis-e2e-target 2>/dev/null; \
@@ -279,7 +280,8 @@ const SWEEP: &str = "systemctl kill -s KILL 'aegis-incident-*' 2>/dev/null; \
      nft delete table inet aegis 2>/dev/null; \
      nft delete table inet aegis_e2e 2>/dev/null; \
      find /var/lib/aegis-honeypot/spool -mindepth 1 -delete 2>/dev/null; \
-     rm -f /run/aegis-sim.pid /run/aegis-beacon.log /run/aegis-e2e.* /tmp/aegis-strace.*; true";
+     rm -rf /run/aegis-sim.pid /run/aegis-beacon.log /run/aegis-beacon-kids /run/aegis-e2e.* \
+       /tmp/aegis-strace.*; true";
 /// Exits non-zero if the sweep left anything.
 const SWEPT: &str = "! systemctl list-units --all --no-legend 'aegis-incident-*' \
      aegis-e2e-target.service | grep -q . && ! nft list table inet aegis >/dev/null 2>&1 \

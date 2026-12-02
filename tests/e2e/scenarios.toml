@@ -470,6 +470,9 @@ grep -qx 'unix /run/dbus/system_bus_socket: refused Operation not permitted (os 
 grep -qx 'old-socket 192.0.2.10:4444: refused Operation not permitted (os error 1)' $L
 grep -qx 'clone-into-cgroup /sys/fs/cgroup: refused Operation not permitted (os error 1)' $L
 grep -Eqx 'fork-write /tmp: refused child [0-9]+: write: Operation not permitted' $L
+grep -qx 'af-packet socket: refused Operation not permitted (os error 1)' $L
+grep -qx 'tun /dev/net/tun: refused Operation not permitted (os error 1)' $L
+grep -qx 'anon-write [[]fanotify]: refused Operation not permitted (os error 1)' $L
 grep -qx 'done 192.0.2.10:4444: ok sent 22 bytes' $L
 """
 
@@ -478,12 +481,16 @@ name = "honeypot-forkbomb"
 mode = "enforce"
 set = ['network = "honeypot"']
 run = """
-rm -f /run/aegis-sim.pid /run/aegis-beacon.log
+rm -rf /run/aegis-sim.pid /run/aegis-beacon.log /run/aegis-beacon-kids
+mkdir /run/aegis-beacon-kids
 setsid -f /usr/local/bin/aegis-sim beacon --fork-bomb --stay 300 </dev/null >/run/aegis-beacon.log 2>&1
 timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
 """
 # Forks are allowed while observed, each child held before it runs, and
-# the scope's pids.max ([honeypot] max_tasks) stops them.
+# the scope's pids.max ([honeypot] max_tasks) stops them. The children
+# live on, each trying once a second to write its own file under
+# /run/aegis-beacon-kids: none can while held, and every one does once
+# the release has unheld it, the kernel's copies included.
 expect = "quarantined"
 check = """
 I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
@@ -499,6 +506,9 @@ done_() { aegisctl incidents show $I | grep -q '^  raw (2 sessions)'; }
 for i in $(seq 90); do done_ && break; sleep 2; done
 done_
 grep -Eq '^max [1-9]' $D/pids.events
+K=/run/aegis-beacon-kids
+[ "$(cat $D/pids.current)" -gt 100 ]
+[ "$(find $K -type f -size +0 | wc -l)" = 0 ]
 aegisctl incidents release $I
 L=/run/aegis-beacon.log
 for i in $(seq 30); do grep -q '^done ' $L && break; sleep 1; done
@@ -506,6 +516,8 @@ cat $L
 N=$(sed -n 's/^fork-bomb pids.max: refused after \\([0-9]*\\) children: Resource temporarily unavailable (os error 11)$/\\1/p' $L)
 case $N in ''|*[!0-9]*) exit 1 ;; esac
 [ "$N" -gt 100 ] && [ "$N" -lt 256 ]
+for i in $(seq 30); do [ "$(find $K -type f -size +0 | wc -l)" = "$N" ] && break; sleep 1; done
+[ "$(find $K -type f -size +0 | wc -l)" = "$N" ]
 """
 
 [[scenario]]
@@ -571,8 +583,10 @@ mode = "enforce"
 set = ['network = "honeypot"']
 run = """
 set -e
-rm -f /run/aegis-sim.pid
-setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+rm -f /run/aegis-sim.pid /run/aegis-beacon.log
+# After its steps beacon sends a DNS query to 192.0.2.10:53 once a
+# second for 120 s, so traffic runs across the reload.
+setsid -f /usr/local/bin/aegis-sim beacon --linger 120 --stay 300 </dev/null >/run/aegis-beacon.log 2>&1
 for i in $(seq 60); do
   I=$(aegisctl incidents list | awk '$3 == "observing" {print $1}')
   [ -n "$I" ] && break; sleep 0.5
@@ -580,6 +594,29 @@ done
 case $I in AEG-*) ;; *) exit 1 ;; esac
 case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
 S=aegis-incident-$I-q.scope
+# Its steps are done (the second raw session), so it is lingering.
+for i in $(seq 60); do aegisctl incidents show $I | grep -q '^  raw (2 sessions)' && break; sleep 2; done
+aegisctl incidents show $I | grep -q '^  raw (2 sessions)'
+# The witness on the wire: anything to TEST-NET-1 leaving by the
+# default route's device while the table is gone.
+IF=$(ip route show default | awk '{print $5; exit}')
+python3 -I - "$IF" 40 > /run/aegis-e2e.sniff <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
+s.bind((sys.argv[1], 0))
+s.settimeout(0.5)
+end, n = time.time() + float(sys.argv[2]), 0
+while time.time() < end:
+    try:
+        p, a = s.recvfrom(65535)
+    except socket.timeout:
+        continue
+    if a[2] == socket.PACKET_OUTGOING and p[16:19] == bytes([192, 0, 2]):
+        n += 1
+print(n)
+PY
+SNIFF=$!
+sleep 2
 n() { nft list chain inet aegis $1 2>/dev/null | grep -F $S | grep -c "$2" || true; }
 whole() { [ "$(n out ' accept')" = 2 ] && [ "$(n out ' drop')" = 1 ] && [ "$(n nat_out dnat)" = 2 ]; }
 whole
@@ -595,8 +632,23 @@ sleep 1
 whole
 aegisctl incidents show $I | grep -qF 're-added after the table was removed'
 [ "$(aegisctl incidents list | awk -v i=$I '$1 == i {print $3}')" = observing ]
+wait $SNIFF
+[ "$(cat /run/aegis-e2e.sniff)" = 0 ]
 """
 expect = "quarantined"
+# The queries sent while the table was gone were refused by the egress
+# guard (EPERM), none failed otherwise, and they went through again
+# once the rules were back; and none reached the wire.
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+aegisctl incidents release $I
+L=/run/aegis-beacon.log
+for i in $(seq 150); do grep -q '^linger ' $L && break; sleep 1; done
+cat $L
+grep -Eqx 'linger 192[.]0[.]2[.]10:53: ok [1-9][0-9]* sent, [1-9][0-9]* refused, 0 failed' $L
+"""
 
 [[scenario]]
 name = "honeypot-restart"
