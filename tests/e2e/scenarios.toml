@@ -566,6 +566,34 @@ aegisctl incidents show $I | grep -q 'honeypot_close'
 """
 
 [[scenario]]
+name = "honeypot-kill-exited"
+mode = "enforce"
+set = ['network = "honeypot"']
+run = """
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# The tree is gone before the kill: systemd has unloaded its scope, so
+# there is nothing to freeze or signal, and the kill still ends it.
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+[ "$(aegisctl incidents list | awk -v i=$I '$1 == i {print $3}')" = observing ]
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+S=aegis-incident-$I-q.scope
+kill -9 $P
+timeout 10 sh -c "while kill -0 $P || systemctl is-active -q $S; do sleep 0.2; done" 2>/dev/null
+aegisctl incidents kill $I
+[ "$(aegisctl incidents list | awk -v i=$I '$1 == i {print $3}')" = killed ]
+nft list table inet aegis | grep -qF $S && exit 1
+aegisctl incidents show $I | grep -q 'honeypot_close'
+"""
+
+[[scenario]]
 name = "honeypot-expiry"
 mode = "enforce"
 set = ['network = "honeypot"', 'auto_expire_seconds = 30']
