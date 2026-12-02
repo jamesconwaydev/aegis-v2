@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-policy_module(aegis, 0.2.0)
+policy_module(aegis, 0.3.0)
 
 ########################################
 #
@@ -37,6 +37,26 @@ files_pid_file(aegis_var_run_t)
 
 type aegis_log_t;
 logging_log_file(aegis_log_t)
+
+# The honeypot (v0.3.0): the service, its CA and keys under
+# /var/lib/aegis-honeypot, the spool aegisd files sessions from, the
+# settings aegisd hands it in /run/aegis-honeypot, and its ports.
+type aegis_honeypot_t;
+type aegis_honeypot_exec_t;
+init_daemon_domain(aegis_honeypot_t, aegis_honeypot_exec_t)
+init_nnp_daemon_domain(aegis_honeypot_t)
+
+type aegis_honeypot_var_lib_t;
+files_type(aegis_honeypot_var_lib_t)
+
+type aegis_honeypot_spool_t;
+files_type(aegis_honeypot_spool_t)
+
+type aegis_honeypot_var_run_t;
+files_pid_file(aegis_honeypot_var_run_t)
+
+type aegis_honeypot_port_t;
+corenet_port(aegis_honeypot_port_t)
 
 ########################################
 #
@@ -133,3 +153,48 @@ tunable_policy(`aegisd_can_network_connect',`
 	sysnet_read_config(aegisd_t)
 	miscfiles_read_generic_certs(aegisd_t)
 ')
+
+# Honeypot mode: hand the honeypot its settings, then file what it
+# spooled. aegisd reads each session and unlinks it; it never writes
+# there.
+manage_files_pattern(aegisd_t, aegis_honeypot_var_run_t, aegis_honeypot_var_run_t)
+search_dirs_pattern(aegisd_t, aegis_honeypot_var_lib_t, aegis_honeypot_var_lib_t)
+read_files_pattern(aegisd_t, aegis_honeypot_spool_t, aegis_honeypot_spool_t)
+delete_files_pattern(aegisd_t, aegis_honeypot_spool_t, aegis_honeypot_spool_t)
+delete_dirs_pattern(aegisd_t, aegis_honeypot_spool_t, aegis_honeypot_spool_t)
+list_dirs_pattern(aegisd_t, aegis_honeypot_spool_t, aegis_honeypot_spool_t)
+
+########################################
+#
+# aegis-honeypot local policy
+#
+
+# systemd binds the sockets in this label, so the bind is checked
+# against this domain, on these ports only. The process itself may not
+# create, bind or connect a socket: it only serves the ones passed in,
+# so whatever a tree is fooled into, the honeypot reaches nothing.
+allow aegis_honeypot_t aegis_honeypot_port_t:{ tcp_socket udp_socket } name_bind;
+corenet_tcp_bind_generic_node(aegis_honeypot_t)
+corenet_udp_bind_generic_node(aegis_honeypot_t)
+allow aegis_honeypot_t self:tcp_socket { accept getattr getopt setopt read write shutdown ioctl };
+allow aegis_honeypot_t self:udp_socket { getattr getopt setopt read write ioctl };
+
+# Its settings, written by aegisd.
+files_search_pids(aegis_honeypot_t)
+read_files_pattern(aegis_honeypot_t, aegis_honeypot_var_run_t, aegis_honeypot_var_run_t)
+
+# The CA and SSH host keys, and the spool. Sessions are written to a
+# temp name, then hard linked into place so none is filed half done.
+files_search_var_lib(aegis_honeypot_t)
+manage_dirs_pattern(aegis_honeypot_t, aegis_honeypot_var_lib_t, aegis_honeypot_var_lib_t)
+manage_files_pattern(aegis_honeypot_t, aegis_honeypot_var_lib_t, aegis_honeypot_var_lib_t)
+manage_dirs_pattern(aegis_honeypot_t, aegis_honeypot_spool_t, aegis_honeypot_spool_t)
+manage_files_pattern(aegis_honeypot_t, aegis_honeypot_spool_t, aegis_honeypot_spool_t)
+filetrans_pattern(aegis_honeypot_t, aegis_honeypot_var_lib_t, aegis_honeypot_spool_t, dir, "spool")
+# Free space, checked before each session.
+fs_getattr_xattr_fs(aegis_honeypot_t)
+
+# The host name and kernel the fake shell reports.
+kernel_read_kernel_sysctls(aegis_honeypot_t)
+
+logging_send_syslog_msg(aegis_honeypot_t)

@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Started by aegis-honeypot.socket, which binds the ports and passes
+# them in: this service holds no capability and opens no socket of its
+# own.
+[Unit]
+Description=Aegis v2 honeypot
+Documentation=https://github.com/jamesconwaydev/aegis-v2
+Requires=aegis-honeypot.socket
+
+[Service]
+ExecStart=/usr/libexec/aegis-v2/aegis-honeypot
+Restart=on-failure
+RestartSec=5
+User=aegis-honeypot
+Group=aegis-honeypot
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+
+# The CA, SSH host keys and the session spool aegisd files from.
+StateDirectory=aegis-honeypot
+StateDirectoryMode=0750
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+# Sockets the service opens itself, which it never does: no way out.
+# The passed sockets answer under the socket unit's rules.
+IPAddressDeny=any
+IPAddressAllow=localhost
+# AF_UNIX for the journal.
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+# Worst case about 1283 fds: 512 TCP sessions at two each, 256 UDP, 3.
+LimitNOFILE=2048
+MemoryMax=256M
+TasksMax=512
+
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes

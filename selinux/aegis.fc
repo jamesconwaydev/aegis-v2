@@ -4,6 +4,7 @@
 # regex here would sort below the policy's own /usr/bin(/.*)? and lose.
 /usr/bin/aegisd	--	gen_context(system_u:object_r:aegisd_exec_t,s0)
 /usr/sbin/aegisd	--	gen_context(system_u:object_r:aegisd_exec_t,s0)
+/usr/libexec/aegis-v2/aegis-honeypot	--	gen_context(system_u:object_r:aegis_honeypot_exec_t,s0)
 
 /etc/aegis-v2(/.*)?		gen_context(system_u:object_r:aegis_etc_t,s0)
 
@@ -12,3 +13,8 @@
 /var/log/aegis-v2(/.*)?		gen_context(system_u:object_r:aegis_log_t,s0)
 
 /run/aegis-v2(/.*)?		gen_context(system_u:object_r:aegis_var_run_t,s0)
+
+/var/lib/aegis-honeypot(/.*)?		gen_context(system_u:object_r:aegis_honeypot_var_lib_t,s0)
+/var/lib/aegis-honeypot/spool(/.*)?	gen_context(system_u:object_r:aegis_honeypot_spool_t,s0)
+
+/run/aegis-honeypot(/.*)?		gen_context(system_u:object_r:aegis_honeypot_var_run_t,s0)
