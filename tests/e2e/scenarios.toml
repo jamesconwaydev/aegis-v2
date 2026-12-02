@@ -331,3 +331,334 @@ name = "ssh-login-enforce"
 mode = "enforce"
 run = "true"
 expect = "none"
+
+# --- Honeypot mode -----------------------------------------------------------
+#
+# Enforce mode with `network = "honeypot"`: the harness starts
+# aegis-honeypot.socket, and a quarantined tree keeps running with its
+# network sent there until its window ends. The tree is `aegis-sim
+# beacon`: its memfd exec (85) quarantines it, then once observed it
+# beacons out every way it knows and tries what must stay refused. A
+# held tree can't write its stdout, so beacon prints its steps (one line
+# each, to /run/aegis-beacon.log) only once released; it says it's done
+# with a second raw TCP session.
+
+[[scenario]]
+name = "honeypot-capture"
+mode = "enforce"
+set = ['network = "honeypot"']
+run = """
+rm -f /run/aegis-sim.pid /run/aegis-beacon.log
+# The witness: what the quarantine slice sends, counted after aegis's
+# own chains have had their say, so by its address after the DNAT (the
+# output device still names the route from before it).
+systemctl start aegis-quarantine.slice
+nft -f - <<'NFT'
+table inet aegis_e2e {
+  chain out {
+    type filter hook output priority 300; policy accept;
+    socket cgroupv2 level 2 "aegis.slice/aegis-quarantine.slice" ip daddr 127.77.0.0/16 counter comment "honeypot"
+    socket cgroupv2 level 2 "aegis.slice/aegis-quarantine.slice" ip daddr != 127.77.0.0/16 counter comment "beyond"
+    socket cgroupv2 level 2 "aegis.slice/aegis-quarantine.slice" meta nfproto ipv6 counter comment "beyond6"
+  }
+}
+NFT
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/run/aegis-beacon.log 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+[ "$(aegisctl incidents list | awk -v i=$I '$1 == i {print $3}')" = observing ]
+S=aegis-incident-$I-q.scope
+# Every protocol beacon used is filed, its last raw session included
+# (filing runs on the 10 s tick).
+V=/run/aegis-e2e.show
+filed() {
+  aegisctl incidents show $I > $V || return 1
+  grep -q '^  raw (2 sessions)' $V || return 1
+  for p in dns http https smtp ssh; do grep -q "^  $p (" $V || return 1; done
+}
+for i in $(seq 60); do filed && break; sleep 2; done
+filed
+sec() { sed -n "/^  $1 (/,/^  [a-z]/p" $V; }
+# The HTTP request by name (curl's resolver) is labelled with the name.
+sec http | grep -Eq '^ +request +GET /beacon$'
+sec http | grep -Eq '^ +name +c2[.]beacon[.]example$'
+grep -q '^  https (2 sessions)' $V
+sec https | grep -Eq '^ +sni +c2[.]beacon[.]example$'
+sec https | grep -Eq '^ +ja4 +t1'
+sec ssh | grep -Eq '^ +login +root / beacon$'
+sec ssh | grep -Eq '^ +command +uname -a$'
+sec smtp | grep -Eq '^ +login +beacon / beacon$'
+# A pcap of IPv4 packets with good header checksums, TCP and UDP both.
+aegisctl incidents pcap $I > /run/aegis-e2e.pcap
+python3 -I - /run/aegis-e2e.pcap <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+magic, _, _, _, _, _, link = struct.unpack('<IHHiIII', d[:24])
+assert magic == 0xa1b2c3d4 and link == 101, (hex(magic), link)
+off, n, protos = 24, 0, set()
+while off < len(d):
+    _, _, incl, _ = struct.unpack('<IIII', d[off:off + 16])
+    p = d[off + 16:off + 16 + incl]
+    assert len(p) == incl and p[0] >> 4 == 4
+    ihl = (p[0] & 15) * 4
+    s = sum(struct.unpack('!%dH' % (ihl // 2), p[:ihl]))
+    while s >> 16:
+        s = (s & 0xffff) + (s >> 16)
+    assert s == 0xffff, 'bad IPv4 header checksum'
+    protos.add(p[9])
+    off += 16 + incl
+    n += 1
+assert n > 0 and {6, 17} <= protos, protos
+PY
+# A STIX bundle whose every id is well formed and every reference
+# resolves inside it, the same on a second export.
+aegisctl incidents stix $I > /run/aegis-e2e.stix
+aegisctl incidents stix $I | cmp -s - /run/aegis-e2e.stix
+python3 -I - /run/aegis-e2e.stix <<'PY'
+import json, re, sys
+b = json.load(open(sys.argv[1]))
+uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+assert b['type'] == 'bundle' and re.fullmatch('bundle--' + uuid, b['id'])
+ids = {o['id'] for o in b['objects']}
+assert len(ids) == len(b['objects'])
+def refs(v):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if k.endswith('_ref'):
+                yield x
+            elif k.endswith('_refs'):
+                yield from x
+            else:
+                yield from refs(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from refs(x)
+for o in b['objects']:
+    assert re.fullmatch(re.escape(o['type']) + '--' + uuid, o['id']), o['id']
+    assert o.get('spec_version', '2.1') == '2.1', o['id']
+    for r in refs(o):
+        assert r in ids, (o['id'], r)
+names = {o['value'] for o in b['objects'] if o['type'] == 'domain-name'}
+assert 'c2.beacon.example' in names, names
+PY
+# All the tree sent went to the honeypot; nothing went beyond it.
+W=$(nft list chain inet aegis_e2e out)
+echo "$W" | grep -Eq 'counter packets [1-9][0-9]* bytes [0-9]+ comment "honeypot"'
+echo "$W" | grep -q 'counter packets 0 bytes 0 comment "beyond"'
+echo "$W" | grep -q 'counter packets 0 bytes 0 comment "beyond6"'
+# A release takes every rule the scope had, in both chains.
+aegisctl incidents release $I
+nft list table inet aegis | grep -qF $S && exit 1
+# Then beacon may write, and says how each step went.
+L=/run/aegis-beacon.log
+for i in $(seq 30); do grep -q '^done ' $L && break; sleep 1; done
+cat $L
+grep -qx 'tcp 192.0.2.10:4444: ok sent 17 bytes' $L
+grep -Eqx 'dns c2[.]beacon[.]example: ok 198[.]1[89][.][0-9.]+' $L
+grep -Eqx 'http http://c2[.]beacon[.]example/beacon: ok [(]curl exit (0|23)[)]' $L
+grep -Eqx 'https-noverify https://c2[.]beacon[.]example/: ok [(]curl exit (0|23)[)]' $L
+grep -qx 'https-verify https://c2.beacon.example/: refused (curl exit 60)' $L
+grep -Eq '^ssh root@ssh[.]beacon[.]example: ok Linux ' $L
+grep -qx 'smtp mail.beacon.example:587: ok authenticated and sent' $L
+grep -Eq '^ipv6 \\[2001:db8::10\\]:80: refused ' $L
+grep -qx 'unix /run/dbus/system_bus_socket: refused Operation not permitted (os error 1)' $L
+grep -qx 'old-socket 192.0.2.10:4444: refused Operation not permitted (os error 1)' $L
+grep -qx 'clone-into-cgroup /sys/fs/cgroup: refused Operation not permitted (os error 1)' $L
+grep -Eqx 'fork-write /tmp: refused child [0-9]+: write: Operation not permitted' $L
+grep -qx 'done 192.0.2.10:4444: ok sent 22 bytes' $L
+"""
+
+[[scenario]]
+name = "honeypot-forkbomb"
+mode = "enforce"
+set = ['network = "honeypot"']
+run = """
+rm -f /run/aegis-sim.pid /run/aegis-beacon.log
+setsid -f /usr/local/bin/aegis-sim beacon --fork-bomb --stay 300 </dev/null >/run/aegis-beacon.log 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# Forks are allowed while observed, each child held before it runs, and
+# the scope's pids.max ([honeypot] max_tasks) stops them.
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+D=/sys/fs/cgroup$CG
+[ "$(cat $D/pids.max)" = 256 ]
+done_() { aegisctl incidents show $I | grep -q '^  raw (2 sessions)'; }
+for i in $(seq 90); do done_ && break; sleep 2; done
+done_
+grep -Eq '^max [1-9]' $D/pids.events
+aegisctl incidents release $I
+L=/run/aegis-beacon.log
+for i in $(seq 30); do grep -q '^done ' $L && break; sleep 1; done
+cat $L
+N=$(sed -n 's/^fork-bomb pids.max: refused after \\([0-9]*\\) children: Resource temporarily unavailable (os error 11)$/\\1/p' $L)
+case $N in ''|*[!0-9]*) exit 1 ;; esac
+[ "$N" -gt 100 ] && [ "$N" -lt 256 ]
+"""
+
+[[scenario]]
+name = "honeypot-kill"
+mode = "enforce"
+set = ['network = "honeypot"']
+run = """
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+[ "$(aegisctl incidents list | awk -v i=$I '$1 == i {print $3}')" = observing ]
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+S=aegis-incident-$I-q.scope
+[ "$(nft list chain inet aegis nat_out | grep -cF $S)" = 2 ]
+aegisctl incidents kill $I
+timeout 10 sh -c "while kill -0 $P || systemctl is-active -q $S; do sleep 0.2; done" 2>/dev/null
+nft list table inet aegis | grep -qF $S && exit 1
+aegisctl incidents show $I | grep -q 'honeypot_close'
+"""
+
+[[scenario]]
+name = "honeypot-expiry"
+mode = "enforce"
+set = ['network = "honeypot"', 'auto_expire_seconds = 30']
+run = """
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# Observed for 30 s, then frozen on the next 10 s tick: a v0.2
+# quarantine, its drop rule kept and the honeypot rules gone.
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+st() { aegisctl incidents list | awk -v i=$I '$1 == i {print $3}'; }
+[ "$(st)" = observing ]
+for i in $(seq 45); do [ "$(st)" = quarantined ] && break; sleep 2; done
+[ "$(st)" = quarantined ]
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
+S=aegis-incident-$I-q.scope
+[ "$(nft list chain inet aegis nat_out | grep -cF $S)" = 0 ]
+[ "$(nft list chain inet aegis out | grep -F $S | grep -c ' accept')" = 0 ]
+[ "$(nft list chain inet aegis out | grep -F $S | grep -c ' drop$')" = 1 ]
+aegisctl incidents show $I | grep -q 'observation window ended'
+"""
+
+[[scenario]]
+name = "honeypot-nft-reload"
+mode = "enforce"
+set = ['network = "honeypot"']
+run = """
+set -e
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+for i in $(seq 60); do
+  I=$(aegisctl incidents list | awk '$3 == "observing" {print $1}')
+  [ -n "$I" ] && break; sleep 0.5
+done
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+S=aegis-incident-$I-q.scope
+n() { nft list chain inet aegis $1 2>/dev/null | grep -F $S | grep -c "$2" || true; }
+whole() { [ "$(n out ' accept')" = 2 ] && [ "$(n out ' drop')" = 1 ] && [ "$(n nat_out dnat)" = 2 ]; }
+whole
+# As nft-reload-enforce: the flush takes the whole table, the guard
+# drops the tree's traffic meanwhile, and one re-check puts back both
+# chains.
+if ! systemctl is-active -q nftables; then
+  systemctl start nftables; trap 'systemctl stop nftables' EXIT
+fi
+systemctl reload nftables
+timeout 25 sh -c "until nft list chain inet aegis nat_out 2>/dev/null | grep -qF $S; do sleep 1; done"
+sleep 1
+whole
+aegisctl incidents show $I | grep -qF 're-added after the table was removed'
+[ "$(aegisctl incidents list | awk -v i=$I '$1 == i {print $3}')" = observing ]
+"""
+expect = "quarantined"
+
+[[scenario]]
+name = "honeypot-restart"
+mode = "enforce"
+set = ['network = "honeypot"']
+run = """
+set -e
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+for i in $(seq 60); do
+  I=$(aegisctl incidents list | awk '$3 == "observing" {print $1}')
+  [ -n "$I" ] && break; sleep 0.5
+done
+case $I in AEG-*) ;; *) exit 1 ;; esac
+systemctl restart aegisd
+timeout 20 sh -c 'until aegisctl status >/dev/null 2>&1; do sleep 0.5; done'
+"""
+# aegisd's ExecStopPost freezes the tree as it stops; the new aegisd
+# closes the observation it finds, as at expiry.
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+[ "$(aegisctl incidents list | awk -v i=$I '$1 == i {print $3}')" = quarantined ]
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
+S=aegis-incident-$I-q.scope
+[ "$(nft list chain inet aegis nat_out | grep -cF $S)" = 0 ]
+aegisctl incidents show $I | grep -q 'aegisd restarted'
+"""
+
+[[scenario]]
+name = "honeypot-down-socket"
+mode = "enforce"
+set = ['network = "honeypot"']
+# The observation can't open with nothing listening, so it is never
+# tried: the tree is quarantined as with network = "drop", and the
+# failed step says why.
+may_fail = ["observe"]
+run = """
+systemctl stop aegis-honeypot.socket
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+[ "$(aegisctl incidents list | awk -v i=$I '$1 == i {print $3}')" = quarantined ]
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
+S=aegis-incident-$I-q.scope
+[ "$(nft list chain inet aegis nat_out 2>/dev/null | grep -cF $S)" = 0 ]
+[ "$(nft list chain inet aegis out | grep -F $S | grep -c ' drop$')" = 1 ]
+aegisctl incidents show $I | grep -q 'nothing listens on 0.0.0.0:2580'
+"""
