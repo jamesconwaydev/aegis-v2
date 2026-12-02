@@ -3936,6 +3936,31 @@ mod tests {
         fell_back(&f, n, "not accepting: 3 connections waiting");
     }
 
+    fn unreadable(_: u16, _: u16) -> std::io::Result<Option<u32>> {
+        Err(std::io::Error::other("no /proc"))
+    }
+
+    #[test]
+    fn an_unreadable_proc_net_ends_the_observation() {
+        let mut f = observed("hp-unreadable");
+        let n = f.kinds().len();
+        f.e.listening = unreadable;
+        f.e.run(EnforceJob::Reassert);
+        fell_back(&f, n, "reading /proc/net for the honeypot's sockets");
+    }
+
+    #[test]
+    fn a_tree_quarantined_while_proc_net_is_unreadable_gets_drop() {
+        let mut f = hp("hp-unreadable-new", ok);
+        f.e.listening = unreadable;
+        observe(&mut f, &[10]);
+        assert!(!f.kinds().iter().any(|k| k.0 == "honeypot_open"));
+        assert!(f.kinds().contains(&("observe".into(), false)));
+        assert!(f.log().contains("reading /proc/net"), "{}", f.log());
+        assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+        assert_eq!(f.e.honeypot_down.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn a_backlog_on_one_tick_at_a_time_does_not() {
         let mut f = observed("hp-busy");

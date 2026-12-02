@@ -328,8 +328,11 @@ impl Enforcer {
             .and_then(|()| self.nft.redirect(&cg, addr, hp.tcp_port, hp.dns_port))?;
         acts.extend(redirect_acts(unit, hs, None));
         // Read from /proc, never by connecting: that would be a session.
-        let q = (self.listening)(hp.tcp_port, hp.dns_port)
-            .context("reading /proc/net for the honeypot's sockets")?;
+        // Unreadable counts as down, as on the tick: fail closed.
+        let q = (self.listening)(hp.tcp_port, hp.dns_port).inspect_err(|_| {
+            self.honeypot_down.fetch_add(1, Ordering::Relaxed);
+        });
+        let q = q.context("reading /proc/net for the honeypot's sockets")?;
         // A backlog the last tick saw too: whatever is there isn't
         // accepting, and the tree would talk to nothing.
         if let Some(why) = down(&hp, q, self.backlog_seen) {
