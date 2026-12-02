@@ -475,7 +475,8 @@ mod tests {
         for _ in 0..10_000 {
             sink.emit(&r);
         }
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // Same bound as the stalled-collector test below.
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         let t = Instant::now();
         while sink.dropped_records() == 0 && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));
@@ -493,7 +494,10 @@ mod tests {
         for _ in 0..10_000 {
             sink.emit(&r);
         }
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // A blocking emit would sit out the 2 s export timeout once per
+        // batch, about 20 s here. 1 s was too tight for a loaded or
+        // emulated runner; 5 s still catches a block.
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         // At most QUEUE + BATCH (+1 in flight) records can be held.
         let full = sink.dropped_queue_full();
         assert!(full >= 10_000 - (QUEUE + BATCH + 1) as u64, "{full}");
