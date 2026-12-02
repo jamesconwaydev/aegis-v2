@@ -4156,6 +4156,44 @@ mod tests {
         }
     }
 
+    fn events_denied(_: &str) -> Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+    }
+
+    #[test]
+    fn a_failed_kill_stays_failed_unless_the_scope_is_known_empty() {
+        // Still populated, or the read itself failed: fail closed.
+        for (name, events) in [
+            ("populated", frozen as fn(&str) -> Result<String>),
+            ("unreadable", events_denied),
+        ] {
+            let mut f = hp(&format!("hp-kill-{name}"), ok);
+            observe(&mut f, &[10]);
+            f.e.sys = Systemd::with(unit_unloaded, alive).with_events(events);
+            let id = f.id.clone();
+            let r = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+            assert!(r.unwrap_err().contains("kill"), "{name}");
+            let acts = f.incident().actions;
+            assert!(acts.iter().any(|a| a.kind == "kill" && !a.ok), "{name}");
+            assert_ne!(summary(&f).as_deref(), Some("killed"), "{name}");
+        }
+    }
+
+    #[test]
+    fn kill_of_an_empty_quarantined_scope_in_drop_mode_is_nothing_to_kill() {
+        let (mut f, _) = quarantined("kill-q-empty");
+        f.e.sys = Systemd::with(unit_unloaded, alive).with_events(no_cgroup);
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        assert_eq!(r, Ok(format!("killed {}", f.id)));
+        let a = f.incident().actions;
+        let kill = a.iter().find(|a| a.kind == "kill").unwrap();
+        assert!(kill.ok);
+        assert_eq!(kill.detail.as_deref(), Some("nothing left to kill"));
+        assert!(a.iter().all(|a| a.ok));
+        assert_eq!(summary(&f).as_deref(), Some("killed"));
+    }
+
     #[test]
     fn reassert_restores_nat_rules_for_observing() {
         let mut f = hp("hp-reassert", ok);
