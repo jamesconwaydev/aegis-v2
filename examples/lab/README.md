@@ -81,10 +81,12 @@ when you're done.
 
 Here the quarantine doesn't freeze the tree. It keeps running, held,
 and everything it sends goes to the honeypot. You need enforce mode,
-`network = "honeypot"` under `[quarantine]`, and the honeypot's socket
-(see [honeypot mode](../../docs/honeypot.md#turning-it-on)):
+`network = "honeypot"` under `[quarantine]` with aegisd reloaded, and
+then the honeypot's socket (see
+[honeypot mode](../../docs/honeypot.md#turning-it-on)):
 
 ```console
+# systemctl reload aegisd
 # systemctl enable --now aegis-honeypot.socket
 # MODE=enforce NETWORK=honeypot examples/lab/run.sh
 ```
@@ -111,7 +113,8 @@ and the raw connection. It finishes by writing the incident's merged
 pcap with `aegisctl incidents pcap`.
 
 The bash copy then waits, still observed, until the script kills the
-incident on exit. Those network steps only run in honeypot mode. In
+incident on exit. Those network steps only run in honeypot mode, and
+each checks first that the bash copy is in its quarantine scope. In
 audit mode the payload ends after the attach, and in drop mode it's
 frozen before it gets there.
 
