@@ -301,8 +301,9 @@ isn't held ends or prevents the observation:
 - A tree being quarantined for the first time that has an unheld child,
   such as one it forked before the quarantine that never scored, gets
   drop quarantine. Its failed `observe` reads
-  `not observed, frozen as with network = "drop": a process in the tree could not be held`,
-  and the journal carries the same text after `enforcement failed:`.
+  `not observed, frozen as with network = "drop":` and then
+  `a process in the tree could not be held`, and the journal carries
+  the same text after `enforcement failed:`.
   The honeypot did nothing wrong here, so `honeypot down fallbacks`
   doesn't count it. The `aegis.enforce.actions` metric does, as
   `result="failed"`, like any other failed action.
