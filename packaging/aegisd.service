@@ -33,12 +33,12 @@ UMask=0077
 
 # Everything is read-only except state, the socket and the log dir,
 # and in honeypot mode the honeypot's settings and its session spool.
-# The honeypot's group lets aegisd clear the spool without
-# CAP_DAC_OVERRIDE.
+# An ACL the package puts on the spool lets aegisd clear it without
+# CAP_DAC_OVERRIDE or the honeypot's group, so aegisd still starts if
+# that group is gone.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/aegis-v2 /run/aegis-v2
 ReadWritePaths=-/run/aegis-honeypot -/var/lib/aegis-honeypot/spool
-SupplementaryGroups=aegis-honeypot
 RuntimeDirectory=aegis-v2
 RuntimeDirectoryMode=0700
 # For the optional JSONL sink, if you point it at /var/log/aegis-v2.

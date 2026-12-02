@@ -295,19 +295,23 @@ impl Preflight {
                     "nothing listens on 0.0.0.0 TCP {tcp} and UDP {dns}"
                 ));
             }
-            let user = read(root, "/etc/passwd").is_some_and(|p| {
-                p.lines()
-                    .any(|l| l.split(':').next() == Some(HONEYPOT_USER))
-            });
-            if !user {
-                missing.push(format!("user {HONEYPOT_USER} does not exist"));
+            // The package makes both; the honeypot runs as the user, and
+            // its settings and spool are shared through the group.
+            for (file, what) in [("/etc/passwd", "user"), ("/etc/group", "group")] {
+                let there = read(root, file).is_some_and(|p| {
+                    p.lines()
+                        .any(|l| l.split(':').next() == Some(HONEYPOT_USER))
+                });
+                if !there {
+                    missing.push(format!("{what} {HONEYPOT_USER} does not exist"));
+                }
             }
             out.push(mk(
                 "honeypot",
                 missing.is_empty(),
                 if enforce { Status::Fail } else { Status::Warn },
                 format!(
-                    "{HONEYPOT_UNIT} active, ports {tcp}/{dns} listening, {HONEYPOT_USER} exists"
+                    "{HONEYPOT_UNIT} active, ports {tcp}/{dns} listening, user and group {HONEYPOT_USER} exist"
                 ),
                 missing.join("; "),
                 "Install the aegis-v2 package, then systemctl enable --now aegis-honeypot.socket.",
@@ -376,6 +380,7 @@ mod tests {
             "etc/passwd",
             "root:x:0:0::/root:/bin/bash\naegis-honeypot:x:990:990::/:/sbin/nologin\n",
         );
+        put(&root, "etc/group", "root:x:0:\naegis-honeypot:x:990:\n");
         put(
             &root,
             "proc/net/tcp",
@@ -547,6 +552,17 @@ mod tests {
             get(&honey("[quarantine]\nnetwork = \"honeypot\"\n"), "honeypot").status,
             Status::Pass
         );
+        // The group alone missing fails an enforce config: the honeypot
+        // can't run as its group, nor read its settings.
+        put(&f.root, "etc/group", "root:x:0:\n");
+        put(
+            &f.root,
+            "etc/aegis-v2/config.toml",
+            "[general]\nmode = \"enforce\"\n[quarantine]\nnetwork = \"honeypot\"\n",
+        );
+        let h = get(&run(true), "honeypot").clone();
+        assert_eq!(h.status, Status::Fail);
+        assert_eq!(h.detail, "group aegis-honeypot does not exist");
         fs::remove_file(f.root.join("proc/net/tcp")).unwrap();
         put(&f.root, "etc/passwd", "root:x:0:0::/root:/bin/bash\n");
         // network = "honeypot" in an audit config is still advice...
@@ -557,7 +573,12 @@ mod tests {
         );
         let h = get(&run(false), "honeypot").clone();
         assert_eq!(h.status, Status::Warn);
-        for want in ["not active", "nothing listens", "does not exist"] {
+        for want in [
+            "not active",
+            "nothing listens",
+            "user aegis-honeypot does not exist",
+            "group aegis-honeypot does not exist",
+        ] {
             assert!(h.detail.contains(want), "{want}: {}", h.detail);
         }
         // ...and a failure once the config enforces.

@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# The honeypot runs as this user. aegisd joins its group to read and
-# clear the session spool.
+# The honeypot runs as this user. Its group can read the settings
+# aegisd writes to /run/aegis-honeypot.
 u aegis-honeypot - "Aegis v2 honeypot" /var/lib/aegis-honeypot /usr/sbin/nologin

@@ -30,6 +30,7 @@ Requires:       criu
 Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-%{selinuxtype})
 %{?systemd_requires}
 %{?sysusers_requires_compat}
+Requires(post): acl
 
 %description
 aegisd watches every exec, fork, ptrace, memfd and outbound connect
@@ -59,7 +60,8 @@ database, its own state, socket and log directories, and the systemd
 and nftables calls enforce mode makes. Outbound network for OTLP and
 webhooks sits behind the aegisd_can_network_connect boolean, off by
 default. aegis-honeypot runs in aegis_honeypot_t: it serves the sockets
-systemd passes it on its two ports, and can open no socket of its own.
+systemd passes it on its two ports, and can open no network socket of
+its own.
 
 %prep
 
@@ -106,6 +108,13 @@ install -Dpm 0644 -t %{buildroot}%{_licensedir}/%{name} \
 %post
 %systemd_post aegisd.service aegis-honeypot.socket aegis-honeypot.service
 %tmpfiles_create aegis-honeypot.conf
+# aegisd (root, without CAP_DAC_OVERRIDE) clears filed sessions from the
+# honeypot's spool. A named-user ACL lets it, inherited by everything
+# the honeypot makes there; on the state directory too, so a spool the
+# honeypot has to make again gets it. Keys are 0600 or tighter, so the
+# mask leaves root nothing on them.
+setfacl -m u:root:rwx,d:u:root:rwx %{_sharedstatedir}/aegis-honeypot/spool || :
+setfacl -m d:u:root:rwx %{_sharedstatedir}/aegis-honeypot || :
 # Tells you now, not at first start, if the kernel can't run aegisd.
 %{_bindir}/aegisctl preflight || :
 
@@ -174,7 +183,7 @@ systemctl try-restart aegisd.service aegis-honeypot.service 2>/dev/null || :
 %dir %attr(0700,root,root) %{_sharedstatedir}/aegis-v2
 %dir %attr(0700,root,root) %{_localstatedir}/log/aegis-v2
 # The honeypot's CA and SSH keys, and its spool, which aegisd clears
-# through the group.
+# through the ACL set at install.
 %dir %attr(0750,aegis-honeypot,aegis-honeypot) %{_sharedstatedir}/aegis-honeypot
 %dir %attr(0770,aegis-honeypot,aegis-honeypot) %{_sharedstatedir}/aegis-honeypot/spool
 

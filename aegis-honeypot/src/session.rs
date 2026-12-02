@@ -51,8 +51,9 @@ fn session_id(ms: u64) -> String {
     format!("{ms}-{:08x}", u32::from_ne_bytes(r))
 }
 
-/// A spool directory, made if missing: 0770 whatever the umask, so
-/// aegisd, in this user's group, can delete what it has filed.
+/// A spool directory, made if missing: 0770 whatever the umask. The
+/// group bits are the ACL mask, so aegisd (root, named in the ACL the
+/// package puts on the spool and its parent) can delete what it filed.
 /// Its parent is made too, for a run without systemd's StateDirectory.
 pub fn shared_dir(p: &Path) -> io::Result<()> {
     let make = || DirBuilder::new().mode(0o770).create(p);
@@ -77,7 +78,8 @@ fn set_shared(p: &Path) -> io::Result<()> {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o770))
 }
 
-/// A new file the honeypot user can write and aegisd's group can read.
+/// A new file the honeypot user can write and its group and aegisd
+/// (root, through the spool's ACL) can read.
 fn create(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
