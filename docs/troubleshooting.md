@@ -284,16 +284,29 @@ It's a `FAIL` with an enforce config and a `WARN` with an audit one.
 ### Quarantined trees are frozen, not observed
 
 `aegisctl incidents list` says `quarantined` where you expected
-`observing`, and `incidents show` has a failed `observe` action. Its
-error says why, then `frozen as with network = "drop"`:
+`observing`. Usually `incidents show` has a failed `observe` action
+whose error says why. One that failed while the tree was being opened
+reads `not observed, frozen as with network = "drop": <why>`; one the
+10-second check recorded on a tree already observed reads
+`<why>; frozen as with network = "drop"`. The reasons:
 
 - `the honeypot is not listening`: the socket isn't up, or its ports
   aren't the ones in `[honeypot]`.
 - `the honeypot is not accepting`: connections were queueing on two
   checks running. The service is stuck or out of file descriptors.
-- `a process in the tree could not be held`: something in the tree
-  wasn't held, such as a child it forked before the quarantine that
-  never scored. aegisd only observes a tree it holds all of.
+
+aegisd only observes a tree it holds all of, and a process in it that
+isn't held ends or prevents the observation:
+
+- A tree being quarantined for the first time that has an unheld child,
+  such as one it forked before the quarantine that never scored, gets
+  drop quarantine and nothing else. For now this case leaves no record:
+  no `observe` action, no `honeypot_close`, no journal line. If a tree
+  you expected observed shows only `hold`, `scope`, `freeze` and
+  `nft_drop`, look for a child process like that.
+- A tree already observed that gains a process aegisd can't hold is
+  frozen, with a `honeypot_close` that says
+  `a process in the tree could not be held`.
 
 A tree also gets drop quarantine without a failed `observe` when 32
 trees are observed already (`max_incidents`); the journal says so. And

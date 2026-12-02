@@ -414,35 +414,35 @@ like any other, and the hold narrows what it can do a long way, but
 [a root attacker can stop it](#a-root-attacker-can-stop-it) still
 frames everything here. The gaps:
 
-- **Writes are refused,** so a tool that writes a file before it calls
+- Writes are refused, so a tool that writes a file before it calls
   out fails, and you never see the call.
-- **HTTPS clients that verify certificates** see a handshake failure.
+- HTTPS clients that verify certificates see a handshake failure.
   The honeypot's CA is never trusted on the host, and shouldn't be.
-- **IPv6 is dropped, not answered,** and so is UDP to any port but 53,
+- IPv6 is dropped, not answered, and so is UDP to any port but 53,
   and ICMP. DNS answers AAAA questions empty, so most clients fall back
   to IPv4.
-- **Sockets opened before the hold stay refused,** not captured.
-- **Local services reached over TCP are answered by the honeypot.** A
+- Sockets opened before the hold stay refused, not captured.
+- Local services reached over TCP are answered by the honeypot. A
   tree that expects its local database sees a fake.
-- **It still runs.** Until the window ends it can read any file its
+- It still runs. Until the window ends it can read any file its
   user can, and use CPU and memory up to the `[throttle]` caps, with
   `pids.max` at `max_tasks`.
-- **Stealth is best effort.** The tree can see its cgroup's name, and
+- Stealth is best effort. The tree can see its cgroup's name, and
   netlink answering `EPERM` tells it something is watching. `getpeername`
   shows the address it meant to reach, because the redirect is undone
   on the way back, but the fake shell and the timing aren't a real
   host's.
-- **A tree can take the honeypot down for everyone.** One that crashes
+- A tree can take the honeypot down for everyone. One that crashes
   it three times in a minute, or keeps it from accepting for two checks
   running, sends every observed tree to drop quarantine. They all stay
   contained; the observations are lost. See
   [when the honeypot is down](honeypot.md#when-the-honeypot-is-down).
-- **A ruleset flush opens the honeypot to local users** for up to about
+- A ruleset flush opens the honeypot to local users for up to about
   10 seconds. A rule normally drops anything sent to `127.77.0.0/16`
   except from an observed scope. Without it, a local process could
   connect to an incident address and have a session filed into that
   incident. That's evidence you can't trust, not a way out.
-- **A held tree may write to an eventfd.** curl's resolver, Go and
+- A held tree may write to an eventfd. curl's resolver, Go and
   tokio wake a thread that way, and refusing it broke them. An eventfd
   write adds to a counter only processes holding that eventfd can read;
   it never reaches a network device. The kernel's own eventfd users
@@ -470,11 +470,11 @@ Most of these can put packets on the wire past the socket hooks,
 nftables and the guard, and the rest are the same kind of device.
 What's left:
 
-- **A driver loaded after a tree is held** isn't refused to that tree
+- A driver loaded after a tree is held isn't refused to that tree
   until the next quarantine job reads the list again.
-- **VFIO, uio and RDMA devices aren't covered.** Each needs hardware
+- VFIO, uio and RDMA devices aren't covered. Each needs hardware
   bound to it on the host first.
-- **A vhost-net descriptor opened before the hold,** with its backend
+- A vhost-net descriptor opened before the hold, with its backend
   already set, keeps sending: the kernel's vhost worker does the
   sending, and it isn't held. It's the same class as a socket opened
   before the hold, except that this one isn't refused. Setting it up

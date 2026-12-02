@@ -31,15 +31,8 @@ turns it into a STIX 2.1 bundle. See [aegisctl](aegisctl.md#incidents-pcap-id).
 ## Turning it on
 
 The `aegis-v2` package ships the honeypot, `aegis-honeypot`, with its
-socket unit switched off. Start the socket first:
-
-```sh
-systemctl enable --now aegis-honeypot.socket
-```
-
-The socket binds TCP 2580 and DNS on 2553 (TCP and UDP), on loopback
-only, and starts the service when the first connection arrives. Then set
-the network mode in `/etc/aegis-v2/config.toml`, check it and reload:
+socket unit switched off. Set the network mode in
+`/etc/aegis-v2/config.toml` first:
 
 ```toml
 [general]
@@ -49,13 +42,24 @@ mode = "enforce"
 network = "honeypot"
 ```
 
+Check it and reload, then start the socket:
+
 ```sh
 aegisd --check-config
 systemctl reload aegisd
+systemctl enable --now aegis-honeypot.socket
 aegisctl preflight
 ```
 
-`--check-config` warns if nothing is listening on the two ports, and the
+The order matters. aegisd writes the honeypot's settings file only in
+honeypot mode, and the honeypot won't start without it. A connection
+that arrives before the reload makes it fail, and three failures in a
+minute take the socket down with it.
+
+The socket binds TCP 2580 and DNS on 2553 (TCP and UDP), on loopback
+only, and starts the service when the first connection arrives.
+`--check-config` warns that nothing is listening on the two ports
+until the socket is up; that's expected at this point. The
 `honeypot` line in [preflight](preflight.md#honeypot) checks the socket,
 the ports, the `aegis-honeypot` user and group, and the ACL that lets
 aegisd clear the spool. `aegisctl status` then says `honeypot` on its
@@ -67,9 +71,10 @@ quarantines anything.
 ### Changing the settings
 
 The `[honeypot]` table is in [configuration](configuration.md#honeypot).
-aegisd hands it to the honeypot in `/run/aegis-honeypot/config.toml`
-at start and on every reload. The honeypot reads that file only when it
-starts, so after changing a limit, restart it too:
+In honeypot mode, aegisd hands it to the honeypot in
+`/run/aegis-honeypot/config.toml` at start and on every reload. The
+honeypot reads that file only when it starts, so after changing a
+limit, restart it too:
 
 ```sh
 systemctl reload aegisd
@@ -170,7 +175,10 @@ gets HTTP. Anything else, or silence, is raw.
   labelled with the name. Every other question, AAAA included, gets an
   empty answer, so clients fall back to IPv4. Past 1,024 names an
   incident gets `198.19.255.255` for every new one, which still
-  connects but is never labelled.
+  connects but is never labelled. Past 16,384 names across all
+  incidents, the honeypot forgets the whole name table of the incident
+  that has been quiet longest, so a name it asks for again can get a
+  new address.
 - **SSH.** The banner says `OpenSSH_9.9`. Any password or key is
   accepted after a random 0.3 to 1.2 seconds, with up to six tries per
   connection. The shell is a fake bash that answers `uname`, `id`,

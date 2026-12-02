@@ -71,8 +71,11 @@ Your `config.toml` is kept, so the new `network` setting and the
   its timeline. The service gives up after three failed starts in a
   minute, which closes its ports. (#95)
 - **`aegis-sim beacon`** and nine honeypot scenarios in the end-to-end
-  suite, run on x86_64 and aarch64 with SELinux enforcing, and
-  ten new fuzz targets for everything the honeypot parses. (#95)
+  suite. The full suite passed on x86_64 and on aarch64, both with
+  SELinux enforcing. (#95)
+- **Ten new fuzz targets,** one for each parser the honeypot runs on
+  what an observed tree sends, and for filing and reading back what it
+  wrote. (#72, #73, #74, #75, #76, #77, #78)
 
 ### Changed
 

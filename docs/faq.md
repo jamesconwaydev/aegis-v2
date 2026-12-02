@@ -71,11 +71,11 @@ different: if you replace it, update the pin, or it verifies as
 
 ## Can I watch what a caught process does next?
 
-Yes, from v0.3.0. Set `network = "honeypot"` under `[quarantine]` and
-start `aegis-honeypot.socket`. A quarantined tree then keeps running
-for an hour by default, everything it sends goes to a local honeypot, and the
-incident fills up with the names it looked up, the logins it tried,
-the commands it ran and what it sent. [Honeypot mode](honeypot.md)
+Yes, from v0.3.0. Set `network = "honeypot"` under `[quarantine]`,
+reload aegisd, then start `aegis-honeypot.socket`. A quarantined tree
+then keeps running for an hour by default, everything it sends goes to
+a local honeypot, and the incident fills up with the names it looked
+up, the logins it tried, the commands it ran and what it sent. [Honeypot mode](honeypot.md)
 covers it.
 
 ## Is the honeypot safe to run?
