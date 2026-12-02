@@ -122,7 +122,10 @@ reaches the quarantine tier in honeypot mode, aegisd:
 The tree isn't frozen. The verdict is `quarantined` and the `STATE` in
 `aegisctl incidents list` is `observing`. If any step fails, the tree is
 frozen behind its drop rule instead, and the incident records a failed
-`observe` saying why.
+`observe` saying why. The same goes for a tree with a process aegisd
+couldn't hold when it arrived, such as a child forked before the
+quarantine. aegisd only observes a tree it holds all of, and that
+`observe` says `a process in the tree could not be held`.
 
 A tree also gets drop quarantine when `max_incidents` (32) trees are
 already observed, or when one more tree of `max_tasks` processes would

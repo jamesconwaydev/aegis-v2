@@ -35,6 +35,9 @@ const CGROUP_WAIT: Duration = Duration::from_secs(2);
 /// 16384, so a fork copy never fails for room and drop mode keeps the rest.
 const HELD_BUDGET: usize = 8192;
 
+/// What a failed `observe` says when the tree fell back to drop.
+pub(super) const NOT_OBSERVED: &str = "not observed, frozen as with network = \"drop\"";
+
 /// What a quarantined tree may reach in honeypot mode: the egress guard
 /// on its scope. The eBPF one is in `ebpf::EgressGuard`.
 pub trait Guard: Send {
@@ -255,7 +258,6 @@ impl Enforcer {
         addr: Ipv4Addr,
         acts: &mut Vec<ActionRecord>,
     ) -> (bool, Option<u64>) {
-        let not_observed = "not observed, frozen as with network = \"drop\"";
         let dir = cgroup_dir(unit);
         let cgid = match self.wait_cgroup(&dir) {
             Ok(c) => c,
@@ -264,7 +266,7 @@ impl Enforcer {
                     "observe",
                     Some(unit),
                     vec![],
-                    Err(e.context(not_observed)),
+                    Err(e.context(NOT_OBSERVED)),
                 ));
                 return (false, None);
             }
@@ -275,7 +277,7 @@ impl Enforcer {
                 "observe",
                 Some(unit),
                 vec![],
-                Err(e.context(not_observed)),
+                Err(e.context(NOT_OBSERVED)),
             ));
             // The address was never recorded as taken: its rules go too.
             acts.extend(self.remove_redirects(unit));

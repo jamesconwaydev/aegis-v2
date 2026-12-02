@@ -300,10 +300,12 @@ isn't held ends or prevents the observation:
 
 - A tree being quarantined for the first time that has an unheld child,
   such as one it forked before the quarantine that never scored, gets
-  drop quarantine and nothing else. For now this case leaves no record:
-  no `observe` action, no `honeypot_close`, no journal line. If a tree
-  you expected observed shows only `hold`, `scope`, `freeze` and
-  `nft_drop`, look for a child process like that.
+  drop quarantine. Its failed `observe` reads
+  `not observed, frozen as with network = "drop": a process in the tree could not be held`,
+  and the journal carries the same text after `enforcement failed:`.
+  The honeypot did nothing wrong here, so `honeypot down fallbacks`
+  doesn't count it. The `aegis.enforce.actions` metric does, as
+  `result="failed"`, like any other failed action.
 - A tree already observed that gains a process aegisd can't hold is
   frozen, with a `honeypot_close` that says
   `a process in the tree could not be held`.

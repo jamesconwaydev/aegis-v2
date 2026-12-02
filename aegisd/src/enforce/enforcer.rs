@@ -728,11 +728,11 @@ impl Enforcer {
         let tried = prior
             .iter()
             .any(|a| a.kind == "scope" && a.unit.as_deref() == Some(unit.as_str()));
-        let plan = if scoped || tried || !all_held || unheld {
-            None
-        } else {
-            self.plan(id)
-        };
+        let plan = if scoped || tried { None } else { self.plan(id) };
+        // A tree that would be observed but has a process not held gets
+        // drop, and the failed observe says why.
+        let unobservable = plan.is_some() && (!all_held || unheld);
+        let plan = plan.filter(|_| !unobservable);
         let moved = if scoped {
             self.attach(&unit, pids, &mut acts)
         } else if tried {
@@ -751,6 +751,15 @@ impl Enforcer {
             acts.push(act("scope", Some(&unit), tgids(pids), r.map(|_| None)));
             acts.last().unwrap().ok
         };
+        if moved && unobservable {
+            let why = anyhow::anyhow!("a process in the tree could not be held");
+            acts.push(act(
+                "observe",
+                Some(&unit),
+                vec![],
+                Err(why.context(honeypot::NOT_OBSERVED)),
+            ));
+        }
         let (mut observed, mut opened_to) = (false, None);
         if let (true, Some((hp, addr))) = (moved, plan) {
             (observed, opened_to) = self.observe(id, &unit, &held, hp, addr, &mut acts);
@@ -4525,6 +4534,78 @@ mod tests {
         };
         observe(&mut f, &[10]);
         assert!(!f.kinds().iter().any(|k| k.0 == "honeypot_open"));
+        assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+        unheld_fell_back(&f);
+    }
+
+    /// A child the walk found that the kernel doesn't hold.
+    fn unheld_child(p: ProcKey) -> Vec<ProcKey> {
+        if p.tgid == 10 {
+            vec![k(11)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `f`'s new tree got drop because a process in it wasn't held: a
+    /// failed observe saying so, on the timeline, counted and reported.
+    fn unheld_fell_back(f: &Fx) {
+        let why = "not observed, frozen as with network = \"drop\": \
+                   a process in the tree could not be held";
+        let acts = f.incident().actions;
+        let o: Vec<_> = acts.iter().filter(|a| a.kind == "observe").collect();
+        assert_eq!(o.len(), 1, "{:?}", f.kinds());
+        assert!(!o[0].ok);
+        assert_eq!(o[0].error.as_deref(), Some(why));
+        assert!(f.kinds().contains(&("freeze".into(), true)));
+        assert!(f.kinds().contains(&("nft_drop".into(), true)));
+        assert_eq!(summary(f).as_deref(), Some("quarantined"));
+        assert!(f.e.observing.is_empty());
+        assert!(f.e.failed.load(Ordering::Relaxed) >= 1);
+        // Not the honeypot's fault.
+        assert_eq!(f.e.honeypot_down.load(Ordering::Relaxed), 0);
+        let t = f.e.store.timeline(&IncidentId(f.id.clone())).unwrap();
+        assert!(t.iter().any(|l| l["actions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|a| a["error"] == why))));
+        assert!(f.log().contains("a process in the tree could not be held"));
+    }
+
+    #[test]
+    fn a_new_tree_with_an_unheld_child_gets_drop_and_says_why() {
+        let mut f = hp("hp-unheld-new", ok);
+        f.e.children = unheld_child;
+        observe(&mut f, &[10]);
+        unheld_fell_back(&f);
+    }
+
+    #[test]
+    fn a_new_tree_whose_hold_fails_gets_drop_and_says_why() {
+        let mut f = hp("hp-nohold-new", ok);
+        f.e.children = |_| Vec::new();
+        // No start time: hold() refuses it.
+        let bad = ProcKey {
+            tgid: 12,
+            start_time_ns: 0,
+        };
+        f.e.run(EnforceJob::Quarantine {
+            id: f.id.clone(),
+            pids: vec![k(10), bad],
+        });
+        unheld_fell_back(&f);
+    }
+
+    #[test]
+    fn drop_mode_records_no_observe_for_an_unheld_child() {
+        let mut f = fx("drop-unheld-new", ok);
+        f.e.sys = Systemd::with(ok, alive).with_events(unfrozen);
+        f.e.children = unheld_child;
+        observe(&mut f, &[10]);
+        assert!(
+            !f.kinds().iter().any(|k| k.0 == "observe"),
+            "{:?}",
+            f.kinds()
+        );
         assert_eq!(summary(&f).as_deref(), Some("quarantined"));
     }
 }
