@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 A quarantine in v0.2 froze the tree and cut it off, so all you learned
 was what it did before the hold. v0.3.0 adds a second kind: the tree
 keeps running, held, with every connection it makes answered by a
@@ -459,7 +461,8 @@ the host is stopped, moved or rewritten yet; that starts in v0.2.0.
 
 The [threat model](docs/threat-model.md) has the full list.
 
-[Unreleased]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.0...v0.2.1

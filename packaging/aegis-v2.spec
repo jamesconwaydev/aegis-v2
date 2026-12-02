@@ -192,6 +192,13 @@ systemctl try-restart aegisd.service aegis-honeypot.service 2>/dev/null || :
 %{_datadir}/selinux/packages/%{selinuxtype}/aegis_honeypot_ports.cil
 
 %changelog
+* Wed Dec 02 2026 James Conway <148910373+jamesconwaydev@users.noreply.github.com> - 0.3.0-1
+- Add honeypot mode: an observed quarantine answered by aegis-honeypot
+  on loopback, with sessions filed into the incident.
+- Ship aegis-honeypot, its socket and service units, its user and the
+  aegis_honeypot_t SELinux domain.
+- Refuse raw, tun/tap, macvtap, kvm and vhost access to held processes.
+
 * Wed Oct 28 2026 James Conway <148910373+jamesconwaydev@users.noreply.github.com> - 0.2.3-1
 - Fix a start-time overflow that hid live processes on hosts up for
   more than about 5.8 years.

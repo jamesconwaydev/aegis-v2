@@ -14,14 +14,14 @@ dependencies = [
 
 [[package]]
 name = "aegis-common"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "aegis-ebpf"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aegis-common",
  "aya-ebpf",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-honeypot"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aegis-proto",
  "anyhow",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-proto"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-sim"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "clap",
  "libc",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "aegisctl"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aegis-proto",
  "clap",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "aegisd"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "aegis-common",
  "aegis-ebpf",
@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
