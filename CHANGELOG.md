@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `rpm -V aegis-v2` no longer reports the honeypot spool as changed
+  after every install. The package sets an ACL on
+  `/var/lib/aegis-honeypot/spool` so aegisd can clear it, and rpm
+  counted that as a mode change. The mode is still 0770 and the ACL is
+  unchanged; the spool is now left out of the mode check.
+
 ## [0.3.0] - 2026-12-02
 
 A quarantine in v0.2 froze the tree and cut it off, so all you learned

@@ -183,9 +183,10 @@ systemctl try-restart aegisd.service aegis-honeypot.service 2>/dev/null || :
 %dir %attr(0700,root,root) %{_sharedstatedir}/aegis-v2
 %dir %attr(0700,root,root) %{_localstatedir}/log/aegis-v2
 # The honeypot's CA and SSH keys, and its spool, which aegisd clears
-# through the ACL set at install.
+# through the ACL set at install. rpm counts that ACL as a mode change,
+# so the spool is exempt from the mode check in rpm -V.
 %dir %attr(0750,aegis-honeypot,aegis-honeypot) %{_sharedstatedir}/aegis-honeypot
-%dir %attr(0770,aegis-honeypot,aegis-honeypot) %{_sharedstatedir}/aegis-honeypot/spool
+%verify(not mode) %dir %attr(0770,aegis-honeypot,aegis-honeypot) %{_sharedstatedir}/aegis-honeypot/spool
 
 %files selinux
 %{_datadir}/selinux/packages/%{selinuxtype}/aegis.pp
