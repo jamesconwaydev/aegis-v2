@@ -17,17 +17,22 @@ temp directory, a scan of the local network, an attach to a running
 service. Aegis adds the links of a chain together, per process and
 across a process tree, and only speaks up when the total is high.
 
-## What v0.2 is
+## What v0.3 is
 
-v0.2 has two modes. **Audit mode**, the default, computes every
+v0.3 has two modes. **Audit mode**, the default, computes every
 decision, records it, and acts on none of them. Its verdicts are
 `would_throttle` and `would_quarantine`: what enforce mode would do.
 
 **Enforce mode** does it. You turn it on in the config once a few days
 of audit mode have shown you what normal looks like, and from then on
 an incident at the throttle tier is slowed down and one at the
-quarantine tier is held, frozen and cut off from the network. The
-honeypot and the overlay box come later; see the
+quarantine tier is held, frozen and cut off from the network.
+
+From v0.3.0 a quarantine can watch before it freezes. With
+`network = "honeypot"`, the caught tree keeps running, held, for an hour by default,
+with every connection it makes answered by a honeypot on loopback, and
+the incident collects what it tried. Then it's frozen. See
+[honeypot mode](honeypot.md). The overlay box comes later; see the
 [roadmap](roadmap.md).
 
 ## Concepts
@@ -86,6 +91,10 @@ the decision is held and frozen the same way. One whose fork aegisd
 never saw is frozen and cut off but not held; the
 [threat model](threat-model.md#children-of-a-caught-tree) has the
 detail.
+
+In [honeypot mode](honeypot.md) the freeze waits. The held tree runs
+on with its network redirected to the honeypot until its window ends,
+and only then is frozen.
 
 Both are transient systemd scopes, delegated (`Delegate=yes`) so
 systemd lets aegisd move later processes into them; the cgroups stay

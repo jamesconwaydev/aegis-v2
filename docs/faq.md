@@ -6,7 +6,9 @@ Only if you ask it to. It starts in audit mode, which changes nothing
 on the host: its verdicts, `would_throttle` and `would_quarantine`, say
 what it would have done. Set `mode = "enforce"` and it does it. A
 throttled tree runs slowly; a quarantined one is held, frozen and cut
-off from the network until you release or kill it.
+off from the network until you release or kill it. In
+[honeypot mode](honeypot.md) it's watched for a while first, talking to
+a fake internet, then frozen.
 
 ## Why start in audit mode?
 
@@ -67,6 +69,25 @@ verifies it again against the updated RPM database. A pinned binary is
 different: if you replace it, update the pin, or it verifies as
 `modified`.
 
+## Can I watch what a caught process does next?
+
+Yes, from v0.3.0. Set `network = "honeypot"` under `[quarantine]` and
+start `aegis-honeypot.socket`. A quarantined tree then keeps running
+for an hour by default, everything it sends goes to a local honeypot, and the
+incident fills up with the names it looked up, the logins it tried,
+the commands it ran and what it sent. [Honeypot mode](honeypot.md)
+covers it.
+
+## Is the honeypot safe to run?
+
+It's built to fail closed. The tree's traffic is redirected by
+nftables, backed by an eBPF guard on its scope that drops anything not
+bound for the honeypot, and its hold still refuses file writes, unix
+sockets and most devices. The honeypot runs as its own user with no
+capabilities and can't open a network socket. A tree that takes the
+honeypot down only gets itself and every other observed tree frozen.
+The [threat model](threat-model.md#honeypot-mode) lists what's left.
+
 ## Where's the web UI?
 
 There isn't one. Use `aegisctl`, journald, or ship OTLP logs to the
@@ -97,7 +118,8 @@ never contacts anything else.
 
 ## Why does the package require `criu` and `nftables`?
 
-Enforce mode uses `nftables` to cut a quarantined tree off the network.
+Enforce mode uses `nftables` to cut a quarantined tree off the network,
+and in honeypot mode to redirect it.
 `criu` is for live migration, planned for v0.4.0; nothing uses it
 yet.
 

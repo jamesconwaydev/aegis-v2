@@ -17,10 +17,10 @@ incidents on disk; journald, JSON-lines and OTLP log telemetry;
 `aegisctl status`, `preflight` and `incidents`; RPMs for x86_64 and
 aarch64 with a systemd unit and SELinux module.
 
-## v0.2: enforcement (current)
+## v0.2: enforcement (shipped)
 
-v0.2.0 is the current release, and the first that acts. Audit mode is
-still the default. Enforce mode is something you set in the config
+v0.2.0 was the first release that acts. Audit mode is still the
+default. Enforce mode is something you set in the config
 after you've baselined the host, and aegisd refuses it unless the BPF
 LSM is enabled and `nft` is installed. The
 [changelog](../CHANGELOG.md) has the full list; in short:
@@ -44,19 +44,36 @@ LSM is enabled and `nft` is installed. The
 - **OTLP metrics** sit beside the logs, and the environment checks
   read the environment in the kernel at exec.
 
-What v0.2 doesn't do: answer the quarantined tree's traffic, or give it
-a filesystem of its own. Until those land, quarantine means held, frozen
-and cut off, and whatever it wrote before the hold is on disk.
+v0.2.1 to v0.2.3 were fixes: the gaps an nftables reload opened, a TLS
+trust store update, and what the first fuzzing run found.
 
-## v0.3.0: the honeypot (planned)
+## v0.3: the honeypot (current)
 
-- A separate, unprivileged honeypot service that answers a quarantined
-  process's network traffic: DNS, SSH, HTTP and HTTPS, SMTP, and a
-  catch-all for other ports.
-- nftables redirection (DNAT) that sends the quarantined tree's
-  traffic to the honeypot instead of dropping it.
-- Packet captures and a store for captured payloads.
-- STIX 2.1 output of the indicators an incident collects.
+v0.3.0 is the current release. It adds a second kind of quarantine,
+for when you'd rather watch a caught tree than freeze it on the spot.
+`network = "drop"` is still the default and still does exactly what
+v0.2 did. See [honeypot mode](honeypot.md) for the whole of it; in
+short:
+
+- **A tree that keeps talking.** With `network = "honeypot"`, a
+  quarantined tree is held and moved as before but not frozen. Its
+  traffic goes to a local honeypot until `auto_expire_seconds` pass,
+  then it's frozen like any other.
+- **A honeypot that answers.** DNS, SSH with a fake shell, HTTP, HTTPS,
+  SMTP, and a catch-all for every other port, run by an unprivileged
+  service in its own SELinux domain that can't open a network socket.
+- **Redirection that fails closed.** nftables DNAT sends the tree's
+  traffic there, and an eBPF egress guard on its scope drops anything
+  else, nftables reload or not.
+- **Evidence you can hand on.** Every session filed into the incident,
+  a pcap per session and merged by `aegisctl incidents pcap`, payloads
+  by SHA-256, and a STIX 2.1 bundle from `aegisctl incidents stix`.
+- **A tighter hold, in both modes.** A held tree can no longer create
+  packet or netlink sockets, or open tun, macvtap, kvm or vhost devices.
+
+What v0.3 doesn't do: give the tree a filesystem of its own. Writes are
+still refused, so a payload that writes before it calls out stops
+there, and whatever it wrote before the hold is on disk.
 
 ## v0.4.0: live migration (planned)
 

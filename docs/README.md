@@ -1,6 +1,6 @@
 # Aegis v2 documentation
 
-These pages describe v0.2 (currently v0.2.3). Where a page mentions
+These pages describe v0.3 (currently v0.3.0). Where a page mentions
 something later releases will add, it says so and links to the
 [roadmap](roadmap.md).
 
@@ -19,12 +19,15 @@ something later releases will add, it says so and links to the
   `/etc/aegis-v2/config.toml` and the allowlist drop-ins.
 - [Scoring](scoring.md): the weights, decay, thresholds, and how to
   baseline a host in audit mode.
+- [Honeypot mode](honeypot.md): watching a quarantined tree talk to a
+  fake internet, and what it leaves in the incident.
 - [Incidents](incidents.md): what an incident is, where it lives, and
   how to read one.
 - [Telemetry](telemetry.md): the journald, JSON-lines and OTLP outputs,
   field by field.
 - [aegisctl](aegisctl.md): every command, flag and exit code.
-- [SELinux](selinux.md): the `aegisd_t` domain and its one boolean.
+- [SELinux](selinux.md): the `aegisd_t` and `aegis_honeypot_t` domains
+  and the one boolean.
 
 ## Knowing its limits
 
@@ -38,4 +41,4 @@ something later releases will add, it says so and links to the
 - [Architecture](architecture.md): the crates, probes and pipeline.
 - [Development](development.md): building, testing, the e2e harness.
 - [Releasing](releasing.md): versioning and cutting a release.
-- [Roadmap](roadmap.md): what's planned for v0.2.0 and later.
+- [Roadmap](roadmap.md): what's shipped, and what's planned after it.

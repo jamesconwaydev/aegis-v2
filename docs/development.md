@@ -12,8 +12,10 @@ cargo xtask build --release                 # your machine's architecture
 cargo xtask build --arch x86_64 --release   # the other one
 ```
 
-The binaries land in `dist/<arch>/aegisd` and `dist/<arch>/aegisctl`. Drop
-`--release` for a debug build.
+The binaries land in `dist/<arch>/aegisd`, `dist/<arch>/aegisctl` and
+`dist/<arch>/aegis-honeypot`. The honeypot builds in a cargo run of its
+own, so a dependency feature it needs can't hide behind one of aegisd's.
+Drop `--release` for a debug build.
 
 The first run builds the image, which takes a few minutes. After that a clean
 build is about 15 seconds on aarch64 and a minute on emulated x86_64.
@@ -168,8 +170,11 @@ cargo xtask rpm --arch x86_64
 That's a release build, then rpmbuild, both in the container. You get
 two RPMs in `dist/rpm/`: `aegis-v2-0.2.3-1.el10.x86_64.rpm` and the
 noarch `aegis-v2-selinux-0.2.3-1.el10.noarch.rpm`. The spec is
-`packaging/aegis-v2.spec`, the unit is `packaging/aegisd.service`, and
-the policy module lives in `selinux/`.
+`packaging/aegis-v2.spec`, and the units, the honeypot's sysusers and
+tmpfiles entries and the `freeze-quarantine` script sit beside it in
+`packaging/`. The policy module lives in `selinux/`, with the
+honeypot's port labels in `aegis_honeypot_ports.cil`, because a `.te`
+module can't carry them.
 
 Every crate compiled into the binaries ships its licence text in
 `/usr/share/licenses/aegis-v2/THIRD-PARTY-LICENSES`. cargo-about writes
@@ -225,8 +230,11 @@ The harness refuses a host without `/etc/aegis-e2e-host` unless you pass
 `python3-pip` and `strace` if they're missing, and turns SELinux
 enforcing for the run. Afterwards
 it removes the packages it added, the aegis RPMs and
-`/var/lib/aegis-v2`, and puts SELinux back how it found it. `--keep`
-leaves everything installed.
+`/var/lib/aegis-v2`, and puts SELinux back how it found it. It also
+removes the `aegis-honeypot` user and group, `/run/aegis-honeypot` and
+`/var/lib/aegis-honeypot`, each only if the host didn't have it before
+the run. `--keep` leaves everything installed. `--only <name>`, as
+often as you like, runs just those scenarios.
 
 Each scenario runs over a fresh SSH connection, with the incident store
 cleared first. It passes when:
@@ -252,7 +260,7 @@ scenario fails if any of that does.
 "No incident" has to hold for 8 seconds, past aegisd's 6-second hold on
 signals, and an expected incident has 15 seconds to appear.
 
-There are twenty scenarios. Twelve run in audit mode: five attack
+There are thirty scenarios. Twelve run in audit mode: five attack
 simulations (`tmp-dropper`, `memfd-exec`, `ptrace-daemon`, `port-scan`,
 `chain`), five benign workloads that must not trip anything
 (`dnf-install`, `gdb-attach`, `pip-download`, `podman-run`,
@@ -273,10 +281,44 @@ back within one 10-second check and that release takes out that rule
 and leaves the stranger's. `dnf-install-enforce`,
 `podman-run-enforce` and `ssh-login-enforce` must still trip nothing.
 
+Nine more run in enforce mode with `network = "honeypot"`, with the
+honeypot's socket started for them. Each quarantines `aegis-sim
+beacon`, which memfd-execs itself (85) and, once observed, calls out
+every way a payload might: DNS, HTTP by name, HTTPS with and without
+checking the certificate, an SSH login and a command, SMTP with AUTH, a
+raw port. It also tries what must stay refused: IPv6, a unix socket, a
+socket from before the hold, `clone3` into another cgroup, a file
+write, a packet socket, `/dev/net/tun`, a renamed macvtap node and a
+write to a fanotify descriptor. Every address it uses is a
+documentation or benchmarking range, or a name under `.example`, so a
+run that isn't redirected fails instead of reaching anyone.
+
+- `honeypot-capture` checks every session is filed (the HTTP one
+  labelled with its name), the pcap and STIX export are valid, a
+  witness nft table saw nothing leave for anywhere but the honeypot,
+  every refusal held, and release takes every rule.
+- `honeypot-forkbomb` checks `pids.max` stops a fork bomb, and that
+  release unholds every child the kernel held.
+- `honeypot-kill` checks kill clears both chains.
+- `honeypot-expiry` sets a 30-second window and checks the tree is then
+  frozen, with its drop rule and no redirect.
+- `honeypot-nft-reload` reloads nftables mid-observation: the rules come
+  back within one check, and a sniffer on the real interface sees none
+  of the queries the tree sent while they were gone.
+- `honeypot-restart` restarts aegisd and checks the tree is frozen.
+- `honeypot-down-socket`, `honeypot-down-service` and
+  `honeypot-down-wedged` stop the socket, make the service fail at
+  every start, and make it start but never accept. Each tree must end
+  up in drop quarantine, and the last two also check the reason it
+  gives and the count in `aegisctl status`.
+
 Adding a scenario means adding a `[[scenario]]` with a `name`, a shell
 `run` command and an `expect`, plus `mode = "enforce"` and a `check`
-(a shell snippet run under `set -e`) when it needs them.
-`aegis-sim --help` lists the simulators.
+(a shell snippet run under `set -e`) when it needs them. `set` takes
+config lines for that scenario only, such as
+`set = ['network = "honeypot"']`, and `may_fail` lists the action kinds
+it expects to fail, such as `["observe"]`. `aegis-sim --help` lists the
+simulators.
 
 ## Fuzzing
 

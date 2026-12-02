@@ -104,6 +104,13 @@ a held tree waits for one of two commands: `aegisctl incidents release
   BPF LSM programs (no fork, connect, mount, ptrace, module loads or
   writes), freezes it with systemd, and drops its traffic in nftables.
   Nothing gets killed unless you say so.
+- **Or lets it talk, to a honeypot.** Set `network = "honeypot"` and a
+  quarantined tree runs on, held, for an hour by default, with every
+  connection answered by a fake internet on loopback: DNS, SSH with a
+  fake shell, HTTP, HTTPS, SMTP. The incident keeps the names it looked
+  up, the passwords it tried, the commands it typed, a pcap, and a STIX
+  bundle for your threat intel platform. Then it's frozen.
+  [Honeypot mode](docs/honeypot.md) has the details.
 - **Runs tight.** Six capabilities instead of all of them, a read-only
   filesystem outside its own state, socket and log directories, its own
   SELinux domain, and a control socket that answers root only. `/etc`
@@ -131,8 +138,9 @@ The [threat model][wiki-threat] lists every known gap and why it's there.
 ## Documentation
 
 Everything lives in the [wiki][wiki]: installation and uninstalling,
-configuration, scoring and baselining, reading incidents, telemetry,
-`aegisctl`, SELinux, the threat model, troubleshooting and the
+configuration, scoring and baselining, honeypot mode, reading
+incidents, telemetry, `aegisctl`, SELinux, the threat model,
+troubleshooting and the
 [roadmap](docs/roadmap.md). The same pages are in [`docs/`](docs),
 versioned with each release.
 
