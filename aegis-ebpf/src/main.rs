@@ -65,6 +65,7 @@ static OFFSETS: KernelOffsets = KernelOffsets {
     init_net_inum: 0,
     path_dentry: 0,
     dentry_name: 0,
+    inode_i_rdev: 0,
 };
 
 /// Volatile, so the compiler can't fold the zero the object ships with.
@@ -79,6 +80,12 @@ pub(crate) use off;
 #[inline(always)]
 pub(crate) fn read<T: Default>(base: *const u8, off: usize) -> T {
     unsafe { bpf_probe_read_kernel(base.wrapping_add(off) as *const T) }.unwrap_or_default()
+}
+
+/// As `read`, but None on a fault, for a check that must fail closed.
+#[inline(always)]
+pub(crate) fn try_read<T>(base: *const u8, off: usize) -> Option<T> {
+    unsafe { bpf_probe_read_kernel(base.wrapping_add(off) as *const T) }.ok()
 }
 
 #[inline(always)]

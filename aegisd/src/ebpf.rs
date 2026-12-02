@@ -346,6 +346,7 @@ fn kernel_offsets(btf: &btf::Btf) -> Result<KernelOffsets> {
         init_net_inum: init_net_inum()?,
         path_dentry: btf.offset("path", "dentry")?,
         dentry_name: btf.offset("dentry", "d_name")? + btf.offset("qstr", "name")?,
+        inode_i_rdev: btf.offset("inode", "i_rdev")?,
     })
 }
 
@@ -422,6 +423,8 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
         ("aegis_hold_write", "file_permission"),
         ("aegis_hold_userns", "userns_create"),
         ("aegis_hold_kill", "task_kill"),
+        ("aegis_hold_socket", "socket_create"),
+        ("aegis_hold_open", "file_open"),
     ] {
         let p: &mut Lsm = prog(&mut ebpf, name)?;
         p.load(hook, &kernel_btf)

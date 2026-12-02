@@ -32,7 +32,7 @@ use aya_ebpf::{
     programs::{LsmContext, SkBuffContext},
 };
 
-use crate::{off, read};
+use crate::{off, read, try_read};
 
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
@@ -227,6 +227,11 @@ pub fn aegis_hold_write(ctx: LsmContext) -> i32 {
         let file: *const u8 = ctx.arg(0);
         let inode: u64 = read(file, off!(file_f_inode));
         let mode: u16 = read(inode as *const u8, off!(inode_i_mode));
+        // Most writes an observed tree makes are to sockets: decided
+        // here, with no more reads.
+        if aegis_common::is_socket(mode) {
+            return 0;
+        }
         let sb: u64 = read(inode as *const u8, off!(inode_i_sb));
         let magic: u64 = read(sb as *const u8, off!(super_block_s_magic));
         let dentry: u64 = read(file, off!(file_f_path) + off!(path_dentry));
@@ -237,6 +242,43 @@ pub fn aegis_hold_write(ctx: LsmContext) -> i32 {
         }
     }
     -EPERM
+}
+
+/// No socket but IPv4, IPv6 or unix for a held task, open hold or
+/// plain: a packet socket given to vhost-net or a tap would send past
+/// every hook here, nft and the guard.
+#[lsm(hook = "socket_create")]
+pub fn aegis_hold_socket(ctx: LsmContext) -> i32 {
+    let family: i32 = ctx.arg(0);
+    let kern: i32 = ctx.arg(3);
+    if aegis_common::hold_may_create_socket(family, kern != 0) {
+        return 0;
+    }
+    deny(EPERM)
+}
+
+/// No tun/tap, kvm or vhost device for a held task, open hold or plain:
+/// each puts packets on the wire past the socket hooks, nft and the
+/// guard. Fails closed: a held task's open whose inode can't be read is
+/// refused.
+#[lsm(hook = "file_open")]
+pub fn aegis_hold_open(ctx: LsmContext) -> i32 {
+    if held().is_none() {
+        return 0;
+    }
+    let file: *const u8 = ctx.arg(0);
+    let inode = try_read::<u64>(file, off!(file_f_inode)).map(|i| i as *const u8);
+    let mode = inode.and_then(|i| try_read::<u16>(i, off!(inode_i_mode)));
+    let rdev = inode.and_then(|i| try_read::<u32>(i, off!(inode_i_rdev)));
+    let dentry = try_read::<u64>(file, off!(file_f_path) + off!(path_dentry));
+    let name = dentry
+        .and_then(|d| try_read::<u64>(d as *const u8, off!(dentry_name)))
+        .and_then(|n| try_read::<u64>(n as *const u8, 0));
+    if aegis_common::hold_may_open(mode, rdev, name) {
+        0
+    } else {
+        -EPERM
+    }
 }
 
 #[lsm(hook = "userns_create")]
