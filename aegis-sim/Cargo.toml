@@ -13,3 +13,6 @@ clap = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# beacon's SSH step: a real client logging in and running a command.
+russh = { version = "0.65", default-features = false, features = ["ring"] }
+tokio = { workspace = true, features = ["net", "rt", "time"] }

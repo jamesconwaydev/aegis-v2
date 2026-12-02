@@ -60,6 +60,8 @@ version = "0.2.3"
 dependencies = [
  "clap",
  "libc",
+ "russh",
+ "tokio",
 ]
 
 [[package]]
