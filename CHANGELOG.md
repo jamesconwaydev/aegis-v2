@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `aegisd --check-config` accepted an OTLP endpoint or webhook URL with
+  no host, such as `http:///v1/logs` or `https://:8443/hook`, and every
+  export then failed at runtime. It now refuses them with "has no
+  host". A URL with a space gets its own message too, instead of one
+  that said it was empty or had control characters.
+
 ## [0.2.3] - 2026-10-28
 
 I started fuzzing the parsers that read what Aegis doesn't control, and

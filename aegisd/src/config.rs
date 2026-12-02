@@ -339,6 +339,7 @@ impl OtlpConfig {
         validate_http(
             "otlp endpoint",
             &self.endpoint,
+            true,
             self.timeout_secs,
             &self.headers,
             "[telemetry.otlp.headers]",
@@ -346,12 +347,13 @@ impl OtlpConfig {
     }
 }
 
-/// The rule for every outbound HTTP target: http or https, no
+/// The rule for every outbound HTTP target: http or https, a host, no
 /// credentials in the URL, sane timeout, headers that can't smuggle a
 /// second header.
 fn validate_http(
     what: &str,
     url: &str,
+    show_url: bool,
     timeout_secs: u64,
     headers: &BTreeMap<String, String>,
     table: &str,
@@ -366,8 +368,27 @@ fn validate_http(
             "{what} must not carry user:pass@; put credentials in {table}"
         ));
     }
-    if host.is_empty() || bad(url) || url.contains(' ') {
-        return Err(format!("{what} is empty or has control characters"));
+    if bad(url) {
+        return Err(format!("{what} has control characters"));
+    }
+    if url.contains(' ') {
+        return Err(format!("{what} must not contain spaces"));
+    }
+    // The authority ends at the path, query or fragment; the host is
+    // what's left once a `:port` is dropped (an IPv6 literal keeps its
+    // brackets, colons and all).
+    let authority = host.split(['/', '?', '#']).next().unwrap_or_default();
+    let name = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    if name.is_empty() {
+        // A webhook URL can carry a token, so only the endpoint is echoed.
+        return Err(if show_url {
+            format!("{what} has no host (got {url:?})")
+        } else {
+            format!("{what} has no host")
+        });
     }
     if timeout_secs == 0 {
         return Err(format!("{what} timeout_secs must be at least 1"));
@@ -430,6 +451,7 @@ impl WebhookConfig {
         validate_http(
             "webhook url",
             &self.url,
+            false,
             self.timeout_secs,
             &self.headers,
             "[telemetry.webhook.headers]",
@@ -965,10 +987,31 @@ mod tests {
             "endpoint = \"http://h\"\ntimeout_secs = 0",
             "endpoint = \"http://h\"\n[telemetry.otlp.headers]\n\"Bad Name\" = \"v\"",
             "endpoint = \"http://h\"\n[telemetry.otlp.headers]\nX = \"a\\r\\nB: c\"",
+            "endpoint = \"http:///v1/logs\"",
+            "endpoint = \"http://:4318\"",
+            "endpoint = \"https://\"",
+            "endpoint = \"http://[]:4318\"",
+            "endpoint = \"http://?x\"",
         ] {
             let r = load(&t, &format!("[telemetry.otlp]\n{bad}\n"));
             assert!(r.is_err(), "{bad}");
         }
+        for good in [
+            "http://h",
+            "http://h:4318/v1/logs",
+            "http://[::1]:4318",
+            "https://[fd00::1]/v1/logs",
+        ] {
+            let r = load(&t, &format!("[telemetry.otlp]\nendpoint = {good:?}\n"));
+            assert!(r.is_ok(), "{good}: {r:?}");
+        }
+        let e = load(&t, "[telemetry.otlp]\nendpoint = \"http:///v1/logs\"\n").unwrap_err();
+        assert_eq!(
+            e.message,
+            "otlp endpoint has no host (got \"http:///v1/logs\")"
+        );
+        let e = load(&t, "[telemetry.otlp]\nendpoint = \"http://h/a b\"\n").unwrap_err();
+        assert_eq!(e.message, "otlp endpoint must not contain spaces");
     }
 
     #[test]
@@ -992,10 +1035,21 @@ mod tests {
             "url = \"https://user:pw@h/x\"",
             "url = \"http://h\"\ntimeout_secs = 0",
             "url = \"http://h\"\n[telemetry.webhook.headers]\nX = \"a\\r\\nB: c\"",
+            "url = \"https:///x\"",
+            "url = \"https://:8443/hook\"",
         ] {
             let r = load(&t, &format!("[[telemetry.webhook]]\n{bad}\n"));
             assert!(r.is_err(), "{bad}");
         }
+        // The URL can carry a token, so the message leaves it out.
+        let e = load(
+            &t,
+            "[[telemetry.webhook]]\nurl = \"https://:8443/s3cret\"\n",
+        )
+        .unwrap_err();
+        assert_eq!(e.message, "webhook url has no host");
+        let e = load(&t, "[[telemetry.webhook]]\nurl = \"https://h/a b\"\n").unwrap_err();
+        assert_eq!(e.message, "webhook url must not contain spaces");
     }
 
     #[test]
