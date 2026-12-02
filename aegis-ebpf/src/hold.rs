@@ -18,8 +18,9 @@
 //! parent was held, or before an open hold was closed, still yields a
 //! held child.
 //!
-//! `aegis_guard` sits on the quarantine slice's egress and drops whatever
-//! isn't IPv4 to the honeypot, in case the nft redirect is ever missing.
+//! `aegis_guard` sits on the egress of each observed tree's scope and
+//! drops whatever isn't IPv4 to the honeypot, in case the nft redirect is
+//! ever missing.
 //!
 //! Separately, `ptrace_access_check` keeps everyone but aegisd itself
 //! from attaching to aegisd (`AEGISD[0]`), held or not.
@@ -308,7 +309,7 @@ pub fn aegis_hold_kill(ctx: LsmContext) -> i32 {
     }
 }
 
-/// Egress from the quarantine slice: only IPv4 TCP or UDP to
+/// Egress from an observed tree's scope: only IPv4 TCP or UDP to
 /// 127.77.0.0/16 on a `GUARD_PORTS` port gets out; 1 passes, 0 drops.
 #[cgroup_skb(egress)]
 pub fn aegis_guard(ctx: SkBuffContext) -> i32 {

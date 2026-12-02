@@ -556,7 +556,7 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
         attached(name, format!("lsm/{hook}"));
     }
 
-    // Verified now, attached to the quarantine slice by the enforcer.
+    // Verified now, attached to each observed tree's scope by the enforcer.
     let guard: &mut CgroupSkb = prog(&mut ebpf, "aegis_guard")?;
     guard.load().context("loading cgroup_skb/egress")?;
 
