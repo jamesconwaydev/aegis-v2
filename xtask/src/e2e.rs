@@ -287,11 +287,19 @@ const SWEPT: &str = "! systemctl list-units --all --no-legend 'aegis-incident-*'
      && ! systemctl is-active -q aegis-honeypot.socket aegis-honeypot.service";
 const SHA_ETC: &str = "find /etc -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum";
 const PREREQS: [&str; 4] = ["gdb", "podman", "python3-pip", "strace"];
-/// What the package makes for the honeypot that `dnf remove` leaves: its
-/// user and group (sysusers), the tmpfiles directory, and the keys and
-/// CA it makes at first start in its state directory.
-const HONEYPOT_LEFT: &str = "getent passwd aegis-honeypot || getent group aegis-honeypot \
-     || test -e /run/aegis-honeypot || test -e /var/lib/aegis-honeypot";
+/// What the package makes for the honeypot that `dnf remove` leaves, as
+/// (is it there, remove it): its user and group (sysusers), the tmpfiles
+/// directory, and the keys and CA it makes at first start in its state
+/// directory.
+const HONEYPOT_LEFT: [(&str, &str); 4] = [
+    ("getent passwd aegis-honeypot", "userdel aegis-honeypot"),
+    ("getent group aegis-honeypot", "groupdel aegis-honeypot"),
+    ("test -e /run/aegis-honeypot", "rm -rf /run/aegis-honeypot"),
+    (
+        "test -e /var/lib/aegis-honeypot",
+        "rm -rf /var/lib/aegis-honeypot",
+    ),
+];
 const INCIDENTS: &str = "/var/lib/aegis-v2/incidents";
 /// How long "no incident" must hold before it counts: past aegisd's 6 s
 /// verification hold, so a signal still waiting on a verdict is scored.
@@ -342,8 +350,13 @@ pub fn run(args: Args) -> Result<()> {
     // Read-only facts cleanup needs; every change to the host happens
     // inside the closure, so a failure part-way still cleans up.
     let orig_enforce = remote.check("getenforce")?.trim().to_string();
-    // Removed at the end only if none of it was here before.
-    let honeypot_before = remote.try_run(HONEYPOT_LEFT).map(|r| r.0).unwrap_or(true);
+    // Each removed at the end only if it wasn't here before (an
+    // unanswered query counts as there).
+    let honeypot_added: Vec<&str> = HONEYPOT_LEFT
+        .iter()
+        .filter(|(there, _)| !remote.try_run(there).map(|r| r.0).unwrap_or(true))
+        .map(|(_, rm)| *rm)
+        .collect();
     // Record which prerequisites we add, so cleanup removes only those
     // (an unanswered query counts as present: never remove what we
     // didn't add).
@@ -409,7 +422,7 @@ pub fn run(args: Args) -> Result<()> {
         &remote_rpms,
         &added,
         &orig_enforce,
-        honeypot_before,
+        &honeypot_added,
         args.keep,
     );
 
@@ -816,7 +829,7 @@ fn cleanup(
     remote_rpms: &[String],
     added: &[&str],
     orig_enforce: &str,
-    honeypot_before: bool,
+    honeypot_added: &[&str],
     keep: bool,
 ) {
     // In case a run stopped part-way through an enforce scenario.
@@ -833,11 +846,9 @@ fn cleanup(
         let _ = remote.try_run("systemctl stop aegis.slice; systemctl daemon-reload");
         // Runtime-created state rpm doesn't own, so erase leaves it behind.
         let _ = remote.try_run("rm -rf /var/lib/aegis-v2");
-        if !honeypot_before {
-            let _ = remote.try_run(
-                "userdel aegis-honeypot 2>/dev/null; groupdel aegis-honeypot 2>/dev/null; \
-                 rm -rf /run/aegis-honeypot /var/lib/aegis-honeypot",
-            );
+        // userdel takes a same-named group with it; groupdel then fails.
+        for rm in honeypot_added {
+            let _ = remote.try_run(rm);
         }
         if !added.is_empty() {
             let _ = remote.try_run(&format!("dnf -y remove {}", added.join(" ")));
