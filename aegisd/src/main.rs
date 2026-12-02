@@ -209,10 +209,8 @@ impl Verifying {
 /// leaves the honeypot on what it last read, so it warns, not stops.
 fn hand_honeypot(c: &Config) {
     let path = Path::new(config::HONEYPOT_FILE);
-    match config::write_honeypot_file(c, path, config::honeypot_gid) {
-        Ok(None) => {}
-        Ok(Some(w)) => eprintln!("aegisd: warning: {w}"),
-        Err(e) => eprintln!("aegisd: warning: writing {}: {e}", path.display()),
+    if let Err(e) = config::write_honeypot_file(c, path) {
+        eprintln!("aegisd: warning: writing {}: {e}", path.display());
     }
 }
 

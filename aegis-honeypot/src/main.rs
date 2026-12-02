@@ -36,7 +36,7 @@ use session::{Slots, FLOOR};
 
 /// aegisd writes the `[honeypot]` table here, and only that: its own
 /// config is root's alone and can hold secrets.
-const CONFIG: &str = "/run/aegis-honeypot.toml";
+const CONFIG: &str = "/run/aegis-honeypot/config.toml";
 /// The unit's StateDirectory, when systemd doesn't say.
 const STATE: &str = "/var/lib/aegis-honeypot";
 
@@ -85,28 +85,17 @@ fn config(src: &str) -> Result<HoneypotConfig> {
     Ok(toml::from_str::<File>(src)?.honeypot)
 }
 
-/// The sockets systemd passed (sd_listen_fds(3)) as (name, fd).
-fn listen_fds(
-    pid: Option<&str>,
-    fds: Option<&str>,
-    names: Option<&str>,
-    me: u32,
-) -> Result<Vec<(String, RawFd)>> {
+/// The sockets systemd passed (sd_listen_fds(3)).
+fn listen_fds(pid: Option<&str>, fds: Option<&str>, me: u32) -> Result<Vec<RawFd>> {
     if pid.and_then(|p| p.parse::<u32>().ok()) != Some(me) {
         bail!("no sockets from systemd; start aegis-honeypot.socket, not the service");
     }
-    let n: usize = fds
+    let n: RawFd = fds
         .and_then(|n| n.parse().ok())
+        .filter(|&n| n >= 0)
         .context("LISTEN_FDS is not a count")?;
-    let names: Vec<&str> = names
-        .context("LISTEN_FDNAMES is not set")?
-        .split(':')
-        .collect();
-    if names.len() != n {
-        bail!("{n} sockets from systemd but {} names", names.len());
-    }
     // sd_listen_fds(3): the first passed fd is always 3.
-    Ok(names.into_iter().map(String::from).zip(3..).collect())
+    Ok((3..3 + n).collect())
 }
 
 /// An int-valued SOL_SOCKET option of `fd`, or None when it has none.
@@ -128,6 +117,49 @@ fn listening(fd: RawFd) -> bool {
 /// Whether `fd` is a datagram socket, as dns-udp must be.
 fn datagram(fd: RawFd) -> bool {
     sockopt(fd, libc::SO_TYPE) == Some(libc::SOCK_DGRAM)
+}
+
+/// The local port `fd` is bound to, IPv4 or IPv6.
+fn local_port(fd: RawFd) -> Option<u16> {
+    // SAFETY: zeroed is a valid sockaddr_storage, and getsockname writes
+    // at most `len` bytes into it; a bad fd is only an error.
+    let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe { libc::getsockname(fd, (&raw mut sa).cast(), &mut len) } != 0 {
+        return None;
+    }
+    // SAFETY: ss_family says which of the two the storage holds.
+    match libc::c_int::from(sa.ss_family) {
+        libc::AF_INET => Some(u16::from_be(unsafe {
+            (*(&raw const sa).cast::<libc::sockaddr_in>()).sin_port
+        })),
+        libc::AF_INET6 => Some(u16::from_be(unsafe {
+            (*(&raw const sa).cast::<libc::sockaddr_in6>()).sin6_port
+        })),
+        _ => None,
+    }
+}
+
+/// Which of the honeypot's sockets `fd` is: `tcp`, `dns-tcp` or
+/// `dns-udp`. A socket unit gives every socket it passes the same name,
+/// so they're told apart by type and port. A port that isn't in
+/// `[honeypot]` means the unit and aegisd's config disagree, and
+/// aegisd's redirects would land on nothing: that refuses.
+fn role(fd: RawFd, cfg: &HoneypotConfig) -> Result<&'static str> {
+    let port = local_port(fd);
+    Ok(match (datagram(fd), listening(fd), port) {
+        (true, _, Some(p)) if p == cfg.dns_port => "dns-udp",
+        (false, true, Some(p)) if p == cfg.dns_port => "dns-tcp",
+        (false, true, Some(p)) if p == cfg.tcp_port => "tcp",
+        _ => bail!(
+            "socket fd {fd} on port {} is none of a listener on tcp_port {}, a \
+             listener on dns_port {} or a datagram socket on dns_port; \
+             aegis-honeypot.socket's ports must match [honeypot] in aegisd's config",
+            port.map_or("unknown".into(), |p| p.to_string()),
+            cfg.tcp_port,
+            cfg.dns_port
+        ),
+    })
 }
 
 /// systemd's StateDirectory, the first one when it lists several. The
@@ -173,33 +205,30 @@ fn run() -> Result<()> {
             format!("{CONFIG} (aegisd writes it when quarantine.network = \"honeypot\")")
         })?;
     let env = |k| std::env::var(k).ok();
-    let fds = listen_fds(
+    let mut by_role: Vec<(&str, RawFd)> = Vec::new();
+    for fd in listen_fds(
         env("LISTEN_PID").as_deref(),
         env("LISTEN_FDS").as_deref(),
-        env("LISTEN_FDNAMES").as_deref(),
         std::process::id(),
-    )?;
-    let fd = |name: &str| -> Result<Option<RawFd>> {
-        let Some(&(_, fd)) = fds.iter().find(|(n, _)| n == name) else {
-            return Ok(None);
-        };
-        if !listening(fd) {
-            bail!("socket {name} (fd {fd}) is not listening; check aegis-honeypot.socket");
+    )? {
+        let r = role(fd, &cfg)?;
+        if by_role.iter().any(|&(n, _)| n == r) {
+            bail!("two {r} sockets from systemd; check aegis-honeypot.socket");
         }
-        Ok(Some(fd))
-    };
-    let tcp = fd("tcp")?.context("systemd passed no socket named tcp")?;
-    let dns = fd("dns-tcp")?;
-    let dns_udp = match fds.iter().find(|(n, _)| n == "dns-udp") {
-        Some(&(_, fd)) if datagram(fd) => {
-            udp::pktinfo(fd).context("dns-udp: IP_PKTINFO")?;
-            Some(fd)
-        }
-        Some(&(_, fd)) => {
-            bail!("socket dns-udp (fd {fd}) is not a datagram socket; check aegis-honeypot.socket")
-        }
-        None => None,
-    };
+        by_role.push((r, fd));
+    }
+    let fd = |r: &str| by_role.iter().find(|&&(n, _)| n == r).map(|&(_, fd)| fd);
+    let tcp = fd("tcp").with_context(|| {
+        format!(
+            "systemd passed no listener on tcp_port {}; check aegis-honeypot.socket",
+            cfg.tcp_port
+        )
+    })?;
+    let dns = fd("dns-tcp");
+    let dns_udp = fd("dns-udp");
+    if let Some(d) = dns_udp {
+        udp::pktinfo(d).context("dns-udp: IP_PKTINFO")?;
+    }
     // Once, here: each session checks free space on it before creating
     // anything of its own.
     let state = state(env("STATE_DIRECTORY").as_deref());
@@ -428,33 +457,53 @@ mod tests {
     }
 
     #[test]
-    fn systemd_sockets_by_name() {
-        let got = listen_fds(Some("42"), Some("3"), Some("tcp:dns-tcp:dns-udp"), 42).unwrap();
-        assert_eq!(
-            got,
-            [
-                ("tcp".to_string(), 3),
-                ("dns-tcp".to_string(), 4),
-                ("dns-udp".to_string(), 5)
-            ]
-        );
+    fn systemd_sockets_start_at_fd_3() {
+        assert_eq!(listen_fds(Some("42"), Some("3"), 42).unwrap(), [3, 4, 5]);
+        assert!(listen_fds(Some("42"), Some("0"), 42).unwrap().is_empty());
     }
 
     #[test]
-    fn sockets_for_someone_else_or_miscounted_are_refused() {
-        for (pid, n, names) in [
-            (None, Some("1"), Some("tcp")),
-            (Some("41"), Some("1"), Some("tcp")),
-            (Some("42"), None, Some("tcp")),
-            (Some("42"), Some("x"), Some("tcp")),
-            (Some("42"), Some("2"), Some("tcp")),
-            (Some("42"), Some("1"), Some("tcp:dns-tcp")),
-            (Some("42"), Some("1"), None),
+    fn sockets_for_someone_else_or_uncounted_are_refused() {
+        for (pid, n) in [
+            (None, Some("1")),
+            (Some("41"), Some("1")),
+            (Some("42"), None),
+            (Some("42"), Some("x")),
+            (Some("42"), Some("-1")),
         ] {
-            assert!(
-                listen_fds(pid, n, names, 42).is_err(),
-                "{pid:?} {n:?} {names:?}"
-            );
+            assert!(listen_fds(pid, n, 42).is_err(), "{pid:?} {n:?}");
         }
+    }
+
+    #[test]
+    fn sockets_are_told_apart_by_type_and_port() {
+        use std::os::fd::AsRawFd;
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dns = std::net::TcpListener::bind("[::1]:0")
+            .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let dns_port = dns.local_addr().unwrap().port();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg = |tcp_port, dns_port| HoneypotConfig {
+            tcp_port,
+            dns_port,
+            ..HoneypotConfig::default()
+        };
+        let c = cfg(tcp.local_addr().unwrap().port(), dns_port);
+        assert_eq!(role(tcp.as_raw_fd(), &c).unwrap(), "tcp");
+        assert_eq!(role(dns.as_raw_fd(), &c).unwrap(), "dns-tcp");
+        let c = cfg(c.tcp_port, udp.local_addr().unwrap().port());
+        assert_eq!(role(udp.as_raw_fd(), &c).unwrap(), "dns-udp");
+
+        // A unit out of step with [honeypot] is refused, and says so.
+        let off = cfg(1, 2);
+        for fd in [tcp.as_raw_fd(), udp.as_raw_fd(), -1] {
+            let e = format!("{:#}", role(fd, &off).unwrap_err());
+            assert!(e.contains("must match [honeypot]"), "{e}");
+        }
+        // A connected stream on the tcp port is no listener.
+        let conn = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+        let c = cfg(conn.local_addr().unwrap().port(), 2);
+        assert!(role(conn.as_raw_fd(), &c).is_err());
     }
 }
