@@ -51,9 +51,10 @@ gh attestation verify aegis-v2-0.3.0-1.el10.x86_64.rpm \
     --repo jamesconwaydev/aegis-v2
 ```
 
-`dnf` pulls in `nftables` and `criu`, which the package requires.
-Enforce mode uses `nftables`; `criu` waits for live migration in
-v0.4.0 (see the [roadmap](roadmap.md)).
+`dnf` pulls in `nftables` and `criu`, which the package requires, and
+`acl`, which its post-install step uses. `criu` brings `libnet` and
+`protobuf-c` with it. Enforce mode uses `nftables`; `criu` waits for
+live migration in v0.4.0 (see the [roadmap](roadmap.md)).
 When `selinux-policy-targeted` is installed, as it is on every stock
 Rocky host, `aegis-v2` requires the matching `aegis-v2-selinux`, so
 install the two together.
@@ -174,6 +175,15 @@ rm -rf /var/lib/aegis-honeypot               # the honeypot's CA and keys
 
 The `aegis-honeypot` user and group stay, as users made by a package
 usually do. `userdel aegis-honeypot` removes both.
+
+If you edited `/etc/aegis-v2/config.toml`, `dnf remove` keeps your copy
+as `/etc/aegis-v2/config.toml.rpmsave`, which is how rpm treats any
+edited config file. For a clean slate, also run:
+
+```sh
+rm -rf /etc/aegis-v2
+userdel aegis-honeypot
+```
 
 `dnf remove` leaves incidents and logs in place, because aegisd created
 them at run time and the RPM doesn't own them. When no incident scope is
