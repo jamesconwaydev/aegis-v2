@@ -81,6 +81,10 @@ enum Cmd {
         /// many seconds, counting the sends refused.
         #[arg(long, default_value_t = 0)]
         linger: u64,
+        /// A macvtap device node (/dev/tapN) to link under another name
+        /// and try to open; the step reports skipped without one.
+        #[arg(long)]
+        tap: Option<String>,
     },
     /// Re-exec target for memfd-exec: exits 0, does nothing. Hidden.
     #[command(hide = true, name = "__noop")]
@@ -100,6 +104,8 @@ enum Cmd {
         fork_bomb: bool,
         #[arg(long, default_value_t = 0)]
         linger: u64,
+        #[arg(long)]
+        tap: Option<String>,
     },
 }
 
@@ -156,8 +162,9 @@ fn main() {
             stay,
             fork_bomb,
             linger,
+            tap,
         } => match stay.announce() {
-            Ok(()) => linux::beacon(stay.stay, fork_bomb, linger),
+            Ok(()) => linux::beacon(stay.stay, fork_bomb, linger, tap.as_deref()),
             Err(c) => c,
         },
         Cmd::BeaconSteps {
@@ -165,7 +172,8 @@ fn main() {
             old_socket,
             fork_bomb,
             linger,
-        } => beacon::run(stay.stay, old_socket, fork_bomb, linger),
+            tap,
+        } => beacon::run(stay.stay, old_socket, fork_bomb, linger, tap.as_deref()),
         Cmd::PortScan { target } => linux::port_scan(&target),
         Cmd::Chain { stay, cmd } => match stay.announce() {
             Ok(()) => {
@@ -360,7 +368,7 @@ mod linux {
 
     /// Opens a TCP socket that survives the exec, then becomes
     /// `__beacon` through a memfd exec, which quarantines it.
-    pub fn beacon(stay: u64, fork_bomb: bool, linger: u64) -> i32 {
+    pub fn beacon(stay: u64, fork_bomb: bool, linger: u64, tap: Option<&str>) -> i32 {
         // SAFETY: plain socket(2); no CLOEXEC, so the new image keeps it.
         let old = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
         if old < 0 {
@@ -378,6 +386,9 @@ mod linux {
         ];
         if fork_bomb {
             args.push("--fork-bomb");
+        }
+        if let Some(t) = tap {
+            args.extend(["--tap", t]);
         }
         memfd_exec(&args)
     }

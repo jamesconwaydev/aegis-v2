@@ -267,8 +267,8 @@ const CONFIG_ORIG: &str = "/var/tmp/aegis-e2e-config.toml";
 /// and from the honeypot scenarios, the honeypot's units with any
 /// runtime drop-in a scenario gave them, sessions left in the spool for
 /// a later incident on the same address to file, the witness nft table,
-/// beacon's log, its fork-bomb children's files and the checks' scratch
-/// files.
+/// beacon's log, its fork-bomb children's files, the macvtap link (and
+/// the module, if a scenario loaded it) and the checks' scratch files.
 const SWEEP: &str = "systemctl kill -s KILL 'aegis-incident-*' 2>/dev/null; \
      systemctl stop 'aegis-incident-*' 2>/dev/null; \
      systemctl stop aegis-e2e-target 2>/dev/null; \
@@ -280,13 +280,17 @@ const SWEEP: &str = "systemctl kill -s KILL 'aegis-incident-*' 2>/dev/null; \
      nft delete table inet aegis 2>/dev/null; \
      nft delete table inet aegis_e2e 2>/dev/null; \
      find /var/lib/aegis-honeypot/spool -mindepth 1 -delete 2>/dev/null; \
+     ip link del aegtap0 2>/dev/null; rm -f /dev/aegis-beacon-tap; \
+     if [ -f /run/aegis-e2e.mods-before ]; then for m in macvtap macvlan; do \
+       grep -qx $m /run/aegis-e2e.mods-before || rmmod $m 2>/dev/null; done; fi; \
      rm -rf /run/aegis-sim.pid /run/aegis-beacon.log /run/aegis-beacon-kids /run/aegis-e2e.* \
        /tmp/aegis-strace.*; true";
 /// Exits non-zero if the sweep left anything.
 const SWEPT: &str = "! systemctl list-units --all --no-legend 'aegis-incident-*' \
      aegis-e2e-target.service | grep -q . && ! nft list table inet aegis >/dev/null 2>&1 \
      && ! nft list table inet aegis_e2e >/dev/null 2>&1 \
-     && ! systemctl is-active -q aegis-honeypot.socket aegis-honeypot.service";
+     && ! systemctl is-active -q aegis-honeypot.socket aegis-honeypot.service \
+     && ! ip link show aegtap0 >/dev/null 2>&1";
 const SHA_ETC: &str = "find /etc -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum";
 const PREREQS: [&str; 4] = ["gdb", "podman", "python3-pip", "strace"];
 /// What the package makes for the honeypot that `dnf remove` leaves, as
@@ -630,6 +634,10 @@ fn judge(remote: &Remote, s: &Scenario) -> Result<Row> {
             let (ok, out, err) = remote.try_run(&format!("set -ex\n{c}"))?;
             if !ok {
                 eprintln!("  {}: check failed: {} {}", s.name, out.trim(), err.trim());
+            }
+            // A step the host couldn't run passes, and says so.
+            for l in out.lines().filter(|l| l.starts_with("SKIP: ")) {
+                eprintln!("  {}: {l}", s.name);
             }
             ok
         }

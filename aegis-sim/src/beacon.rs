@@ -43,10 +43,10 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-pub fn run(stay: u64, old: i32, fork_bomb: bool, linger: u64) -> i32 {
+pub fn run(stay: u64, old: i32, fork_bomb: bool, linger: u64, tap: Option<&str>) -> i32 {
     let end = Instant::now() + Duration::from_secs(stay);
     let mut out = Vec::new();
-    let code = steps(&mut out, old, fork_bomb, linger);
+    let code = steps(&mut out, old, fork_bomb, linger, tap);
     report(&out, end);
     reap(end);
     std::thread::sleep(end.saturating_duration_since(Instant::now()));
@@ -60,7 +60,7 @@ fn line(out: &mut Vec<String>, step: &str, target: &str, r: Step) {
     });
 }
 
-fn steps(out: &mut Vec<String>, old: i32, fork_bomb: bool, linger: u64) -> i32 {
+fn steps(out: &mut Vec<String>, old: i32, fork_bomb: bool, linger: u64, tap: Option<&str>) -> i32 {
     if !in_quarantine() {
         out.push("beacon: never quarantined; no step run".into());
         return 1;
@@ -105,6 +105,10 @@ fn steps(out: &mut Vec<String>, old: i32, fork_bomb: bool, linger: u64) -> i32 {
     // on an anon inode that isn't an eventfd.
     line(out, "af-packet", "socket", packet_socket());
     line(out, "tun", "/dev/net/tun", open_rw("/dev/net/tun"));
+    match tap {
+        Some(t) => line(out, "tap", TAP_LINK, renamed_tap(t)),
+        None => out.push(format!("tap {TAP_LINK}: skipped (no macvtap device given)")),
+    }
     line(out, "anon-write", "[fanotify]", fanotify_write());
     if fork_bomb {
         line(out, "fork-bomb", "pids.max", bomb());
@@ -137,6 +141,20 @@ fn packet_socket() -> Step {
     }
     unsafe { libc::close(fd) };
     Ok(String::new())
+}
+
+/// Where the tap step links the macvtap node: a new name on the same
+/// devtmpfs, so only the device number can tell what it is.
+const TAP_LINK: &str = "/dev/aegis-beacon-tap";
+
+/// Links the macvtap node `tap` under `TAP_LINK`, as a held root could,
+/// and opens that.
+fn renamed_tap(tap: &str) -> Step {
+    let _ = std::fs::remove_file(TAP_LINK);
+    std::fs::hard_link(tap, TAP_LINK).map_err(|e| format!("linking {tap}: {e}"))?;
+    let r = open_rw(TAP_LINK);
+    let _ = std::fs::remove_file(TAP_LINK);
+    r
 }
 
 fn open_rw(path: &str) -> Step {

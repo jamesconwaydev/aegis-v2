@@ -14,7 +14,8 @@
 # "quarantined" where audit expects "would_...". Afterwards the harness
 # kills each quarantined incident and releases each throttled one, puts
 # the config back and removes whatever is left. `check`, if given, runs
-# under `set -e` once the verdict settles and must exit 0.
+# under `set -e` once the verdict settles and must exit 0; each line it
+# prints starting `SKIP: ` (a step this host couldn't run) is shown.
 #
 # The harness installs aegis-sim at two paths: /usr/local/bin/aegis-sim,
 # for scenarios that test a signal on its own, and /tmp/aegis-sim, so a
@@ -363,7 +364,19 @@ table inet aegis_e2e {
   }
 }
 NFT
-setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/run/aegis-beacon.log 2>&1
+# A macvtap device, if this host can make one, for beacon to open under
+# another name: its number is handed out at load, after aegisd started,
+# so only the refresh before the hold can know it. The sweep deletes it,
+# and unloads macvtap and macvlan unless they were loaded before.
+lsmod | awk 'NR > 1 {print $1}' > /run/aegis-e2e.mods-before
+IF=$(ip route show default | awk '{print $5; exit}')
+TAP=
+if ip link add link "$IF" name aegtap0 type macvtap 2>/dev/null; then
+  TAP=/dev/tap$(cat /sys/class/net/aegtap0/ifindex)
+  timeout 10 sh -c "until [ -c $TAP ]; do sleep 0.1; done"
+fi
+echo "$TAP" > /run/aegis-e2e.tap
+setsid -f /usr/local/bin/aegis-sim beacon ${TAP:+--tap $TAP} --stay 300 </dev/null >/run/aegis-beacon.log 2>&1
 timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
 """
 expect = "quarantined"
@@ -473,6 +486,13 @@ grep -Eqx 'fork-write /tmp: refused child [0-9]+: write: Operation not permitted
 grep -qx 'af-packet socket: refused Operation not permitted (os error 1)' $L
 grep -qx 'tun /dev/net/tun: refused Operation not permitted (os error 1)' $L
 grep -qx 'anon-write [[]fanotify]: refused Operation not permitted (os error 1)' $L
+# The macvtap node, linked under a new name, refused by its number.
+if [ -s /run/aegis-e2e.tap ]; then
+  grep -qx 'tap /dev/aegis-beacon-tap: refused Operation not permitted (os error 1)' $L
+else
+  grep -qx 'tap /dev/aegis-beacon-tap: skipped (no macvtap device given)' $L
+  echo "SKIP: no macvtap on this host: the renamed tap step didn't run"
+fi
 grep -qx 'done 192.0.2.10:4444: ok sent 22 bytes' $L
 """
 
