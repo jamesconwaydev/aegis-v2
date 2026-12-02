@@ -305,6 +305,7 @@ mod tests {
             network: "drop".into(),
             incidents_observing: 0,
             honeypot_down: 0,
+            hold_devices_unread: 0,
             telemetry_dropped: TelemetryDropped::default(),
         }
     }

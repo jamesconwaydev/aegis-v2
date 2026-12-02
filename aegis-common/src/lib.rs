@@ -209,26 +209,41 @@ const MISC_MAJOR: u32 = 10;
 /// and the guard, by their fixed minors: tun/tap (200), kvm (232),
 /// vhost-net (238), vhost-vsock (241).
 const NET_MISC_MINORS: [u32; 4] = [200, 232, 238, 241];
-/// "vhost-" as the low six bytes of a little-endian u64: the vhost
-/// devices whose minor or major isn't fixed (vhost-vdpa-N, vhost-scsi).
-const VHOST: u64 = 0x2d74_736f_6876;
+/// Slots in `HOLD_DEVS`, the devices whose numbers the kernel hands out
+/// at load (macvtap, ipvtap, vhost-vdpa, vhost-scsi), which aegisd reads
+/// from /proc and writes there.
+pub const HOLD_DEVS: usize = 16;
+/// The minor in a `HOLD_DEVS` entry that stands for every minor of its
+/// major. 0 is an unused slot.
+pub const ANY_MINOR: u32 = 0xf_ffff;
+
+/// A `HOLD_DEVS` entry, in the kernel's `dev_t` layout.
+pub const fn hold_dev(major: u32, minor: u32) -> u32 {
+    major << 20 | minor
+}
 
 /// Whether a held task, open hold or plain, may open a file, from its
-/// inode mode, `i_rdev` and the first eight bytes of its dentry name.
-/// None is a read that faulted, and refuses: only a character device is
-/// judged by device and name, and one that can't be read isn't opened.
-pub fn hold_may_open(mode: Option<u16>, rdev: Option<u32>, name_head: Option<u64>) -> bool {
+/// inode mode and `i_rdev`. Only a character device is judged, by its
+/// number, never its name, which a held root could change: the fixed
+/// misc minors, and each `devs` entry (one minor, or `ANY_MINOR` for a
+/// whole major). None is a read that faulted, and refuses.
+pub fn hold_may_open(mode: Option<u16>, rdev: Option<u32>, devs: &[u32]) -> bool {
     let Some(mode) = mode else {
         return false;
     };
     if mode & S_IFMT != S_IFCHR {
         return true;
     }
-    let (Some(rdev), Some(name)) = (rdev, name_head) else {
+    let Some(rdev) = rdev else {
         return false;
     };
-    let (major, minor) = (rdev >> 20, rdev & 0xf_ffff);
-    !(major == MISC_MAJOR && NET_MISC_MINORS.contains(&minor)) && name & 0xffff_ffff_ffff != VHOST
+    let (major, minor) = (rdev >> 20, rdev & ANY_MINOR);
+    if major == MISC_MAJOR && NET_MISC_MINORS.contains(&minor) {
+        return false;
+    }
+    !devs.iter().any(|&d| {
+        d != 0 && d >> 20 == major && (d & ANY_MINOR == ANY_MINOR || d & ANY_MINOR == minor)
+    })
 }
 
 /// A `HELD` value. `net_cgroup` is 0 for a plain hold (no network); set
@@ -310,44 +325,53 @@ mod tests {
     #[test]
     fn a_hold_opens_no_device_that_sends_past_the_hooks() {
         let dev = |ma: u32, mi: u32| Some(ma << 20 | mi);
-        let name = |n: &[u8]| {
-            let mut b = [0u8; 8];
-            b[..n.len().min(8)].copy_from_slice(&n[..n.len().min(8)]);
-            Some(u64::from_le_bytes(b))
-        };
         let chr = Some(0o020600);
-        // /dev/net/tun, /dev/kvm, /dev/vhost-net, /dev/vhost-vsock, by
-        // number whatever the name; vhost-vdpa and vhost-scsi by name.
+        // macvtap (whole major 241), vhost-vdpa (whole major 509) and
+        // vhost-scsi (misc 10:60), as aegisd reads them from /proc.
+        let mut devs = [0; HOLD_DEVS];
+        devs[..3].copy_from_slice(&[
+            hold_dev(241, ANY_MINOR),
+            hold_dev(509, ANY_MINOR),
+            hold_dev(10, 60),
+        ]);
+        // /dev/net/tun, /dev/kvm, /dev/vhost-net, /dev/vhost-vsock, with
+        // or without the list.
         for mi in [200, 232, 238, 241] {
-            assert!(!hold_may_open(chr, dev(10, mi), name(b"x\0")), "{mi}");
+            assert!(!hold_may_open(chr, dev(10, mi), &[]), "{mi}");
+            assert!(!hold_may_open(chr, dev(10, mi), &devs), "{mi}");
         }
-        assert!(!hold_may_open(chr, dev(509, 0), name(b"vhost-vdpa-0")));
-        assert!(!hold_may_open(chr, dev(10, 60), name(b"vhost-scsi")));
-        // Near misses: other misc minors, the same minors on another
-        // major, a name that only starts like it, a regular file named
-        // like one.
-        for (ma, mi, n) in [
-            (10, 199, &b"x\0"[..]),
-            (10, 201, b"x\0"),
-            (10, 237, b"x\0"),
-            (1, 200, b"x\0"),
-            (1, 3, b"null\0"),
-            (5, 0, b"tty\0"),
-            (10, 60, b"vhost\0"),
-            (10, 60, b"vhostx-"),
+        // Listed: any minor of a listed major, the one listed minor. The
+        // node's name never enters into it, so a renamed or linked
+        // /dev/tap7 or /dev/vhost-vdpa-0 is the same device.
+        for (ma, mi) in [(241, 0), (241, 7), (241, 0xf_fffe), (509, 0), (10, 60)] {
+            assert!(!hold_may_open(chr, dev(ma, mi), &devs), "{ma}:{mi}");
+        }
+        // Near misses: other misc minors, a neighbouring major, an
+        // ordinary device, the listed majors' numbers as minors, and
+        // what an empty list allows.
+        for (ma, mi) in [
+            (10, 59),
+            (10, 61),
+            (10, 199),
+            (10, 201),
+            (240, 0),
+            (242, 0),
+            (1, 3),
+            (5, 0),
+            (1, 241),
+            (1, 509),
         ] {
-            assert!(hold_may_open(chr, dev(ma, mi), name(n)), "{ma}:{mi}");
+            assert!(hold_may_open(chr, dev(ma, mi), &devs), "{ma}:{mi}");
         }
-        assert!(hold_may_open(
-            Some(0o100644),
-            dev(10, 200),
-            name(b"vhost-net")
-        ));
-        assert!(hold_may_open(Some(0o040755), None, None));
+        assert!(hold_may_open(chr, dev(241, 7), &[]));
+        assert!(hold_may_open(chr, dev(10, 60), &[0; HOLD_DEVS]));
+        // Not a character device.
+        assert!(hold_may_open(Some(0o100644), dev(10, 200), &devs));
+        assert!(hold_may_open(Some(0o060660), dev(241, 0), &devs));
+        assert!(hold_may_open(Some(0o040755), None, &devs));
         // A read that faulted refuses.
-        assert!(!hold_may_open(None, dev(1, 3), name(b"null\0")));
-        assert!(!hold_may_open(chr, None, name(b"null\0")));
-        assert!(!hold_may_open(chr, dev(1, 3), None));
+        assert!(!hold_may_open(None, dev(1, 3), &devs));
+        assert!(!hold_may_open(chr, None, &devs));
     }
 
     #[test]

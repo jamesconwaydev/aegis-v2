@@ -257,9 +257,16 @@ pub fn aegis_hold_socket(ctx: LsmContext) -> i32 {
     deny(EPERM)
 }
 
-/// No tun/tap, kvm or vhost device for a held task, open hold or plain:
-/// each puts packets on the wire past the socket hooks, nft and the
-/// guard. Fails closed: a held task's open whose inode can't be read is
+/// The devices whose numbers the kernel hands out at load (macvtap,
+/// ipvtap, vhost-vdpa, vhost-scsi), as `aegis_common::hold_dev`
+/// entries; aegisd fills it from /proc at start and before each hold.
+#[map]
+static HOLD_DEVS: Array<u32> = Array::with_max_entries(aegis_common::HOLD_DEVS as u32, 0);
+
+/// No tun/tap, macvtap/ipvtap, kvm or vhost device for a held task,
+/// open hold or plain: each puts packets on the wire past the socket
+/// hooks, nft and the guard. Told by device number, never by name.
+/// Fails closed: a held task's open whose inode can't be read is
 /// refused.
 #[lsm(hook = "file_open")]
 pub fn aegis_hold_open(ctx: LsmContext) -> i32 {
@@ -270,11 +277,11 @@ pub fn aegis_hold_open(ctx: LsmContext) -> i32 {
     let inode = try_read::<u64>(file, off!(file_f_inode)).map(|i| i as *const u8);
     let mode = inode.and_then(|i| try_read::<u16>(i, off!(inode_i_mode)));
     let rdev = inode.and_then(|i| try_read::<u32>(i, off!(inode_i_rdev)));
-    let dentry = try_read::<u64>(file, off!(file_f_path) + off!(path_dentry));
-    let name = dentry
-        .and_then(|d| try_read::<u64>(d as *const u8, off!(dentry_name)))
-        .and_then(|n| try_read::<u64>(n as *const u8, 0));
-    if aegis_common::hold_may_open(mode, rdev, name) {
+    let mut devs = [0u32; aegis_common::HOLD_DEVS];
+    for (i, d) in devs.iter_mut().enumerate() {
+        *d = HOLD_DEVS.get(i as u32).copied().unwrap_or(0);
+    }
+    if aegis_common::hold_may_open(mode, rdev, &devs) {
         0
     } else {
         -EPERM

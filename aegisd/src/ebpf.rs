@@ -10,6 +10,7 @@
 mod btf;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aegis_common::{Event, Hold, KernelOffsets};
@@ -45,6 +46,9 @@ pub struct EbpfHandle {
     _ebpf: Arc<Mutex<Ebpf>>,
     dropped: PerCpuArray<MapData, u64>,
     probes: Vec<ProbeStatus>,
+    /// Times the devices a hold refuses couldn't be read or written:
+    /// shared with `holds`, for `aegisctl status`.
+    hold_dev_errors: Arc<AtomicU64>,
     /// Taken by the enforcer at startup.
     pub holds: Holds,
     /// Taken by the enforcer at startup.
@@ -105,9 +109,82 @@ pub struct Holds {
     map: Option<HashMap<MapData, u32, Hold>>,
     /// Stands in for the map when there is none (tests).
     mem: BTreeMap<u32, Hold>,
+    /// `HOLD_DEVS`: the devices with load-time numbers a hold refuses to
+    /// open. None in tests.
+    devs: Option<Array<MapData, u32>>,
+    dev_errors: Arc<AtomicU64>,
+}
+
+/// Character drivers, by their /proc/devices name, and misc devices, by
+/// their /proc/misc name, whose numbers are handed out at load and whose
+/// device sends packets past the socket hooks, nft and the guard:
+/// macvtap and ipvtap (tap_sendmsg to dev_queue_xmit) and vhost-vdpa;
+/// vhost-scsi has no egress but goes with its kind. Those with fixed
+/// numbers are in `aegis_common::hold_may_open`.
+const HOLD_CHAR: [&str; 3] = ["macvtap", "ipvtap", "vhost-vdpa"];
+const HOLD_MISC: [&str; 1] = ["vhost-scsi"];
+
+/// `HOLD_DEVS` entries from /proc/devices and /proc/misc: each listed
+/// character driver's whole major, each listed misc device's minor.
+/// Only lines that are exactly a number and a listed name count; block
+/// devices never do.
+pub fn hold_devs(devices: &str, misc: &str) -> Vec<u32> {
+    use aegis_common::{hold_dev, ANY_MINOR};
+    // "<n> <name>", n below `max`.
+    let entry = |l: &str, names: &[&str], max: u32| {
+        let mut f = l.split_whitespace();
+        let (n, name) = (f.next()?.parse::<u32>().ok()?, f.next()?);
+        (f.next().is_none() && n < max && names.contains(&name)).then_some(n)
+    };
+    let mut out = Vec::new();
+    let mut chr = false;
+    for l in devices.lines() {
+        if l.trim_end().ends_with(':') {
+            chr = l.trim() == "Character devices:";
+        } else if chr {
+            out.extend(entry(l, &HOLD_CHAR, 1 << 12).map(|ma| hold_dev(ma, ANY_MINOR)));
+        }
+    }
+    out.extend(
+        misc.lines()
+            .filter_map(|l| entry(l, &HOLD_MISC, ANY_MINOR))
+            .map(|mi| hold_dev(10, mi)),
+    );
+    out
 }
 
 impl Holds {
+    /// Rewrites `HOLD_DEVS` from /proc. A failure is logged and counted,
+    /// and the devices with fixed numbers stay refused whatever is in
+    /// the map. Run at start and before each hold, so a driver loaded
+    /// since is in the map before the next tree is held.
+    fn refresh_devs(&mut self) {
+        let Some(m) = &mut self.devs else {
+            return;
+        };
+        let r = (|| -> Result<()> {
+            let read = |p: &str| std::fs::read_to_string(p).with_context(|| format!("reading {p}"));
+            let devs = hold_devs(&read("/proc/devices")?, &read("/proc/misc")?);
+            anyhow::ensure!(
+                devs.len() <= aegis_common::HOLD_DEVS,
+                "{} devices, room for {}",
+                devs.len(),
+                aegis_common::HOLD_DEVS
+            );
+            for i in 0..aegis_common::HOLD_DEVS {
+                m.set(i as u32, devs.get(i).copied().unwrap_or(0), 0)
+                    .context("writing HOLD_DEVS")?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            self.dev_errors.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "aegisd: the devices a hold refuses: {e:#}; tun, kvm, vhost-net and vhost-vsock stay refused"
+            );
+        }
+    }
+
     fn get(&self, tgid: u32) -> Result<Option<Hold>> {
         match &self.map {
             Some(m) => match m.get(&tgid, 0) {
@@ -170,6 +247,7 @@ impl Holds {
         {
             return Ok(());
         }
+        self.refresh_devs();
         let h = Hold {
             start_time_ns: k.start_time_ns,
             net_cgroup: 0,
@@ -303,6 +381,12 @@ impl EbpfHandle {
             .get(&0, 0)
             .map(|per_cpu| per_cpu.iter().sum())
             .unwrap_or(0)
+    }
+
+    /// Times the devices a hold refuses couldn't be read from /proc or
+    /// written to the map.
+    pub fn hold_dev_errors(&self) -> u64 {
+        self.hold_dev_errors.load(Ordering::Relaxed)
     }
 
     /// Every probe; `start` fails unless all of them attach.
@@ -463,12 +547,18 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
         attached(name, format!("tracepoint/{category}/{tracepoint}"));
     }
 
-    let holds = Holds {
+    let hold_dev_errors = Arc::<AtomicU64>::default();
+    let mut holds = Holds {
         map: Some(HashMap::try_from(
             ebpf.take_map("HELD").context("no HELD map")?,
         )?),
         mem: BTreeMap::new(),
+        devs: Some(Array::try_from(
+            ebpf.take_map("HOLD_DEVS").context("no HOLD_DEVS map")?,
+        )?),
+        dev_errors: hold_dev_errors.clone(),
     };
+    holds.refresh_devs();
     let ports = Array::try_from(ebpf.take_map("GUARD_PORTS").context("no GUARD_PORTS map")?)?;
     let dropped = PerCpuArray::try_from(ebpf.take_map("DROPPED").context("no DROPPED map")?)?;
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("no EVENTS map")?)?;
@@ -522,6 +612,7 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
             _ebpf: ebpf,
             dropped,
             probes,
+            hold_dev_errors,
             holds,
             guard: Some(guard),
         },
@@ -542,6 +633,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_devs_are_the_listed_drivers_numbers_only() {
+        use aegis_common::{hold_dev, ANY_MINOR};
+        let devices = "Character devices:\n  1 mem\n  5 /dev/tty\n 10 misc\n\
+                       241 macvtap\n242 ipvtap\n509 vhost-vdpa\n\
+                       243 macvtapx\n244 xmacvtap\n245 macvtap extra\n\
+                       4096 vhost-vdpa\nx macvtap\n-1 ipvtap\n\n\
+                       Block devices:\n250 macvtap\n  8 sd\n";
+        let misc = " 60 vhost-scsi\n238 vhost-net\n 61 vhost-scsix\n\
+                    1048575 vhost-scsi\nfoo vhost-scsi\n";
+        assert_eq!(
+            hold_devs(devices, misc),
+            [
+                hold_dev(241, ANY_MINOR),
+                hold_dev(242, ANY_MINOR),
+                hold_dev(509, ANY_MINOR),
+                hold_dev(10, 60),
+            ]
+        );
+        // None of it loaded: nothing beyond the fixed list.
+        assert!(hold_devs("Character devices:\n  1 mem\n", "200 tun\n").is_empty());
+        assert!(hold_devs("", "").is_empty());
+    }
 
     #[test]
     fn holds_round_trip_in_map_wrapper() {
