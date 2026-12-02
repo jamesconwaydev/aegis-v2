@@ -444,7 +444,13 @@ impl Enforcer {
             return Vec::new();
         };
         let unit = q_unit(id);
-        let mut acts = vec![self.freeze(&unit)];
+        // A tree that already exited left no scope to freeze.
+        let gone = matches!(self.sys.is_populated(QUARANTINE_SLICE, &unit), Ok(false));
+        let mut acts = if gone {
+            vec![]
+        } else {
+            vec![self.freeze(&unit)]
+        };
         let r = self.holds.release_scope(o.cgroup_id);
         let pids = r.as_ref().map(|t| t.clone()).unwrap_or_default();
         let mut a = act("unhold", None, pids, r.map(|_| None));
