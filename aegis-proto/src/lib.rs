@@ -94,11 +94,12 @@ pub enum Response {
         /// wasn't listening or wasn't accepting, since aegisd started.
         #[serde(default)]
         honeypot_down: u64,
-        /// Times the devices a hold refuses to open (macvtap, ipvtap,
-        /// vhost-vdpa, vhost-scsi) couldn't be read from /proc; the
-        /// fixed ones (tun, kvm, vhost-net, vhost-vsock) stay refused.
+        /// Times the list of devices a hold refuses to open (macvtap,
+        /// ipvtap, vhost-vdpa, vhost-scsi) couldn't be read from /proc,
+        /// overflowed or couldn't be written to the map; the fixed ones
+        /// (tun, kvm, vhost-net, vhost-vsock) stay refused.
         #[serde(default)]
-        hold_devices_unread: u64,
+        hold_device_errors: u64,
         telemetry_dropped: TelemetryDropped,
     },
     Incidents(Vec<IncidentSummary>),
