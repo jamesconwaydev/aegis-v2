@@ -7,14 +7,20 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Whether `table` (a /proc/net/tcp or udp file) has a socket bound to
-/// 0.0.0.0:`port` in `state` (hex, as the kernel prints it).
-fn bound(table: &str, port: u16, state: &str) -> bool {
+/// If `table` (a /proc/net/tcp or udp file) has a socket bound to
+/// 0.0.0.0:`port` in `state` (hex, as the kernel prints it), its
+/// rx_queue: for a TCP listener, the connections waiting to be accepted.
+fn bound(table: &str, port: u16, state: &str) -> Option<u32> {
     let want = format!("00000000:{port:04X}");
-    table.lines().skip(1).any(|l| {
+    table.lines().skip(1).find_map(|l| {
         let mut f = l.split_whitespace().skip(1);
-        let (local, _remote, st) = (f.next(), f.next(), f.next());
-        local == Some(want.as_str()) && st == Some(state)
+        let (local, _remote, st, queues) = (f.next(), f.next(), f.next(), f.next());
+        (local == Some(want.as_str()) && st == Some(state)).then(|| {
+            queues
+                .and_then(|q| q.split_once(':'))
+                .and_then(|(_, rx)| u32::from_str_radix(rx, 16).ok())
+                .unwrap_or(0)
+        })
     })
 }
 
@@ -23,9 +29,16 @@ fn bound(table: &str, port: u16, state: &str) -> bool {
 /// holding `net/tcp` and `net/udp`: `/proc`, or a fake one in tests.
 /// Unreadable tables are an error, not "no".
 pub fn honeypot_listening(proc_root: &Path, tcp_port: u16, dns_port: u16) -> io::Result<bool> {
+    honeypot_backlog(proc_root, tcp_port, dns_port).map(|q| q.is_some())
+}
+
+/// As `honeypot_listening`, but with what a listener holds: None when
+/// either port is unbound, else the connections queued on the TCP
+/// listener that nothing has accepted yet.
+pub fn honeypot_backlog(proc_root: &Path, tcp_port: u16, dns_port: u16) -> io::Result<Option<u32>> {
     let tcp = fs::read_to_string(proc_root.join("net/tcp"))?;
     let udp = fs::read_to_string(proc_root.join("net/udp"))?;
-    Ok(bound(&tcp, tcp_port, "0A") && bound(&udp, dns_port, "07"))
+    Ok(bound(&udp, dns_port, "07").and(bound(&tcp, tcp_port, "0A")))
 }
 
 #[cfg(test)]
@@ -69,6 +82,17 @@ mod tests {
         // The right sockets on other ports don't count either.
         let r = root("ports", TCP_OK, UDP_OK);
         assert!(!honeypot_listening(&r, 2581, 2553).unwrap());
+    }
+
+    #[test]
+    fn the_backlog_is_the_listeners_rx_queue() {
+        let r = root("q0", TCP_OK, UDP_OK);
+        assert_eq!(honeypot_backlog(&r, 2580, 2553).unwrap(), Some(0));
+        let queued = "   0: 00000000:0A14 00000000:0000 0A 00000000:0000001A\n";
+        let r = root("q26", queued, UDP_OK);
+        assert_eq!(honeypot_backlog(&r, 2580, 2553).unwrap(), Some(26));
+        let r = root("qnone", queued, "");
+        assert_eq!(honeypot_backlog(&r, 2580, 2553).unwrap(), None);
     }
 
     #[test]

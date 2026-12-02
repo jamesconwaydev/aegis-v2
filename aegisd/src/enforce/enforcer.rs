@@ -95,6 +95,9 @@ pub struct EnforcerHandle {
     reassert_pending: Arc<AtomicBool>,
     /// Honeypot sessions filed and deleted.
     pub filing: Arc<crate::spool::Counts>,
+    /// Trees quarantined with the network dropped, or observations
+    /// closed, because the honeypot wasn't listening or accepting.
+    pub honeypot_down: Arc<AtomicU64>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -110,6 +113,7 @@ impl EnforcerHandle {
             fork_drops_logged: AtomicBool::new(false),
             reassert_pending: Arc::default(),
             filing: Arc::default(),
+            honeypot_down: Arc::default(),
             thread: None,
         }
     }
@@ -259,6 +263,8 @@ pub fn spawn_enforcer(
         spool: Some(crate::spool::SPOOL.into()),
         closed: HashMap::new(),
         filing: h.filing.clone(),
+        honeypot_down: h.honeypot_down.clone(),
+        backlog_seen: false,
     };
     let t = std::thread::Builder::new()
         .name("aegis-enforce".into())
@@ -479,8 +485,9 @@ pub struct Enforcer {
     /// "drop". A reload changes it.
     honeypot: Arc<Mutex<Option<Honeypot>>>,
     guard: Box<dyn Guard>,
-    /// Whether the honeypot listens on (tcp, dns); tests pass a fake.
-    listening: fn(u16, u16) -> std::io::Result<bool>,
+    /// Whether the honeypot listens on (tcp, dns), and if so how many
+    /// connections wait to be accepted; tests pass a fake.
+    listening: fn(u16, u16) -> std::io::Result<Option<u32>>,
     /// A cgroup's id, from its directory; tests pass a fake.
     cgroup_id: fn(&str) -> std::io::Result<u64>,
     /// Trees with their network open to the honeypot, by incident id.
@@ -496,6 +503,10 @@ pub struct Enforcer {
     closed: HashMap<std::net::Ipv4Addr, (String, std::time::SystemTime)>,
     /// Shared with the handle, for the metrics.
     filing: Arc<crate::spool::Counts>,
+    /// Shared with the handle, for `aegisctl status`.
+    honeypot_down: Arc<AtomicU64>,
+    /// The last tick found connections waiting on the honeypot.
+    backlog_seen: bool,
 }
 
 impl Enforcer {
@@ -1062,6 +1073,7 @@ impl Enforcer {
     /// any whose window has passed is closed first; then the honeypot's
     /// finished sessions are filed.
     fn reassert(&mut self) {
+        self.watch_honeypot();
         self.expire_observations();
         self.file_sessions();
         let enforcing = self.enforcing.load(Ordering::Relaxed);
@@ -1547,6 +1559,8 @@ mod tests {
             spool: None,
             closed: HashMap::new(),
             filing: Arc::default(),
+            honeypot_down: Arc::default(),
+            backlog_seen: false,
         };
         Fx { e, id, dir }
     }
@@ -1568,9 +1582,9 @@ mod tests {
             Ok(())
         }
     }
-    fn listen_up(_: u16, _: u16) -> std::io::Result<bool> {
+    fn listen_up(_: u16, _: u16) -> std::io::Result<Option<u32>> {
         CALLS.with(|x| x.borrow_mut().push(vec!["listen".into()]));
-        Ok(true)
+        Ok(Some(0))
     }
 
     impl Fx {
@@ -2208,6 +2222,8 @@ mod tests {
             spool: None,
             closed: HashMap::new(),
             filing: Arc::default(),
+            honeypot_down: Arc::default(),
+            backlog_seen: false,
         };
         let r = run_reply(&mut e2, |reply| EnforceJob::Release {
             id: id.clone(),
@@ -3736,8 +3752,8 @@ mod tests {
 
     #[test]
     fn no_listener_falls_back_to_drop_quarantine() {
-        fn down(_: u16, _: u16) -> std::io::Result<bool> {
-            Ok(false)
+        fn down(_: u16, _: u16) -> std::io::Result<Option<u32>> {
+            Ok(None)
         }
         let mut f = hp("hp-down", ok);
         f.e.listening = down;
@@ -3848,6 +3864,104 @@ mod tests {
             .iter()
             .any(|k| k.0 == "honeypot_open" || k.0 == "guard"));
         assert!(kinds.contains(&("freeze".into(), true)));
+    }
+
+    thread_local! {
+        static BACKLOG: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(Some(0)) };
+    }
+    /// The honeypot as BACKLOG says: None not listening, else queued.
+    fn backlog(_: u16, _: u16) -> std::io::Result<Option<u32>> {
+        Ok(BACKLOG.with(|b| b.get()))
+    }
+
+    /// One tick, with the honeypot's listener showing `q`.
+    fn tick(f: &mut Fx, q: Option<u32>) {
+        BACKLOG.with(|b| b.set(q));
+        f.e.run(EnforceJob::Reassert);
+    }
+
+    /// An observed tree, with the honeypot read through BACKLOG.
+    fn observed(name: &str) -> Fx {
+        let mut f = hp(name, ok);
+        f.e.listening = backlog;
+        BACKLOG.with(|b| b.set(Some(0)));
+        observe(&mut f, &[10]);
+        assert!(f.e.observing.contains_key(&f.id));
+        f
+    }
+
+    /// The last tick ended `f`'s observation as the honeypot being down
+    /// for `why`: a failed observe, then what expiry does, recorded on
+    /// the timeline and counted.
+    fn fell_back(f: &Fx, n: usize, why: &str) {
+        let kinds = f.kinds()[n..].to_vec();
+        assert_eq!(kinds[0], ("observe".into(), false), "{kinds:?}");
+        assert_eq!(kinds[1], ("freeze".into(), true), "{kinds:?}");
+        assert_eq!(kinds.last(), Some(&("honeypot_close".into(), true)));
+        assert!(f.incident().actions[n]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(why));
+        assert!(last_act(f).detail.as_deref().unwrap().contains(why));
+        assert_eq!(summary(f).as_deref(), Some("quarantined"));
+        assert!(f.e.observing.is_empty());
+        assert_eq!(f.e.honeypot_down.load(Ordering::Relaxed), 1);
+        let t = f.e.store.timeline(&IncidentId(f.id.clone())).unwrap();
+        assert!(t.iter().any(|l| l["honeypot_down"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains(why))));
+        let cg = Nft::scope_cgroup(QUARANTINE_SLICE, &q_unit(&f.id));
+        assert_eq!(shaped()[0], ("out".into(), format!("drop {cg}")));
+        assert_eq!(shaped().len(), 2, "the drop and the slice-wide rule");
+    }
+
+    #[test]
+    fn a_honeypot_that_stops_listening_ends_the_observation() {
+        let mut f = observed("hp-gone");
+        tick(&mut f, Some(0));
+        assert!(f.e.observing.contains_key(&f.id));
+        let n = f.kinds().len();
+        tick(&mut f, None);
+        fell_back(&f, n, "not listening");
+    }
+
+    #[test]
+    fn a_backlog_on_two_ticks_running_ends_the_observation() {
+        let mut f = observed("hp-wedged");
+        tick(&mut f, Some(3));
+        assert!(f.e.observing.contains_key(&f.id));
+        let n = f.kinds().len();
+        tick(&mut f, Some(3));
+        fell_back(&f, n, "not accepting: 3 connections waiting");
+    }
+
+    #[test]
+    fn a_backlog_on_one_tick_at_a_time_does_not() {
+        let mut f = observed("hp-busy");
+        for q in [Some(5), Some(0), Some(2), Some(0), Some(7)] {
+            tick(&mut f, q);
+            assert!(f.e.observing.contains_key(&f.id), "{q:?}");
+        }
+        assert_eq!(f.e.honeypot_down.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_tree_quarantined_while_the_honeypot_is_not_accepting_gets_drop() {
+        let mut f = hp("hp-wedged-new", ok);
+        f.e.listening = backlog;
+        tick(&mut f, Some(4));
+        // Still waiting when the tree comes: the observation never opens.
+        observe(&mut f, &[10]);
+        assert!(!f.kinds().iter().any(|k| k.0 == "honeypot_open"));
+        assert!(f.kinds().contains(&("observe".into(), false)));
+        assert!(
+            f.log().contains("the honeypot is not accepting"),
+            "{}",
+            f.log()
+        );
+        assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+        assert_eq!(f.e.honeypot_down.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -4016,10 +4130,10 @@ mod tests {
         let mut again = shaped();
         norm(&mut again);
         assert_eq!(again, b);
-        // In place: the next pass only looks.
+        // In place: the next pass only looks, at the honeypot and the table.
         take();
         f.e.run(EnforceJob::Reassert);
-        assert_eq!(heads(&take()), ["/usr/sbin/nft -a list"]);
+        assert_eq!(heads(&take()), ["listen", "/usr/sbin/nft -a list"]);
     }
 
     #[test]
@@ -4248,8 +4362,8 @@ mod tests {
 
     #[test]
     fn a_failed_observe_that_could_not_freeze_loses_its_marker_on_release() {
-        fn no_listener(_: u16, _: u16) -> std::io::Result<bool> {
-            Ok(false)
+        fn no_listener(_: u16, _: u16) -> std::io::Result<Option<u32>> {
+            Ok(None)
         }
         let mut f = hp("hp-nofreeze-obs", fail_freeze);
         f.e.listening = no_listener;

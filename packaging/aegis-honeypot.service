@@ -6,11 +6,18 @@
 Description=Aegis v2 honeypot
 Documentation=https://github.com/jamesconwaydev/aegis-v2
 Requires=aegis-honeypot.socket
+# A crash loop must end, not run forever with the socket still queueing
+# connections: three failed starts in a minute and systemd fails the
+# socket too, closing its ports, so aegisd sees nothing listening and
+# quarantines with the network dropped. `systemctl reset-failed
+# aegis-honeypot.socket aegis-honeypot.service` and a start bring it back.
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 ExecStart=/usr/libexec/aegis-v2/aegis-honeypot
 Restart=on-failure
-RestartSec=5
+RestartSec=1
 User=aegis-honeypot
 Group=aegis-honeypot
 CapabilityBoundingSet=

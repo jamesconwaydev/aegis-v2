@@ -86,6 +86,7 @@ pub fn status(r: &Response) -> Option<String> {
         enforce_dropped,
         network,
         incidents_observing,
+        honeypot_down,
         telemetry_dropped: t,
     } = r
     else {
@@ -101,6 +102,7 @@ pub fn status(r: &Response) -> Option<String> {
         kv("quarantine network", network.clone()),
         kv("open incidents", incidents_open.to_string()),
         kv("observing incidents", incidents_observing.to_string()),
+        kv("honeypot down fallbacks", honeypot_down.to_string()),
         kv("incident write errors", incident_errors.to_string()),
         kv("incidents dropped", incident_dropped.to_string()),
         kv("verifications skipped", verify_skipped.to_string()),
@@ -619,6 +621,7 @@ mod tests {
             enforce_dropped: 13,
             network: "honeypot".into(),
             incidents_observing: 2,
+            honeypot_down: 16,
             telemetry_dropped: aegis_proto::TelemetryDropped {
                 journald: 8,
                 otlp_queue_full: 9,
@@ -641,6 +644,7 @@ mod tests {
             ("enforce jobs dropped", "13"),
             ("quarantine network", "honeypot"),
             ("observing incidents", "2"),
+            ("honeypot down fallbacks", "16"),
             ("journald", "8"),
             ("otlp queue full", "9"),
             ("otlp export failed", "10"),

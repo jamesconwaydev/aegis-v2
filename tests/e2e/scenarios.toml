@@ -662,3 +662,83 @@ S=aegis-incident-$I-q.scope
 [ "$(nft list chain inet aegis out | grep -F $S | grep -c ' drop$')" = 1 ]
 aegisctl incidents show $I | grep -q 'nothing listens on 0.0.0.0:2580'
 """
+
+# The service fails at every start while its socket is up: the drop-in
+# makes it /bin/false before beacon comes, so the observation opens on
+# the socket's listener, then beacon's first connect starts the service.
+# Three failed starts in a minute fail the socket, and the next tick
+# finds nothing listening: the tree falls back to drop quarantine.
+[[scenario]]
+name = "honeypot-down-service"
+mode = "enforce"
+set = ['network = "honeypot"']
+may_fail = ["observe"]
+run = """
+mkdir -p /run/systemd/system/aegis-honeypot.service.d
+printf '[Service]\nExecStart=\nExecStart=/bin/false\n' \
+  > /run/systemd/system/aegis-honeypot.service.d/e2e.conf
+systemctl daemon-reload
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+st() { aegisctl incidents list | awk -v i=$I '$1 == i {print $3}'; }
+for i in $(seq 45); do [ "$(st)" = quarantined ] && break; sleep 2; done
+[ "$(st)" = quarantined ]
+systemctl show -p Result --value aegis-honeypot.socket | grep -qx service-start-limit-hit
+aegisctl incidents show $I | grep -q 'honeypot_open'
+aegisctl incidents show $I | grep -q 'the honeypot is not listening'
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
+S=aegis-incident-$I-q.scope
+[ "$(nft list chain inet aegis nat_out | grep -cF $S)" = 0 ]
+[ "$(nft list chain inet aegis out | grep -F $S | grep -c ' drop$')" = 1 ]
+grep -q '"honeypot_down"' /var/lib/aegis-v2/incidents/$I/timeline.jsonl
+aegisctl status | grep -Eqx 'honeypot down fallbacks +1'
+"""
+
+# The service starts and never accepts, as a wedged one would: the
+# connections beacon makes wait in the listener's queue, and two ticks
+# running that find them there drop the tree to drop quarantine.
+[[scenario]]
+name = "honeypot-down-wedged"
+mode = "enforce"
+set = ['network = "honeypot"']
+may_fail = ["observe"]
+run = """
+mkdir -p /run/systemd/system/aegis-honeypot.service.d
+printf '[Service]\nExecStart=\nExecStart=/bin/sleep infinity\n' \
+  > /run/systemd/system/aegis-honeypot.service.d/e2e.conf
+systemctl daemon-reload
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim beacon --stay 300 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+expect = "quarantined"
+check = """
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+st() { aegisctl incidents list | awk -v i=$I '$1 == i {print $3}'; }
+for i in $(seq 45); do [ "$(st)" = quarantined ] && break; sleep 2; done
+[ "$(st)" = quarantined ]
+systemctl is-active -q aegis-honeypot.socket
+aegisctl incidents show $I | grep -q 'honeypot_open'
+aegisctl incidents show $I | grep -q 'the honeypot is not accepting'
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
+S=aegis-incident-$I-q.scope
+[ "$(nft list chain inet aegis nat_out | grep -cF $S)" = 0 ]
+aegisctl status | grep -Eqx 'honeypot down fallbacks +1'
+"""

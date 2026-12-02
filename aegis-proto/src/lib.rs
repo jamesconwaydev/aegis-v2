@@ -12,7 +12,7 @@ use serde_json::Value;
 
 pub mod honeypot;
 mod listen;
-pub use listen::honeypot_listening;
+pub use listen::{honeypot_backlog, honeypot_listening};
 
 pub const SOCKET: &str = "/run/aegis-v2/aegisd.sock";
 
@@ -90,6 +90,10 @@ pub enum Response {
         /// Incidents being observed in the honeypot right now.
         #[serde(default)]
         incidents_observing: u64,
+        /// Observations ended, or never opened, because the honeypot
+        /// wasn't listening or wasn't accepting, since aegisd started.
+        #[serde(default)]
+        honeypot_down: u64,
         telemetry_dropped: TelemetryDropped,
     },
     Incidents(Vec<IncidentSummary>),
@@ -259,8 +263,12 @@ mod tests {
             Response::Status {
                 network,
                 incidents_observing,
+                honeypot_down,
                 ..
-            } => assert_eq!((network.as_str(), incidents_observing), ("drop", 0)),
+            } => assert_eq!(
+                (network.as_str(), incidents_observing, honeypot_down),
+                ("drop", 0, 0)
+            ),
             r => panic!("{r:?}"),
         }
     }

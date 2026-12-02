@@ -516,6 +516,7 @@ fn answer(
                 .iter()
                 .filter(|i| i.state.as_deref() == Some("observing"))
                 .count() as u64,
+            honeypot_down: enforcer.honeypot_down.load(Ordering::Relaxed),
             telemetry_dropped: pipe.sinks.dropped(),
         },
         Request::IncidentsList => Response::Incidents(pipe.store().list()),

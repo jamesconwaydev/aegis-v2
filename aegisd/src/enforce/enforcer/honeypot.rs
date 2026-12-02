@@ -103,8 +103,8 @@ pub struct Observed {
     pub dns: u16,
 }
 
-pub fn listening(tcp: u16, dns: u16) -> std::io::Result<bool> {
-    aegis_proto::honeypot_listening(std::path::Path::new("/proc"), tcp, dns)
+pub fn listening(tcp: u16, dns: u16) -> std::io::Result<Option<u32>> {
+    aegis_proto::honeypot_backlog(std::path::Path::new("/proc"), tcp, dns)
 }
 
 /// At SIGTERM, while the probes still hold: freezes each scope listed in
@@ -130,6 +130,24 @@ fn cgroup_dir(unit: &str) -> String {
         "/sys/fs/cgroup/{}",
         Nft::scope_cgroup(QUARANTINE_SLICE, unit)
     )
+}
+
+/// Why the honeypot counts as down, given what /proc/net shows now (`q`:
+/// None for no listener, else the connections waiting to be accepted)
+/// and whether the last look found some waiting too. One look with a
+/// backlog is a busy moment; two running, nothing is accepting.
+fn down(hp: &Honeypot, q: Option<u32>, waiting_before: bool) -> Option<String> {
+    match q {
+        None => Some(format!(
+            "the honeypot is not listening: nothing listens on 0.0.0.0:{} (TCP) and 0.0.0.0:{} (UDP)",
+            hp.tcp_port, hp.dns_port
+        )),
+        Some(n) if n > 0 && waiting_before => Some(format!(
+            "the honeypot is not accepting: {n} connections waiting on 0.0.0.0:{} on two checks running",
+            hp.tcp_port
+        )),
+        Some(_) => None,
+    }
 }
 
 /// The lowest address in 127.77.0.0/16 not in `open`, skipping .0 and
@@ -310,14 +328,13 @@ impl Enforcer {
             .and_then(|()| self.nft.redirect(&cg, addr, hp.tcp_port, hp.dns_port))?;
         acts.extend(redirect_acts(unit, hs, None));
         // Read from /proc, never by connecting: that would be a session.
-        let up = (self.listening)(hp.tcp_port, hp.dns_port)
+        let q = (self.listening)(hp.tcp_port, hp.dns_port)
             .context("reading /proc/net for the honeypot's sockets")?;
-        if !up {
-            bail!(
-                "nothing listens on 0.0.0.0:{} (TCP) and 0.0.0.0:{} (UDP)",
-                hp.tcp_port,
-                hp.dns_port
-            );
+        // A backlog the last tick saw too: whatever is there isn't
+        // accepting, and the tree would talk to nothing.
+        if let Some(why) = down(&hp, q, self.backlog_seen) {
+            self.honeypot_down.fetch_add(1, Ordering::Relaxed);
+            bail!("{why}");
         }
         self.mark(unit)?;
         for k in held {
@@ -466,6 +483,50 @@ impl Enforcer {
             acts.push(act("guard", Some(&unit), vec![], Err(e)));
         }
         acts
+    }
+
+    /// On each tick in honeypot mode: if the honeypot has stopped
+    /// listening, or has left connections waiting on this tick and the
+    /// last, every observed tree falls back to drop quarantine, as one
+    /// opened now would. The failure is recorded on each incident (a
+    /// failed `observe`, and a `honeypot_down` timeline event), counted
+    /// for `aegisctl status`, and reported.
+    pub(super) fn watch_honeypot(&mut self) {
+        let Some(hp) = *self.honeypot.lock().unwrap_or_else(|e| e.into_inner()) else {
+            self.backlog_seen = false;
+            return;
+        };
+        let why = match (self.listening)(hp.tcp_port, hp.dns_port) {
+            Ok(q) => {
+                let why = down(&hp, q, self.backlog_seen);
+                self.backlog_seen = q.is_some_and(|n| n > 0);
+                why
+            }
+            Err(e) => Some(format!("reading /proc/net for the honeypot's sockets: {e}")),
+        };
+        let Some(why) = why else {
+            return;
+        };
+        let ids: Vec<String> = self.observing.keys().cloned().collect();
+        for id in ids {
+            let unit = q_unit(&id);
+            let mut acts = vec![act(
+                "observe",
+                Some(&unit),
+                vec![],
+                Err(anyhow!("{why}; frozen as with network = \"drop\"")),
+            )];
+            acts.extend(self.close_observation(&id, &why));
+            self.finish(&id, acts, None);
+            let ev = serde_json::json!({ "reason": why });
+            if let Err(e) = self
+                .store
+                .add_event(&IncidentId(id.clone()), "honeypot_down", ev)
+            {
+                eprintln!("aegisd: {id}: recording that the honeypot is down: {e:#}");
+            }
+            self.honeypot_down.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Closes each observation whose window has passed, or every one once
