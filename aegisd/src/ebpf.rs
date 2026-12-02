@@ -69,10 +69,10 @@ pub struct EgressGuard {
 impl crate::enforce::enforcer::Guard for EgressGuard {
     fn attach(&mut self, cgroup: &str, tcp: u16, dns: u16) -> Result<()> {
         self.ports
-            .set(0, tcp, 0)
+            .set(0, &tcp, 0)
             .context("setting the guard's ports")?;
         self.ports
-            .set(1, dns, 0)
+            .set(1, &dns, 0)
             .context("setting the guard's ports")?;
         let dir = std::fs::File::open(cgroup).with_context(|| format!("opening {cgroup}"))?;
         let mut e = self.ebpf.lock().unwrap_or_else(|e| e.into_inner());
@@ -212,7 +212,7 @@ impl Holds {
                 *o = m.get(&(i as u32), 0).context("reading HOLD_DEVS")?;
             }
             for (i, d) in slot_writes(&old, &devs) {
-                m.set(i as u32, d, 0).context("writing HOLD_DEVS")?;
+                m.set(i as u32, &d, 0).context("writing HOLD_DEVS")?;
             }
             Ok(())
         })();
@@ -238,7 +238,7 @@ impl Holds {
     fn set(&mut self, tgid: u32, h: Hold, flags: u64) -> Result<()> {
         match &mut self.map {
             Some(m) => m
-                .insert(tgid, h, flags)
+                .insert(&tgid, &h, flags)
                 .with_context(|| format!("holding {tgid}"))?,
             None => {
                 // The map refuses BPF_EXIST on a missing key; so does this.
@@ -509,7 +509,7 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
     // Before anything attaches, so self-protection has no gap.
     let mut aegisd: Array<_, u32> =
         Array::try_from(ebpf.map_mut("AEGISD").context("no AEGISD map")?)?;
-    aegisd.set(0, std::process::id(), 0)?;
+    aegisd.set(0, &std::process::id(), 0)?;
 
     let mut probes = Vec::new();
     let mut attached = |name: &str, hook: String| {
