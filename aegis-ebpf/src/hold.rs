@@ -43,8 +43,6 @@ const MAY_WRITE: i32 = 0x02;
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
-const S_IFMT: u16 = 0o170000;
-const S_IFSOCK: u16 = 0o140000;
 /// `READING_MODULE` / `LOADING_MODULE`, and the `_COMPRESSED` pair that
 /// RHEL 10's 6.12 carries (upstream kernels without it never pass 7).
 const MODULE_ID: u32 = 2;
@@ -214,7 +212,8 @@ pub fn aegis_hold_ptrace(ctx: LsmContext) -> i32 {
 }
 
 /// Writes through any fd, including ones opened before the hold. An
-/// open hold may write to a socket; `socket_sendmsg` then decides.
+/// open hold may write to a socket, which `socket_sendmsg` then decides,
+/// or an eventfd (`aegis_common::open_hold_may_write`).
 #[lsm(hook = "file_permission")]
 pub fn aegis_hold_write(ctx: LsmContext) -> i32 {
     let mask: i32 = ctx.arg(1);
@@ -228,7 +227,12 @@ pub fn aegis_hold_write(ctx: LsmContext) -> i32 {
         let file: *const u8 = ctx.arg(0);
         let inode: u64 = read(file, off!(file_f_inode));
         let mode: u16 = read(inode as *const u8, off!(inode_i_mode));
-        if mode & S_IFMT == S_IFSOCK {
+        let sb: u64 = read(inode as *const u8, off!(inode_i_sb));
+        let magic: u64 = read(sb as *const u8, off!(super_block_s_magic));
+        let dentry: u64 = read(file, off!(file_f_path) + off!(path_dentry));
+        let name: u64 = read(dentry as *const u8, off!(dentry_name));
+        let name = name as *const u8;
+        if aegis_common::open_hold_may_write(mode, magic, (read(name, 0), read(name, 8))) {
             return 0;
         }
     }

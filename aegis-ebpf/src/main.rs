@@ -63,6 +63,8 @@ static OFFSETS: KernelOffsets = KernelOffsets {
     net_inum: 0,
     inode_i_mode: 0,
     init_net_inum: 0,
+    path_dentry: 0,
+    dentry_name: 0,
 };
 
 /// Volatile, so the compiler can't fold the zero the object ships with.

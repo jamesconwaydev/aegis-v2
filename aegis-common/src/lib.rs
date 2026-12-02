@@ -145,6 +145,34 @@ pub struct KernelOffsets {
     /// Not an offset: the inode number of the initial network
     /// namespace, which is how the hold recognises `init_net`.
     pub init_net_inum: u32,
+    /// `path.dentry`.
+    pub path_dentry: u32,
+    /// `dentry.d_name.name`, a `const unsigned char *`.
+    pub dentry_name: u32,
+}
+
+const S_IFMT: u16 = 0o170000;
+const S_IFSOCK: u16 = 0o140000;
+/// `ANON_INODE_FS_MAGIC`: the filesystem every eventfd, epoll, timerfd
+/// and fanotify file shares, told apart only by its dentry's name.
+pub const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
+/// "[eventfd]\0", the name `eventfd2` gives its file, as the first eight
+/// bytes and the last two read little-endian (both target arches are).
+pub const EVENTFD_NAME: (u64, u16) = (
+    u64::from_le_bytes(*b"[eventfd"),
+    u16::from_le_bytes(*b"]\0"),
+);
+
+/// Whether an open hold (honeypot mode) may write to a file with this
+/// inode mode, superblock magic and dentry name: a socket, which
+/// `socket_sendmsg` then judges, or an eventfd. A thread that finished
+/// work wakes the next one through an eventfd (curl's resolver, Go's and
+/// tokio's pollers), so refusing it fails a lookup the honeypot already
+/// answered. Writing a counter carries nothing a held tree can't already
+/// signal through shared memory. Every other file stays refused, fanotify
+/// replies (another anon inode) among them.
+pub fn open_hold_may_write(mode: u16, sb_magic: u64, name: (u64, u16)) -> bool {
+    mode & S_IFMT == S_IFSOCK || (sb_magic == ANON_INODE_FS_MAGIC && name == EVENTFD_NAME)
 }
 
 /// A `HELD` value. `net_cgroup` is 0 for a plain hold (no network); set
@@ -175,6 +203,39 @@ const _: () = assert!(core::mem::size_of::<Hold>() == 16);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn name(n: &[u8; 10]) -> (u64, u16) {
+        (
+            u64::from_le_bytes(n[..8].try_into().unwrap()),
+            u16::from_le_bytes([n[8], n[9]]),
+        )
+    }
+
+    #[test]
+    fn an_open_hold_writes_only_to_sockets_and_eventfds() {
+        let none = (0, 0);
+        assert!(open_hold_may_write(0o140777, 0, none));
+        assert!(open_hold_may_write(
+            0o600,
+            ANON_INODE_FS_MAGIC,
+            name(b"[eventfd]\0")
+        ));
+        // Another anon inode, a lookalike name elsewhere, and the files a
+        // held tree must never write.
+        assert!(!open_hold_may_write(
+            0o600,
+            ANON_INODE_FS_MAGIC,
+            name(b"[fanotify]")
+        ));
+        assert!(!open_hold_may_write(
+            0o600,
+            ANON_INODE_FS_MAGIC,
+            name(b"[eventfdx\0")
+        ));
+        assert!(!open_hold_may_write(0o100644, 0xef53, name(b"[eventfd]\0")));
+        assert!(!open_hold_may_write(0o010600, 0x5049_5045, none));
+        assert!(!open_hold_may_write(0o020620, 0x1cd1, none));
+    }
 
     #[test]
     fn event_size_is_a_multiple_of_eight() {

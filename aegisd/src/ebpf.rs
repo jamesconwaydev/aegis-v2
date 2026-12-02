@@ -344,6 +344,8 @@ fn kernel_offsets(btf: &btf::Btf) -> Result<KernelOffsets> {
         net_inum: btf.offset("net", "ns")? + btf.offset("ns_common", "inum")?,
         inode_i_mode: btf.offset("inode", "i_mode")?,
         init_net_inum: init_net_inum()?,
+        path_dentry: btf.offset("path", "dentry")?,
+        dentry_name: btf.offset("dentry", "d_name")? + btf.offset("qstr", "name")?,
     })
 }
 
