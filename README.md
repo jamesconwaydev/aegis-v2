@@ -39,13 +39,16 @@ for you to decide.
 I built it for my own Rocky Linux servers. It's Rust, it ships as an RPM
 with its own SELinux policy, and it starts out only watching.
 
-![Aegis v2 running its lab on a Rocky Linux 10 test VM: a copy of bash in /tmp scans loopback, its child attaches strace to a throwaway service, and at a score of 110 enforce mode freezes the tree and cuts it off.](assets/lab.gif)
+![Aegis v2 running its lab on a Rocky Linux 10 test VM: a copy of bash in /tmp scans loopback, its child attaches strace to a throwaway service, and at a score of 110 enforce mode quarantines the tree in honeypot mode. It keeps running, looks up c2.example, sends it an HTTP request and writes to a raw port, and the incident lists all three sessions before the tree is killed.](assets/lab.gif)
 
 That's a real run of [`examples/lab/run.sh`](examples/lab) on a Rocky
-10.2 VM. It uses copies of the host's own bash and strace, never leaves
+10 VM. It uses copies of the host's own bash and strace, never leaves
 the box, and cleans up after itself, so you can run it on a test VM and
-watch the same thing happen. This run is in enforce mode; in audit mode
-you get the same incident, and nothing is touched.
+watch the same thing happen. This run is in enforce mode with the
+honeypot on, so the caught tree keeps talking and you see what it
+said. With the default `network = "drop"` the tree is frozen and cut
+off instead, and in audit mode you get the same incident with nothing
+touched.
 
 ## Install
 
@@ -104,6 +107,13 @@ a held tree waits for one of two commands: `aegisctl incidents release
   BPF LSM programs (no fork, connect, mount, ptrace, module loads or
   writes), freezes it with systemd, and drops its traffic in nftables.
   Nothing gets killed unless you say so.
+- **Or lets it talk, to a honeypot.** Set `network = "honeypot"` and a
+  quarantined tree runs on, held, for an hour by default, with every
+  connection answered by a fake internet on loopback: DNS, SSH with a
+  fake shell, HTTP, HTTPS, SMTP. The incident keeps the names it looked
+  up, the passwords it tried, the commands it typed, a pcap, and a STIX
+  bundle for your threat intel platform. Then it's frozen.
+  [Honeypot mode](docs/honeypot.md) has the details.
 - **Runs tight.** Six capabilities instead of all of them, a read-only
   filesystem outside its own state, socket and log directories, its own
   SELinux domain, and a control socket that answers root only. `/etc`
@@ -131,8 +141,9 @@ The [threat model][wiki-threat] lists every known gap and why it's there.
 ## Documentation
 
 Everything lives in the [wiki][wiki]: installation and uninstalling,
-configuration, scoring and baselining, reading incidents, telemetry,
-`aegisctl`, SELinux, the threat model, troubleshooting and the
+configuration, scoring and baselining, honeypot mode, reading
+incidents, telemetry, `aegisctl`, SELinux, the threat model,
+troubleshooting and the
 [roadmap](docs/roadmap.md). The same pages are in [`docs/`](docs),
 versioned with each release.
 

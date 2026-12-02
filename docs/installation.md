@@ -1,6 +1,6 @@
 # Installation
 
-Installing Aegis v0.2 from the release RPMs and starting it takes
+Installing Aegis v0.3 from the release RPMs and starting it takes
 about five minutes.
 
 ## Requirements
@@ -70,6 +70,9 @@ it before you start the daemon.
 | `/usr/bin/aegisctl`                         | the CLI                   |
 | `/usr/lib/systemd/system/aegisd.service`    | the systemd unit          |
 | `/usr/libexec/aegis-v2/freeze-quarantine`   | freezes observed trees    |
+| `/usr/libexec/aegis-v2/aegis-honeypot`      | the honeypot              |
+| `/usr/lib/systemd/system/aegis-honeypot.*`  | its socket and service    |
+| `/var/lib/aegis-honeypot/`                  | its CA, keys and spool    |
 | `/etc/aegis-v2/config.toml`                 | main config, mode 0600    |
 | `/etc/aegis-v2/allowlist.d/00-default.toml` | default allowlist         |
 | `/var/lib/aegis-v2/`                        | incident store, mode 0700 |
@@ -79,6 +82,10 @@ it before you start the daemon.
 Both files under `/etc/aegis-v2` are marked `%config(noreplace)`, so an
 upgrade keeps your edits.
 
+The package also creates the `aegis-honeypot` user and group, and
+`/run/aegis-honeypot` at every boot. `aegis-honeypot.socket` stays off
+until you turn on [honeypot mode](honeypot.md#turning-it-on).
+
 ## Start the daemon
 
 ```sh
@@ -86,8 +93,9 @@ systemctl enable --now aegisd
 aegisctl status
 ```
 
-`status` shows `mode audit`, lists nine probes, and has an `events`
-counter that climbs. If it says aegisd isn't running, see
+`status` shows `mode audit`, lists 24 programs (nine probes and the
+15 hold programs), and has an `events` counter that climbs. If it says
+aegisd isn't running, see
 [troubleshooting](troubleshooting.md#aegisd-wont-start).
 
 ## Baseline in audit mode
@@ -123,8 +131,12 @@ netlink, which is why `AF_NETLINK` is among the allowed socket families.
 
 It also sets `NoNewPrivileges=yes` and `ProtectSystem=strict`, so the
 filesystem is read-only to aegisd apart from `/var/lib/aegis-v2`,
-`/run/aegis-v2` and `/var/log/aegis-v2`. `Type=notify` means `systemctl
-start` returns once the probes are attached and the socket is listening.
+`/run/aegis-v2` and `/var/log/aegis-v2`, plus, for honeypot mode,
+`/run/aegis-honeypot` and the honeypot's spool. `ExecStopPost` runs
+`freeze-quarantine` whenever aegisd stops, so a tree it was observing
+in honeypot mode is frozen, not left running without its hold.
+`Type=notify` means `systemctl start` returns once the probes are
+attached and the socket is listening.
 
 A config error exits with status 78, and the unit won't restart on that
 status, since restarting can't fix a bad file. Any other failure
@@ -154,10 +166,14 @@ Do that for every incident whose verdict is `throttled` or
 Then remove it:
 
 ```sh
-systemctl disable --now aegisd
+systemctl disable --now aegisd aegis-honeypot.socket
 dnf remove aegis-v2 aegis-v2-selinux
 rm -rf /var/lib/aegis-v2 /var/log/aegis-v2   # only if you want the incidents gone
+rm -rf /var/lib/aegis-honeypot               # the honeypot's CA and keys
 ```
+
+The `aegis-honeypot` user and group stay, as users made by a package
+usually do. `userdel aegis-honeypot` removes both.
 
 `dnf remove` leaves incidents and logs in place, because aegisd created
 them at run time and the RPM doesn't own them. When no incident scope is

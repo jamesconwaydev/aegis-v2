@@ -34,12 +34,17 @@ reload applies:
 | `[general]`, `mode` and thresholds                 | applied      |
 | `[scoring]`, `[scoring.weights]`, `[scoring.scan]` | applied      |
 | `[allowlist]` and every drop-in, pins included     | applied      |
+| `[quarantine]` and `[honeypot]`                    | applied      |
 | `[throttle]`, `[telemetry]`, `[incidents]`         | next restart |
 
 Scores already built up carry over a reload, and decay at the new
 half-life from then on. A reload empties the verification cache, so
 every allowlisted and pinned path is checked again, and every process
 running a pinned binary is verified again.
+
+The honeypot itself reads `[honeypot]` only when it starts, so after
+changing that table, restart `aegis-honeypot.service` too; see
+[honeypot mode](honeypot.md#changing-the-settings).
 
 ## Errors
 
@@ -66,7 +71,8 @@ unit doesn't retry. Fix the file and start it again.
 - `mode`: `"audit"` scores and records what Aegis would do, and
   changes nothing. `"enforce"` also does it: a throttle-tier incident's
   tree is limited, and a quarantine-tier one is held, frozen and cut off
-  (see the [overview](overview.md#throttle-and-quarantine)). aegisd
+  (see the [overview](overview.md#throttle-and-quarantine)), or watched
+  in the honeypot first if [`network`](#quarantine) says so. aegisd
   refuses `"enforce"` unless the BPF LSM is on (`bpf` in
   `/sys/kernel/security/lsm`; see [preflight](preflight.md#bpf-lsm))
   and a file exists at `/usr/sbin/nft` or `/usr/bin/nft`. The check
@@ -225,13 +231,74 @@ every unit start.
 
 ## `[quarantine]`
 
-| Key                   | Type    | Default | Rule |
-| --------------------- | ------- | ------- | ---- |
-| `overlay_max_size_mb` | integer | `512`   | ≥ 1  |
-| `auto_expire_seconds` | integer | `3600`  | ≥ 1  |
+| Key                   | Type    | Default  | Rule                     |
+| --------------------- | ------- | -------- | ------------------------ |
+| `network`             | string  | `"drop"` | `"drop"` or `"honeypot"` |
+| `auto_expire_seconds` | integer | `3600`   | ≥ 1                      |
+| `overlay_max_size_mb` | integer | `512`    | ≥ 1                      |
 
-Both are validated and otherwise unused. They're reserved for the
-quarantine box planned for v0.4.0 (see the [roadmap](roadmap.md)).
+- `network`: What a quarantined tree can reach, in enforce mode.
+  `"drop"` holds it, freezes it and cuts it off, as v0.2 did.
+  `"honeypot"` (from v0.3.0) keeps it running with its network sent to
+  the honeypot on loopback, then freezes it once
+  `auto_expire_seconds` have passed. It needs `aegis-honeypot.socket`
+  running; while nothing listens there, quarantines fall back to drop.
+  Audit mode ignores it. See [honeypot mode](honeypot.md).
+
+- `auto_expire_seconds`: With `network = "honeypot"`, how long a
+  quarantined tree is observed before it's frozen, counted from the
+  moment its network opens. Drop mode doesn't use it.
+
+- `overlay_max_size_mb`: Validated and otherwise unused. It's reserved
+  for the quarantine box planned for v0.4.0 (see the
+  [roadmap](roadmap.md)).
+
+A reload that sets `network` back to `"drop"` freezes every tree being
+observed, as if its window had ended.
+
+## `[honeypot]`
+
+Enforce mode with `network = "honeypot"` only. aegisd hands this table,
+and nothing else from the config, to the honeypot.
+
+| Key                 | Type    | Default   | Rule           |
+| ------------------- | ------- | --------- | -------------- |
+| `tcp_port`          | integer | `2580`    | 1024 to 65535  |
+| `dns_port`          | integer | `2553`    | 1024 to 65535  |
+| `max_session_bytes` | integer | `4194304` | ≥ 1            |
+| `session_seconds`   | integer | `300`     | ≥ 1            |
+| `max_tasks`         | integer | `256`     | ≥ 1            |
+| `max_incidents`     | integer | `32`      | ≥ 1            |
+
+- `tcp_port`: Where every redirected TCP connection lands, whatever port
+  the tree was after. Must differ from `dns_port`.
+
+- `dns_port`: Where redirected DNS queries land, over UDP and TCP.
+
+  `aegis-honeypot.socket` has to listen on the same two ports, and the
+  SELinux policy only labels the defaults.
+  [Honeypot mode](honeypot.md#changing-the-settings) has the three
+  edits that move them.
+
+- `max_session_bytes`: Most bytes kept from one session. Past it the
+  session is closed and marked truncated.
+
+- `session_seconds`: Longest one session may run.
+
+- `max_tasks`: `pids.max` on an observed tree's scope, so a fork bomb
+  stops there.
+
+- `max_incidents`: Trees observed at once. Past it, a new quarantine
+  gets drop mode.
+
+```toml
+[general]
+mode = "enforce"
+
+[quarantine]
+network = "honeypot"
+auto_expire_seconds = 1800
+```
 
 ## `[throttle]`
 

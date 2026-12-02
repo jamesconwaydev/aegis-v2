@@ -36,17 +36,22 @@ aegisctl status
 Shows the daemon's version, mode and health counters, then its probes.
 
 ```text
-version                                0.2.3
-mode                                   audit
+version                                0.3.0
+mode                                   enforce
 uptime                                 2h 14m
 events                                 1843920
 dropped events                         0
+quarantine network                     honeypot
 open incidents                         1
+observing incidents                    1
+honeypot down fallbacks                0
+hold device list errors                0
 incident write errors                  0
 incidents dropped                      0
 verifications skipped                  0
 defer queue overflows                  0
 incident repeats not recorded          0
+enforce jobs dropped                   0
 telemetry dropped: journald            0
 telemetry dropped: otlp queue full     0
 telemetry dropped: otlp export failed  0
@@ -66,8 +71,21 @@ What each row means, with its key in `--json` output:
 - **events** (`events_total`): probe events processed.
 - **dropped events** (`dropped_events`): events the kernel ring buffer
   had no room for.
+- **quarantine network** (`network`, from v0.3.0): `drop` or
+  `honeypot`, from [`[quarantine] network`](configuration.md#quarantine).
 - **open incidents** (`incidents_open`): incidents loaded. Incidents
   don't close yet, so that's all of them.
+- **observing incidents** (`incidents_observing`, from v0.3.0): trees
+  running in [honeypot mode](honeypot.md) right now.
+- **honeypot down fallbacks** (`honeypot_down`, from v0.3.0):
+  observations ended, or never opened, because the honeypot wasn't
+  listening or wasn't accepting. Each of those trees got drop
+  quarantine instead.
+- **hold device list errors** (`hold_device_errors`, from v0.3.0):
+  times aegisd couldn't read the numbers of the devices a held tree
+  may not open (macvtap, ipvtap, vhost-vdpa, vhost-scsi) from `/proc`,
+  had more than 16, or couldn't hand them to the kernel. tun, kvm,
+  vhost-net and vhost-vsock stay refused regardless.
 - **incident write errors** (`incident_errors`): incident writes that
   failed.
 - **incidents dropped** (`incident_dropped`): decisions lost to a full
@@ -92,9 +110,9 @@ What each row means, with its key in `--json` output:
   lost.
 - **probes** (`probes`): each probe's name and hook.
 
-Every counter counts from when aegisd started. Apart from `events` and
-`incident repeats not recorded`, anything other than 0 means some events
-or records were lost; see
+Every counter counts from when aegisd started. Apart from `events`,
+the two incident counts and `incident repeats not recorded`, anything
+other than 0 means something was lost or fell back; see
 [troubleshooting](troubleshooting.md#counters-in-aegisctl-status).
 
 ## `preflight`
@@ -128,6 +146,7 @@ AEG-20261020-141500-fedcba9876543210  quarantined       released  92.5   5150   
 | ------------- | ---------------------------------------------------------- |
 | `throttled`   | the tree runs in its CPU- and memory-limited scope         |
 | `quarantined` | the tree is in its quarantine scope, frozen                |
+| `observing`   | quarantined and running in [honeypot mode](honeypot.md)    |
 | `held`        | kernel holds only: the move or the freeze failed           |
 | `released`    | you ended it with `incidents release`                      |
 | `killed`      | you ended it with `incidents kill`                         |
@@ -338,7 +357,10 @@ aegisctl incidents release AEG-20261019-093000-0123456789abcdef
 
 Undoes what enforce mode did to an incident. A quarantined tree loses
 its kernel holds while it's still frozen, then is thawed and gets its
-network back; a throttled one loses its CPU and memory limits. The tree
+network back; a throttled one loses its CPU and memory limits. An
+observed tree is frozen first, then released the same way, with every
+hold the kernel copied to its children and every honeypot rule
+removed. The tree
 stays in its scope, so a released quarantine's accounting remains under
 `aegis-quarantine.slice`.
 
@@ -370,7 +392,7 @@ aegisctl incidents kill AEG-20261019-093000-0123456789abcdef
 ```
 
 Sends SIGKILL to a quarantined tree, frozen or not, and removes its
-network rule. It prints `killed <id>`.
+network rules, the honeypot's included. It prints `killed <id>`.
 
 A throttled incident has nothing to kill: aegisctl says
 `<id> was only throttled; release it instead`. Kill also refuses an

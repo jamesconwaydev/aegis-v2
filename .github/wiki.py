@@ -21,6 +21,7 @@ PAGES = {
     "configuration.md": "Configuration",
     "scoring.md": "Scoring",
     "incidents.md": "Incidents",
+    "honeypot.md": "Honeypot-mode",
     "telemetry.md": "Telemetry",
     "aegisctl.md": "aegisctl",
     "selinux.md": "SELinux",
