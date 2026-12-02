@@ -24,8 +24,11 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 
-# Sockets the service opens itself, which it never does: no way out.
-# The passed sockets answer under the socket unit's rules.
+# Sockets the service opens itself, which it never does: no way out,
+# and a network namespace of its own with only a loopback in it. The
+# passed sockets were made by systemd in the host's, and answer under
+# the socket unit's rules.
+PrivateNetwork=yes
 IPAddressDeny=any
 IPAddressAllow=localhost
 # AF_UNIX for the journal.

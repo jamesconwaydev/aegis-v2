@@ -10,7 +10,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The package now carries the honeypot. `aegis-honeypot` runs as its
   own user with no capabilities, in its own SELinux domain that can't
-  open a socket, and only when you turn on `aegis-honeypot.socket`.
+  open a network socket, and only when you turn on
+  `aegis-honeypot.socket`.
 
 ## [0.2.3] - 2026-10-28
 
