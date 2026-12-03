@@ -301,6 +301,10 @@ impl Holds {
     /// unless that exact process is held and the hold is not open, so
     /// clearing a process that has exited errors too.
     ///
+    /// The caller must have frozen the tree's scope before setting it:
+    /// the hooks prove the task is traced by the dumper, not that it is
+    /// stopped, and they allow any unix seqpacket peer.
+    ///
     /// Read, then written with `BPF_EXIST`: like `open` and `close`, a
     /// tgid that exits and is reused and held between the two would get
     /// the old start time back.

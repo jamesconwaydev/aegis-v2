@@ -272,7 +272,10 @@ pub fn dump_hold_may_write(mode: u16, sb_magic: u64) -> bool {
 /// socket of `family` and `sk_type`: the parasite's transport to criu,
 /// which compel makes `AF_UNIX`, `SOCK_SEQPACKET`. Stream and datagram
 /// unix sockets, the kind dbus, systemd and container daemons listen
-/// on, stay refused.
+/// on, stay refused. Any seqpacket peer is allowed, not only criu's,
+/// and the tracer is named by tgid alone: acceptable only because the
+/// state applies just while criu traces the task, and the caller
+/// froze the scope before setting it (`Holds::dumping`).
 pub fn dump_hold_may_connect(family: u16, sk_type: u16) -> bool {
     family == AF_UNIX as u16 && sk_type == SOCK_SEQPACKET
 }
@@ -284,17 +287,26 @@ pub const HOLD_DUMPING: u64 = 1;
 
 /// Whether `h` puts the current task in the dump state: a plain hold
 /// with the flag and a dumper named, and the task ptraced by that
-/// dumper. `ptrace` is the task's `ptrace` field and `tracer` the tgid
-/// of its `parent` (the tracer while it is traced); None is a read that
-/// faulted, and refuses. A task that runs untraced (criu crashed and
-/// let go) or traced by anyone else (`PTRACE_TRACEME`) gets the plain
-/// hold: the flag is only safe while the parasite is all that runs.
-pub fn dump_hold_applies(h: &Hold, ptrace: Option<u32>, tracer: Option<u32>) -> bool {
+/// dumper. `ptrace` is the task's `ptrace` field, `tracer` the tgid of
+/// its `parent` (the tracer while it is traced), and `tracer_is_parent`
+/// whether `parent` is its `real_parent`, as it is after
+/// `PTRACE_TRACEME`; criu attaches with `PTRACE_SEIZE` and is never the
+/// tree's parent. None is a read that faulted, and refuses. A task that
+/// runs untraced (criu crashed and let go), traced by anyone else, or
+/// traced by its own parent gets the plain hold: the flag is only safe
+/// while the parasite is all that runs.
+pub fn dump_hold_applies(
+    h: &Hold,
+    ptrace: Option<u32>,
+    tracer: Option<u32>,
+    tracer_is_parent: Option<bool>,
+) -> bool {
     h.net_cgroup == 0
         && h.flags & HOLD_DUMPING != 0
         && h.tracer_tgid != 0
         && ptrace.is_some_and(|p| p != 0)
         && tracer.is_some_and(|t| u64::from(t) == h.tracer_tgid)
+        && tracer_is_parent == Some(false)
 }
 
 /// A `HELD` value. `net_cgroup` is 0 for a plain hold (no network); set
@@ -396,27 +408,37 @@ mod tests {
             flags: HOLD_DUMPING,
             tracer_tgid: 500,
         };
-        assert!(dump_hold_applies(&h, Some(0x1), Some(500)));
+        assert!(dump_hold_applies(&h, Some(0x1), Some(500), Some(false)));
         // Untraced (criu crashed and the tasks ran on), traced by
         // anyone else (PTRACE_TRACEME to its own parent), a read that
         // faulted.
-        assert!(!dump_hold_applies(&h, Some(0), Some(500)));
-        assert!(!dump_hold_applies(&h, Some(0x1), Some(501)));
-        assert!(!dump_hold_applies(&h, None, Some(500)));
-        assert!(!dump_hold_applies(&h, Some(0x1), None));
+        assert!(!dump_hold_applies(&h, Some(0), Some(500), Some(false)));
+        assert!(!dump_hold_applies(&h, Some(0x1), Some(501), Some(false)));
+        assert!(!dump_hold_applies(&h, None, Some(500), Some(false)));
+        assert!(!dump_hold_applies(&h, Some(0x1), None, Some(false)));
+        // PTRACE_TRACEME by a held task whose own parent has the dumper's
+        // tgid: criu seizes and is never the tree's parent. A read of
+        // either parent that faulted.
+        assert!(!dump_hold_applies(&h, Some(0x1), Some(500), Some(true)));
+        assert!(!dump_hold_applies(&h, Some(0x1), Some(500), None));
         // No flag, no tracer stored, or an open hold.
         let plain = Hold { flags: 0, ..h };
-        assert!(!dump_hold_applies(&plain, Some(0x1), Some(500)));
+        assert!(!dump_hold_applies(
+            &plain,
+            Some(0x1),
+            Some(500),
+            Some(false)
+        ));
         let nobody = Hold {
             tracer_tgid: 0,
             ..h
         };
-        assert!(!dump_hold_applies(&nobody, Some(0x1), Some(0)));
+        assert!(!dump_hold_applies(&nobody, Some(0x1), Some(0), Some(false)));
         let open = Hold {
             net_cgroup: 99,
             ..h
         };
-        assert!(!dump_hold_applies(&open, Some(0x1), Some(500)));
+        assert!(!dump_hold_applies(&open, Some(0x1), Some(500), Some(false)));
     }
 
     #[test]

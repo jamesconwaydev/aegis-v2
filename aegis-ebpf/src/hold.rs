@@ -98,9 +98,11 @@ fn dumping(h: &Hold) -> bool {
     }
     let task = unsafe { bpf_get_current_task() } as *const u8;
     let ptrace = try_read::<u32>(task, off!(task_ptrace));
-    let tracer = try_read::<u64>(task, off!(task_parent))
-        .and_then(|p| try_read::<u32>(p as *const u8, off!(task_tgid)));
-    aegis_common::dump_hold_applies(h, ptrace, tracer)
+    let parent = try_read::<u64>(task, off!(task_parent));
+    let real_parent = try_read::<u64>(task, off!(task_real_parent));
+    let tracer = parent.and_then(|p| try_read::<u32>(p as *const u8, off!(task_tgid)));
+    let tracer_is_parent = parent.zip(real_parent).map(|(p, r)| p == r);
+    aegis_common::dump_hold_applies(h, ptrace, tracer, tracer_is_parent)
 }
 
 #[inline(always)]
