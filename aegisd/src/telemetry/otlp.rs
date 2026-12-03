@@ -74,6 +74,7 @@ impl Otlp {
         let c = counters.clone();
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(cfg.timeout_secs)))
+            .max_redirects(0)
             .tls_config(TlsConfig::builder().root_certs(roots).build())
             .build()
             .into();
@@ -92,8 +93,8 @@ impl Otlp {
                 for (k, v) in &headers {
                     req = req.header(k, v);
                 }
-                match req.send(body) {
-                    Ok(_) => failing = false,
+                match super::webhook::post(req, &body) {
+                    Ok(()) => failing = false,
                     Err(e) => {
                         c.export_failed.fetch_add(n, Ordering::Relaxed);
                         // Log the transition only; ureq's Display can quote the URL.

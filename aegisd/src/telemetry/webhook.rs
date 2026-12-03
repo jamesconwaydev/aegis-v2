@@ -60,6 +60,7 @@ impl Webhook {
         let c = counters.clone();
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(cfg.timeout_secs)))
+            .max_redirects(0)
             .tls_config(
                 TlsConfig::builder()
                     .root_certs(RootCerts::PlatformVerifier)
@@ -79,8 +80,8 @@ impl Webhook {
                         for (k, v) in &headers {
                             req = req.header(k, v);
                         }
-                        match req.send(&body) {
-                            Ok(_) => {
+                        match post(req, &body) {
+                            Ok(()) => {
                                 last = None;
                                 break;
                             }
@@ -167,6 +168,22 @@ impl Webhook {
             }),
         }
         .to_string()
+    }
+}
+
+/// Posts a body and calls anything but 2xx a failure. Both sinks turn
+/// redirects off, so a 3xx comes back here: following one would make
+/// the POST a bodiless GET that "succeeds", and would take every custom
+/// header except Authorization along to the new host.
+pub fn post(
+    req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    body: &str,
+) -> Result<(), ureq::Error> {
+    let status = req.send(body)?.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(ureq::Error::StatusCode(status.as_u16()))
     }
 }
 
@@ -425,6 +442,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(w.dropped_failed(), 1);
+    }
+
+    #[test]
+    fn webhook_redirect_is_a_failure_and_is_not_followed() {
+        // Where a followed redirect would land.
+        let (elsewhere, landed) = server();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hook", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for tcp in l.incoming() {
+                let mut tcp = tcp.unwrap();
+                let _ = tcp.read(&mut [0u8; 4096]);
+                let _ = tcp.write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {elsewhere}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let w = Webhook::with_backoff(
+            &cfg(url, WebhookFormat::Json),
+            [Duration::from_millis(10); ATTEMPTS - 1],
+        )
+        .unwrap();
+        w.emit(&rec("AEG-1", Tier::Throttle));
+        let t = Instant::now();
+        while w.dropped_failed() == 0 && t.elapsed() < WAIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(w.dropped_failed(), 1);
+        assert!(landed.try_recv().is_err(), "the redirect was followed");
     }
 
     #[test]

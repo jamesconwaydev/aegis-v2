@@ -6,6 +6,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- The webhook and OTLP sinks followed redirects. A receiver answering
+  301, 302 or 303 turned the POST into a GET with no body, sent to
+  wherever its `Location` header pointed, carrying every custom header
+  except `Authorization`. If that GET came back 200, the incident
+  counted as delivered though it reached nobody. Both sinks now refuse
+  to follow a redirect, and any reply other than 2xx counts as a failed
+  export and shows up as `http status 302` (or whichever code) in the
+  log and the failure count.
+
 ### Fixed
 
 - `rpm -V aegis-v2` no longer reports the honeypot spool as changed
