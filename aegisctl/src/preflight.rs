@@ -138,6 +138,47 @@ pub fn systemd_active(unit: &str) -> bool {
 /// The honeypot's socket unit and service user, as v0.3 packages them.
 const HONEYPOT_UNIT: &str = "aegis-honeypot.socket";
 const HONEYPOT_USER: &str = "aegis-honeypot";
+/// The honeypot's state directory and the spool in it, which aegisd
+/// clears through a root ACL the package sets.
+const HONEYPOT_STATE: &str = "/var/lib/aegis-honeypot";
+const HONEYPOT_SPOOL: &str = "/var/lib/aegis-honeypot/spool";
+
+/// Whether a `system.posix_acl_*` value gives root (a named user entry
+/// for uid 0) rwx that the mask leaves whole. The format: a version 2
+/// header, then 8-byte entries of tag, permissions and id, little-endian.
+fn acl_grants_root(x: &[u8]) -> bool {
+    const USER: u16 = 0x02;
+    const MASK: u16 = 0x10;
+    if x.get(..4) != Some(&2u32.to_le_bytes()[..]) || !(x.len() - 4).is_multiple_of(8) {
+        return false;
+    }
+    let (mut root, mut mask) = (0, 7);
+    for e in x[4..].as_chunks::<8>().0 {
+        let (tag, perm) = (
+            u16::from_le_bytes([e[0], e[1]]),
+            u16::from_le_bytes([e[2], e[3]]),
+        );
+        match tag {
+            USER if e[4..] == [0; 4] => root = perm,
+            MASK => mask = perm,
+            _ => {}
+        }
+    }
+    root & mask & 7 == 7
+}
+
+/// The extended attribute `name` on `path`, if it has one.
+fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let n = std::ffi::CString::new(name).ok()?;
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: both strings are NUL-terminated and buf is writable for its
+    // length; getxattr writes at most that many bytes.
+    let r = unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    buf.truncate(usize::try_from(r).ok()?);
+    Some(buf)
+}
 
 fn on_path(dirs: &[PathBuf], name: &str) -> bool {
     dirs.iter().any(|d| d.join(name).is_file())
@@ -295,22 +336,43 @@ impl Preflight {
                     "nothing listens on 0.0.0.0 TCP {tcp} and UDP {dns}"
                 ));
             }
-            let user = read(root, "/etc/passwd").is_some_and(|p| {
-                p.lines()
-                    .any(|l| l.split(':').next() == Some(HONEYPOT_USER))
-            });
-            if !user {
-                missing.push(format!("user {HONEYPOT_USER} does not exist"));
+            // The package makes both; the honeypot runs as the user, and
+            // its settings and spool are shared through the group.
+            for (file, what) in [("/etc/passwd", "user"), ("/etc/group", "group")] {
+                let there = read(root, file).is_some_and(|p| {
+                    p.lines()
+                        .any(|l| l.split(':').next() == Some(HONEYPOT_USER))
+                });
+                if !there {
+                    missing.push(format!("{what} {HONEYPOT_USER} does not exist"));
+                }
+            }
+            // What the package's %post sets, and can't report failing:
+            // without it, filed sessions are never cleared from the spool.
+            let acl = [
+                (HONEYPOT_SPOOL, "system.posix_acl_access"),
+                (HONEYPOT_SPOOL, "system.posix_acl_default"),
+                (HONEYPOT_STATE, "system.posix_acl_default"),
+            ];
+            if !acl
+                .iter()
+                .all(|(p, a)| xattr(&under(root, p), a).is_some_and(|x| acl_grants_root(&x)))
+            {
+                missing.push(format!(
+                    "root has no rwx ACL on {HONEYPOT_SPOOL}, so aegisd can't clear it"
+                ));
             }
             out.push(mk(
                 "honeypot",
                 missing.is_empty(),
                 if enforce { Status::Fail } else { Status::Warn },
                 format!(
-                    "{HONEYPOT_UNIT} active, ports {tcp}/{dns} listening, {HONEYPOT_USER} exists"
+                    "{HONEYPOT_UNIT} active, ports {tcp}/{dns} listening, user and group {HONEYPOT_USER} exist, spool ACL set"
                 ),
                 missing.join("; "),
-                "Install the aegis-v2 package, then systemctl enable --now aegis-honeypot.socket.",
+                "Install the aegis-v2 package, then systemctl enable --now aegis-honeypot.socket. \
+                 For the ACL: setfacl -m u:root:rwx,d:u:root:rwx /var/lib/aegis-honeypot/spool \
+                 && setfacl -m d:u:root:rwx /var/lib/aegis-honeypot",
             ));
         }
 
@@ -376,6 +438,7 @@ mod tests {
             "etc/passwd",
             "root:x:0:0::/root:/bin/bash\naegis-honeypot:x:990:990::/:/sbin/nologin\n",
         );
+        put(&root, "etc/group", "root:x:0:\naegis-honeypot:x:990:\n");
         put(
             &root,
             "proc/net/tcp",
@@ -392,6 +455,74 @@ mod tests {
             _sock: UnixListener::bind(&s).unwrap(),
             root,
         }
+    }
+
+    /// The ACLs the package sets on the honeypot's state, as setfacl
+    /// writes them: root rwx under a rwx mask, on the spool and as the
+    /// default for what is made in it and in the state directory.
+    fn set_acls(root: &Path, root_perm: u16) {
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 7u16, u32::MAX),
+            (2, root_perm, 0),
+            (4, 7, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            v.extend(tag.to_le_bytes());
+            v.extend(perm.to_le_bytes());
+            v.extend(id.to_le_bytes());
+        }
+        let spool = under(root, HONEYPOT_SPOOL);
+        fs::create_dir_all(&spool).unwrap();
+        for (p, a) in [
+            (&spool, "system.posix_acl_access"),
+            (&spool, "system.posix_acl_default"),
+            (&under(root, HONEYPOT_STATE), "system.posix_acl_default"),
+        ] {
+            use std::os::unix::ffi::OsStrExt;
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            let n = std::ffi::CString::new(a).unwrap();
+            // SAFETY: NUL-terminated strings and a buffer of the length given.
+            let r =
+                unsafe { libc::setxattr(c.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+            assert_eq!(r, 0, "setxattr {a}: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    #[test]
+    fn acls_must_give_root_rwx_through_the_mask() {
+        let e = |tag: u16, perm: u16, id: u32| {
+            let mut v = tag.to_le_bytes().to_vec();
+            v.extend(perm.to_le_bytes());
+            v.extend(id.to_le_bytes());
+            v
+        };
+        let acl = |es: &[Vec<u8>]| [2u32.to_le_bytes().to_vec(), es.concat()].concat();
+        let base = [e(1, 7, u32::MAX), e(4, 7, u32::MAX), e(0x20, 0, u32::MAX)];
+        let ok = acl(&[base.to_vec(), vec![e(2, 7, 0), e(0x10, 7, u32::MAX)]].concat());
+        assert!(acl_grants_root(&ok));
+        // No named root entry; root's entry cut down by the mask or by
+        // itself; another user's entry; a bad header or length.
+        assert!(!acl_grants_root(&acl(&base)));
+        assert!(!acl_grants_root(&acl(&[
+            base.to_vec(),
+            vec![e(2, 7, 0), e(0x10, 5, u32::MAX)]
+        ]
+        .concat())));
+        assert!(!acl_grants_root(&acl(&[
+            base.to_vec(),
+            vec![e(2, 6, 0), e(0x10, 7, u32::MAX)]
+        ]
+        .concat())));
+        assert!(!acl_grants_root(&acl(&[
+            base.to_vec(),
+            vec![e(2, 7, 990), e(0x10, 7, u32::MAX)]
+        ]
+        .concat())));
+        assert!(!acl_grants_root(&ok[..ok.len() - 1]));
+        assert!(!acl_grants_root(&[&[1, 0, 0, 0][..], &ok[4..]].concat()));
+        assert!(!acl_grants_root(&[]));
     }
 
     fn get<'a>(c: &'a [Check], name: &str) -> &'a Check {
@@ -543,10 +674,37 @@ mod tests {
             "etc/passwd",
             "aegis-honeypot:x:990:990::/:/sbin/nologin\n",
         );
+        set_acls(&f.root, 7);
         assert_eq!(
             get(&honey("[quarantine]\nnetwork = \"honeypot\"\n"), "honeypot").status,
             Status::Pass
         );
+        // A %post whose setfacl failed leaves root without it: filing
+        // would stop with nothing said.
+        set_acls(&f.root, 5);
+        put(
+            &f.root,
+            "etc/aegis-v2/config.toml",
+            "[general]\nmode = \"enforce\"\n[quarantine]\nnetwork = \"honeypot\"\n",
+        );
+        let h = get(&run(true), "honeypot").clone();
+        assert_eq!(h.status, Status::Fail);
+        assert_eq!(
+            h.detail,
+            "root has no rwx ACL on /var/lib/aegis-honeypot/spool, so aegisd can't clear it"
+        );
+        set_acls(&f.root, 7);
+        // The group alone missing fails an enforce config: the honeypot
+        // can't run as its group, nor read its settings.
+        put(&f.root, "etc/group", "root:x:0:\n");
+        put(
+            &f.root,
+            "etc/aegis-v2/config.toml",
+            "[general]\nmode = \"enforce\"\n[quarantine]\nnetwork = \"honeypot\"\n",
+        );
+        let h = get(&run(true), "honeypot").clone();
+        assert_eq!(h.status, Status::Fail);
+        assert_eq!(h.detail, "group aegis-honeypot does not exist");
         fs::remove_file(f.root.join("proc/net/tcp")).unwrap();
         put(&f.root, "etc/passwd", "root:x:0:0::/root:/bin/bash\n");
         // network = "honeypot" in an audit config is still advice...
@@ -557,7 +715,12 @@ mod tests {
         );
         let h = get(&run(false), "honeypot").clone();
         assert_eq!(h.status, Status::Warn);
-        for want in ["not active", "nothing listens", "does not exist"] {
+        for want in [
+            "not active",
+            "nothing listens",
+            "user aegis-honeypot does not exist",
+            "group aegis-honeypot does not exist",
+        ] {
             assert!(h.detail.contains(want), "{want}: {}", h.detail);
         }
         // ...and a failure once the config enforces.

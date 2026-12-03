@@ -18,8 +18,9 @@
 //! parent was held, or before an open hold was closed, still yields a
 //! held child.
 //!
-//! `aegis_guard` sits on the quarantine slice's egress and drops whatever
-//! isn't IPv4 to the honeypot, in case the nft redirect is ever missing.
+//! `aegis_guard` sits on the egress of each observed tree's scope and
+//! drops whatever isn't IPv4 to the honeypot, in case the nft redirect is
+//! ever missing.
 //!
 //! Separately, `ptrace_access_check` keeps everyone but aegisd itself
 //! from attaching to aegisd (`AEGISD[0]`), held or not.
@@ -32,7 +33,7 @@ use aya_ebpf::{
     programs::{LsmContext, SkBuffContext},
 };
 
-use crate::{off, read};
+use crate::{off, read, try_read};
 
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
@@ -43,8 +44,6 @@ const MAY_WRITE: i32 = 0x02;
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
-const S_IFMT: u16 = 0o170000;
-const S_IFSOCK: u16 = 0o140000;
 /// `READING_MODULE` / `LOADING_MODULE`, and the `_COMPRESSED` pair that
 /// RHEL 10's 6.12 carries (upstream kernels without it never pass 7).
 const MODULE_ID: u32 = 2;
@@ -214,7 +213,8 @@ pub fn aegis_hold_ptrace(ctx: LsmContext) -> i32 {
 }
 
 /// Writes through any fd, including ones opened before the hold. An
-/// open hold may write to a socket; `socket_sendmsg` then decides.
+/// open hold may write to a socket, which `socket_sendmsg` then decides,
+/// or an eventfd (`aegis_common::open_hold_may_write`).
 #[lsm(hook = "file_permission")]
 pub fn aegis_hold_write(ctx: LsmContext) -> i32 {
     let mask: i32 = ctx.arg(1);
@@ -228,11 +228,65 @@ pub fn aegis_hold_write(ctx: LsmContext) -> i32 {
         let file: *const u8 = ctx.arg(0);
         let inode: u64 = read(file, off!(file_f_inode));
         let mode: u16 = read(inode as *const u8, off!(inode_i_mode));
-        if mode & S_IFMT == S_IFSOCK {
+        // Most writes an observed tree makes are to sockets: decided
+        // here, with no more reads.
+        if aegis_common::is_socket(mode) {
+            return 0;
+        }
+        let sb: u64 = read(inode as *const u8, off!(inode_i_sb));
+        let magic: u64 = read(sb as *const u8, off!(super_block_s_magic));
+        let dentry: u64 = read(file, off!(file_f_path) + off!(path_dentry));
+        let name: u64 = read(dentry as *const u8, off!(dentry_name));
+        let name = name as *const u8;
+        if aegis_common::open_hold_may_write(mode, magic, (read(name, 0), read(name, 8))) {
             return 0;
         }
     }
     -EPERM
+}
+
+/// No socket but IPv4, IPv6 or unix for a held task, open hold or
+/// plain: a packet socket given to vhost-net or a tap would send past
+/// every hook here, nft and the guard.
+#[lsm(hook = "socket_create")]
+pub fn aegis_hold_socket(ctx: LsmContext) -> i32 {
+    let family: i32 = ctx.arg(0);
+    let kern: i32 = ctx.arg(3);
+    if aegis_common::hold_may_create_socket(family, kern != 0) {
+        return 0;
+    }
+    deny(EPERM)
+}
+
+/// The devices whose numbers the kernel hands out at load (macvtap,
+/// ipvtap, vhost-vdpa, vhost-scsi), as `aegis_common::hold_dev`
+/// entries; aegisd fills it from /proc at start and before each hold.
+#[map]
+static HOLD_DEVS: Array<u32> = Array::with_max_entries(aegis_common::HOLD_DEVS as u32, 0);
+
+/// No tun/tap, macvtap/ipvtap, kvm or vhost device for a held task,
+/// open hold or plain: each puts packets on the wire past the socket
+/// hooks, nft and the guard. Told by device number, never by name.
+/// Fails closed: a held task's open whose inode can't be read is
+/// refused.
+#[lsm(hook = "file_open")]
+pub fn aegis_hold_open(ctx: LsmContext) -> i32 {
+    if held().is_none() {
+        return 0;
+    }
+    let file: *const u8 = ctx.arg(0);
+    let inode = try_read::<u64>(file, off!(file_f_inode)).map(|i| i as *const u8);
+    let mode = inode.and_then(|i| try_read::<u16>(i, off!(inode_i_mode)));
+    let rdev = inode.and_then(|i| try_read::<u32>(i, off!(inode_i_rdev)));
+    let mut devs = [0u32; aegis_common::HOLD_DEVS];
+    for (i, d) in devs.iter_mut().enumerate() {
+        *d = HOLD_DEVS.get(i as u32).copied().unwrap_or(0);
+    }
+    if aegis_common::hold_may_open(mode, rdev, &devs) {
+        0
+    } else {
+        -EPERM
+    }
 }
 
 #[lsm(hook = "userns_create")]
@@ -255,7 +309,7 @@ pub fn aegis_hold_kill(ctx: LsmContext) -> i32 {
     }
 }
 
-/// Egress from the quarantine slice: only IPv4 TCP or UDP to
+/// Egress from an observed tree's scope: only IPv4 TCP or UDP to
 /// 127.77.0.0/16 on a `GUARD_PORTS` port gets out; 1 passes, 0 drops.
 #[cgroup_skb(egress)]
 pub fn aegis_guard(ctx: SkBuffContext) -> i32 {

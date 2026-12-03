@@ -12,7 +12,8 @@
 //! /etc hash is taken. Afterwards it releases or kills every incident
 //! the scenario left, puts the config back, and sweeps away any scope,
 //! nft table or process still standing, whether the scenario passed or
-//! not.
+//! not. One that sets `network = "honeypot"` also gets the honeypot's
+//! socket started, and stopped again in the sweep.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use crate::{engine, in_container, root, rpm::rpm, Arch};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// SSH destination, e.g. root@198.211.115.158 or james@127.0.0.1.
+    /// SSH destination, e.g. root@203.0.113.10 or james@127.0.0.1.
     #[arg(long)]
     host: String,
     /// SSH identity file.
@@ -52,6 +53,9 @@ pub struct Args {
     /// at a machine you care about.
     #[arg(long)]
     yes_wipe: bool,
+    /// Run only the scenarios named (repeatable); all of them otherwise.
+    #[arg(long)]
+    only: Vec<String>,
 }
 
 /// A host that says it is a disposable test machine.
@@ -71,6 +75,20 @@ struct Scenario {
     mode: String,
     /// Shell run under `set -e` once the verdict settles; must exit 0.
     check: Option<String>,
+    /// Enforce mode: config lines (`key = value`) that replace the one
+    /// line setting that key, for this scenario only.
+    #[serde(default)]
+    set: Vec<String>,
+    /// Enforce mode: action kinds the scenario expects to fail, so a
+    /// failure of one of these doesn't fail it (its check says it did).
+    #[serde(default)]
+    may_fail: Vec<String>,
+}
+
+impl Scenario {
+    fn honeypot(&self) -> bool {
+        self.set.iter().any(|l| l == "network = \"honeypot\"")
+    }
 }
 
 fn audit() -> String {
@@ -245,18 +263,49 @@ const CONFIG_ORIG: &str = "/var/tmp/aegis-e2e-config.toml";
 /// What an enforce scenario may leave behind, removed after each one
 /// and again at the end: incident scopes (killed first, since a frozen
 /// one would sit out the stop timeout), the scenarios' ptrace target,
-/// aegisd's nft table, the simulator's pid file and the strace copies.
+/// aegisd's nft table, the simulator's pid file and the strace copies;
+/// and from the honeypot scenarios, the honeypot's units with any
+/// runtime drop-in a scenario gave them, sessions left in the spool for
+/// a later incident on the same address to file, the witness nft table,
+/// beacon's log, its fork-bomb children's files, the macvtap link (and
+/// the module, if a scenario loaded it) and the checks' scratch files.
 const SWEEP: &str = "systemctl kill -s KILL 'aegis-incident-*' 2>/dev/null; \
      systemctl stop 'aegis-incident-*' 2>/dev/null; \
      systemctl stop aegis-e2e-target 2>/dev/null; \
      systemctl reset-failed 'aegis-incident-*' aegis-e2e-target 2>/dev/null; \
+     systemctl stop aegis-honeypot.socket aegis-honeypot.service 2>/dev/null; \
+     if [ -d /run/systemd/system/aegis-honeypot.service.d ]; then \
+       rm -rf /run/systemd/system/aegis-honeypot.service.d; systemctl daemon-reload; fi; \
+     systemctl reset-failed aegis-honeypot.socket aegis-honeypot.service 2>/dev/null; \
      nft delete table inet aegis 2>/dev/null; \
-     rm -f /run/aegis-sim.pid /tmp/aegis-strace.*; true";
+     nft delete table inet aegis_e2e 2>/dev/null; \
+     find /var/lib/aegis-honeypot/spool -mindepth 1 -delete 2>/dev/null; \
+     ip link del aegtap0 2>/dev/null; rm -f /dev/aegis-beacon-tap; \
+     if [ -f /run/aegis-e2e.mods-before ]; then for m in macvtap macvlan; do \
+       grep -qx $m /run/aegis-e2e.mods-before || rmmod $m 2>/dev/null; done; fi; \
+     rm -rf /run/aegis-sim.pid /run/aegis-beacon.log /run/aegis-beacon-kids /run/aegis-e2e.* \
+       /tmp/aegis-strace.*; true";
 /// Exits non-zero if the sweep left anything.
 const SWEPT: &str = "! systemctl list-units --all --no-legend 'aegis-incident-*' \
-     aegis-e2e-target.service | grep -q . && ! nft list table inet aegis >/dev/null 2>&1";
+     aegis-e2e-target.service | grep -q . && ! nft list table inet aegis >/dev/null 2>&1 \
+     && ! nft list table inet aegis_e2e >/dev/null 2>&1 \
+     && ! systemctl is-active -q aegis-honeypot.socket aegis-honeypot.service \
+     && ! ip link show aegtap0 >/dev/null 2>&1";
 const SHA_ETC: &str = "find /etc -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum";
 const PREREQS: [&str; 4] = ["gdb", "podman", "python3-pip", "strace"];
+/// What the package makes for the honeypot that `dnf remove` leaves, as
+/// (is it there, remove it): its user and group (sysusers), the tmpfiles
+/// directory, and the keys and CA it makes at first start in its state
+/// directory.
+const HONEYPOT_LEFT: [(&str, &str); 4] = [
+    ("getent passwd aegis-honeypot", "userdel aegis-honeypot"),
+    ("getent group aegis-honeypot", "groupdel aegis-honeypot"),
+    ("test -e /run/aegis-honeypot", "rm -rf /run/aegis-honeypot"),
+    (
+        "test -e /var/lib/aegis-honeypot",
+        "rm -rf /var/lib/aegis-honeypot",
+    ),
+];
 const INCIDENTS: &str = "/var/lib/aegis-v2/incidents";
 /// How long "no incident" must hold before it counts: past aegisd's 6 s
 /// verification hold, so a signal still waiting on a verdict is scored.
@@ -307,6 +356,13 @@ pub fn run(args: Args) -> Result<()> {
     // Read-only facts cleanup needs; every change to the host happens
     // inside the closure, so a failure part-way still cleans up.
     let orig_enforce = remote.check("getenforce")?.trim().to_string();
+    // Each removed at the end only if it wasn't here before (an
+    // unanswered query counts as there).
+    let honeypot_added: Vec<&str> = HONEYPOT_LEFT
+        .iter()
+        .filter(|(there, _)| !remote.try_run(there).map(|r| r.0).unwrap_or(true))
+        .map(|(_, rm)| *rm)
+        .collect();
     // Record which prerequisites we add, so cleanup removes only those
     // (an unanswered query counts as present: never remove what we
     // didn't add).
@@ -348,8 +404,18 @@ pub fn run(args: Args) -> Result<()> {
         remote.check(&format!("cp -p {CONFIG} {CONFIG_ORIG}"))?;
 
         let scenarios = load_scenarios()?;
+        if let Some(n) = args
+            .only
+            .iter()
+            .find(|n| !scenarios.iter().any(|s| &s.name == *n))
+        {
+            bail!("no scenario named {n}");
+        }
         let mut rows = Vec::new();
-        for s in &scenarios {
+        for s in scenarios
+            .iter()
+            .filter(|s| args.only.is_empty() || args.only.contains(&s.name))
+        {
             rows.push(run_scenario(&remote, s)?);
         }
         let run_avc = avc_since(&remote, &run_marker)?;
@@ -357,7 +423,14 @@ pub fn run(args: Args) -> Result<()> {
     })();
 
     // Always clean up, whatever happened above.
-    cleanup(&remote, &remote_rpms, &added, &orig_enforce, args.keep);
+    cleanup(
+        &remote,
+        &remote_rpms,
+        &added,
+        &orig_enforce,
+        &honeypot_added,
+        args.keep,
+    );
 
     let (rows, run_avc) = result?;
     print_table(&rows);
@@ -443,6 +516,15 @@ fn load_scenarios() -> Result<Vec<Scenario>> {
         if !matches!(sc.mode.as_str(), "audit" | "enforce") {
             bail!("scenario {}: bad mode `{}`", sc.name, sc.mode);
         }
+        if sc.mode != "enforce" && !(sc.set.is_empty() && sc.may_fail.is_empty()) {
+            bail!(
+                "scenario {}: set and may_fail need mode = \"enforce\"",
+                sc.name
+            );
+        }
+        for l in &sc.set {
+            setting(l).with_context(|| format!("scenario {}", sc.name))?;
+        }
     }
     Ok(s.scenario)
 }
@@ -459,7 +541,14 @@ fn run_scenario(remote: &Remote, s: &Scenario) -> Result<Row> {
     // A run killed part-way may have left a target or scope behind.
     let _ = remote.try_run(SWEEP);
     // Whatever happens in the scenario, the host is put back after it.
-    let row = set_mode(remote, "enforce").and_then(|()| judge(remote, s));
+    let row = set_mode(remote, "enforce", &s.set)
+        .and_then(|()| {
+            if s.honeypot() {
+                remote.check("systemctl start aegis-honeypot.socket")?;
+            }
+            Ok(())
+        })
+        .and_then(|()| judge(remote, s));
     let ended = end_enforce(remote).map_err(|e| eprintln!("  {}: ending: {e:#}", s.name));
     let mut row = row?;
     row.ended = ended.is_ok();
@@ -470,7 +559,7 @@ fn run_scenario(remote: &Remote, s: &Scenario) -> Result<Row> {
             "for f in {INCIDENTS}/*/incident.json; do [ -e \"$f\" ] || continue; \
              cat \"$f\" || exit 1; done"
         ))
-        .and_then(|t| failed_actions(&t))
+        .and_then(|t| failed_actions(&t, &s.may_fail))
     {
         Ok(f) if f.is_empty() => true,
         Ok(f) => {
@@ -489,10 +578,10 @@ fn run_scenario(remote: &Remote, s: &Scenario) -> Result<Row> {
 }
 
 /// Each failed action in `text`, one or more `incident.json` documents
-/// back to back. Enforce mode records every step it takes, and a step
-/// that failed means the scenario didn't do what its verdict says, even
-/// when the check's own pids look right.
-fn failed_actions(text: &str) -> Result<Vec<String>> {
+/// back to back, but for the kinds in `may_fail`. Enforce mode records
+/// every step it takes, and a step that failed means the scenario didn't
+/// do what its verdict says, even when the check's own pids look right.
+fn failed_actions(text: &str, may_fail: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for inc in serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>() {
         let inc = inc.context("incident.json")?;
@@ -500,7 +589,8 @@ fn failed_actions(text: &str) -> Result<Vec<String>> {
             .as_array()
             .with_context(|| format!("{}: no actions array", inc["id"]))?;
         for a in acts {
-            if a["ok"] != true {
+            let allowed = may_fail.iter().any(|k| a["kind"] == k.as_str());
+            if a["ok"] != true && !allowed {
                 out.push(format!(
                     "{} {}: {}",
                     inc["id"].as_str().unwrap_or("?"),
@@ -537,12 +627,17 @@ fn judge(remote: &Remote, s: &Scenario) -> Result<Row> {
     };
 
     // Straight after the verdict: a scenario's process stays only so long.
+    // Traced, so a failure shows the command that failed.
     let check_ok = match &s.check {
         None => true,
         Some(c) => {
-            let (ok, out, err) = remote.try_run(&format!("set -e\n{c}"))?;
+            let (ok, out, err) = remote.try_run(&format!("set -ex\n{c}"))?;
             if !ok {
                 eprintln!("  {}: check failed: {} {}", s.name, out.trim(), err.trim());
+            }
+            // A step the host couldn't run passes, and says so.
+            for l in out.lines().filter(|l| l.starts_with("SKIP: ")) {
+                eprintln!("  {}: {l}", s.name);
             }
             ok
         }
@@ -576,29 +671,66 @@ fn judge(remote: &Remote, s: &Scenario) -> Result<Row> {
     })
 }
 
-/// Writes the installed config with `mode` swapped in, reloads, and
-/// waits for aegisd to report the mode. The file is rewritten in place,
-/// so it keeps its SELinux label.
-fn set_mode(remote: &Remote, mode: &str) -> Result<()> {
+/// A `set` line split into its key and value. Both are kept to plain
+/// characters, so they go into sed and grep as they are.
+fn setting(line: &str) -> Result<(&str, &str)> {
+    let plain = |s: &str, extra: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || extra.contains(c))
+    };
+    match line.split_once(" = ") {
+        Some((k, v)) if plain(k, "") && plain(v, "\".") => Ok((k, v)),
+        _ => bail!("bad set line `{line}`: want `key = value`"),
+    }
+}
+
+/// Writes the installed config with `mode` and the `set` lines swapped
+/// in, reloads, and waits for aegisd to report the mode. Each key must
+/// be on exactly one line of the installed config. The file is rewritten
+/// in place, so it keeps its SELinux label.
+fn set_mode(remote: &Remote, mode: &str, set: &[String]) -> Result<()> {
+    let mut sed = format!("s/^mode = .*/mode = \"{mode}\"/");
+    let mut checks = format!("grep -qx 'mode = \"{mode}\"' {CONFIG}");
+    for l in set {
+        let (k, _) = setting(l)?;
+        sed.push_str(&format!(";s/^{k} = .*/{l}/"));
+        checks.push_str(&format!(
+            " && [ \"$(grep -c '^{k} = ' {CONFIG_ORIG})\" = 1 ] && grep -qx '{l}' {CONFIG}"
+        ));
+    }
     remote.check(&format!(
-        "sed 's/^mode = .*/mode = \"{mode}\"/' {CONFIG_ORIG} > {CONFIG} \
-         && grep -qx 'mode = \"{mode}\"' {CONFIG} && systemctl reload aegisd"
+        "sed {} {CONFIG_ORIG} > {CONFIG} && {checks} && systemctl reload aegisd",
+        shq(&sed)
     ))?;
-    wait_mode(remote, mode)
+    wait_mode(remote, mode)?;
+    let network = set.iter().find_map(|l| l.strip_prefix("network = "));
+    match network {
+        Some(n) => wait_status(remote, &["quarantine", "network", n.trim_matches('"')]),
+        None => Ok(()),
+    }
 }
 
 fn wait_mode(remote: &Remote, mode: &str) -> Result<()> {
+    wait_status(remote, &["mode", mode])
+}
+
+/// Waits for `aegisctl status` to have a line of exactly `words`.
+fn wait_status(remote: &Remote, words: &[&str]) -> Result<()> {
     let start = Instant::now();
     loop {
         let st = remote.check("aegisctl status")?;
         if st
             .lines()
-            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["mode", mode])
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == words)
         {
             return Ok(());
         }
         if start.elapsed() >= DEADLINE {
-            bail!("aegisd never reported mode {mode} after the reload");
+            bail!(
+                "aegisd never reported `{}` after the reload",
+                words.join(" ")
+            );
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -654,7 +786,8 @@ fn end_enforce(remote: &Remote) -> Result<()> {
 }
 
 /// Each incident aegisd still throttles or quarantines, with the command
-/// that ends it: a quarantine is killed, a throttle released. One the
+/// that ends it: a quarantine, observed or not, is killed, a throttle
+/// released. One the
 /// scenario ended itself (release-enforce, say) is left alone. Any
 /// other state on a throttled or quarantined verdict, or none, is an
 /// error: skipping it would let the sweep hide it.
@@ -667,7 +800,8 @@ fn enforced(json: &str) -> Result<Vec<(String, &'static str)>> {
             continue;
         }
         let verb = match i["state"].as_str() {
-            Some("quarantined") => "kill",
+            // Observed (honeypot mode) is quarantined and running.
+            Some("quarantined" | "observing") => "kill",
             Some("throttled") => "release",
             Some("released" | "killed") => continue,
             Some(s) => bail!("{id}: an enforced verdict with state {s}"),
@@ -705,6 +839,7 @@ fn cleanup(
     remote_rpms: &[String],
     added: &[&str],
     orig_enforce: &str,
+    honeypot_added: &[&str],
     keep: bool,
 ) {
     // In case a run stopped part-way through an enforce scenario.
@@ -721,6 +856,10 @@ fn cleanup(
         let _ = remote.try_run("systemctl stop aegis.slice; systemctl daemon-reload");
         // Runtime-created state rpm doesn't own, so erase leaves it behind.
         let _ = remote.try_run("rm -rf /var/lib/aegis-v2");
+        // userdel takes a same-named group with it; groupdel then fails.
+        for rm in honeypot_added {
+            let _ = remote.try_run(rm);
+        }
         if !added.is_empty() {
             let _ = remote.try_run(&format!("dnf -y remove {}", added.join(" ")));
         }
@@ -765,6 +904,30 @@ mod tests {
     fn scenarios_file_parses() {
         let s = load_scenarios().unwrap();
         assert!(s.iter().any(|s| s.mode == "enforce" && s.check.is_some()));
+        assert!(s.iter().any(Scenario::honeypot));
+    }
+
+    #[test]
+    fn set_lines_are_plain_key_and_value() {
+        assert_eq!(
+            setting("network = \"honeypot\"").unwrap(),
+            ("network", "\"honeypot\"")
+        );
+        assert_eq!(
+            setting("auto_expire_seconds = 30").unwrap(),
+            ("auto_expire_seconds", "30")
+        );
+        for bad in [
+            "network=\"x\"",
+            "a = b/c",
+            "a = 'b'",
+            " = 1",
+            "a = ",
+            "a.b = 1",
+            "a = $(x)",
+        ] {
+            assert!(setting(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -775,10 +938,15 @@ mod tests {
                    {"id":"AEG-4","verdict":"quarantined","state":"released"},
                    {"id":"AEG-5","verdict":"quarantined","state":"killed"},
                    {"id":"AEG-6","verdict":"would_quarantine","state":"expired"},
-                   {"id":"AEG-7","verdict":"would_throttle","state":null}]"#;
+                   {"id":"AEG-7","verdict":"would_throttle","state":null},
+                   {"id":"AEG-8","verdict":"quarantined","state":"observing"}]"#;
         assert_eq!(
             enforced(j).unwrap(),
-            [("AEG-1".into(), "kill"), ("AEG-2".into(), "release")]
+            [
+                ("AEG-1".into(), "kill"),
+                ("AEG-2".into(), "release"),
+                ("AEG-8".into(), "kill")
+            ]
         );
         assert!(enforced("{}").is_err());
         // An enforced verdict without a state: an older or broken daemon.
@@ -807,13 +975,19 @@ mod tests {
         let ok = r#"{"id":"AEG-1","actions":[{"kind":"scope","ok":true}]}"#;
         let bad = r#"{"id":"AEG-2","actions":[{"kind":"attach","ok":false,
             "error":"Process migration not available on non-delegated units."}]}"#;
-        assert!(failed_actions(ok).unwrap().is_empty());
-        assert!(failed_actions("").unwrap().is_empty());
-        let f = failed_actions(&format!("{ok}\n{bad}")).unwrap();
+        assert!(failed_actions(ok, &[]).unwrap().is_empty());
+        assert!(failed_actions("", &[]).unwrap().is_empty());
+        let f = failed_actions(&format!("{ok}\n{bad}"), &[]).unwrap();
         assert_eq!(f.len(), 1);
         assert!(f[0].starts_with("AEG-2 attach: Process migration"), "{f:?}");
-        assert!(failed_actions("{").is_err());
-        assert!(failed_actions(r#"{"id":"AEG-3"}"#).is_err());
+        assert!(failed_actions("{", &[]).is_err());
+        assert!(failed_actions(r#"{"id":"AEG-3"}"#, &[]).is_err());
+        // A kind the scenario expects to fail is let through; others not.
+        let may = ["attach".to_string()];
+        assert!(failed_actions(&format!("{ok}\n{bad}"), &may)
+            .unwrap()
+            .is_empty());
+        assert_eq!(failed_actions(bad, &["scope".into()]).unwrap().len(), 1);
     }
 
     #[test]

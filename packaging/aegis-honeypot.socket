@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Off until you turn it on: systemctl enable --now aegis-honeypot.socket
+#
+# These ports must be [honeypot] tcp_port and dns_port in
+# /etc/aegis-v2/config.toml: aegisd redirects there, and the honeypot
+# refuses a socket on any other port. To move them, change the config,
+# then `systemctl edit aegis-honeypot.socket` with an empty ListenStream=
+# and ListenDatagram= first to clear these, and label the new ports
+# with `semanage port -a -t aegis_honeypot_port_t -p tcp|udp <port>`.
+# `aegisctl preflight` says when nothing listens where aegisd points.
+[Unit]
+Description=Aegis v2 honeypot sockets
+Documentation=https://github.com/jamesconwaydev/aegis-v2
+
+[Socket]
+# Everything a quarantined tree under observation connects to.
+ListenStream=0.0.0.0:2580
+# DNS, over TCP and UDP.
+ListenStream=0.0.0.0:2553
+ListenDatagram=0.0.0.0:2553
+# Only loopback traffic reaches them, which is where aegisd's redirect
+# lands; nothing from the network does.
+BindToDevice=lo
+
+[Install]
+WantedBy=sockets.target

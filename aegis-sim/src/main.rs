@@ -6,6 +6,13 @@
 //! real payload is ever run. This binary is a test tool; it never ships
 //! in the RPM.
 //!
+//! `beacon` is the one that talks to the network, and only once aegisd
+//! has it observed in honeypot mode: it runs no step until it is in an
+//! incident's quarantine scope and a connect to a TEST-NET address goes
+//! through, and every target is a documentation or benchmarking range or
+//! a name under `.example`, so a run that isn't redirected fails instead
+//! of reaching anyone.
+//!
 //! The harness installs it at two paths. Run as `/usr/local/bin/aegis-sim`
 //! a subcommand scores only the signal it exercises; run as
 //! `/tmp/aegis-sim` it also carries the 25-point "exec from a temp
@@ -55,11 +62,50 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
+    /// Get quarantined as memfd-exec does (85), then, once aegisd
+    /// observes the tree in honeypot mode, beacon out every way a
+    /// payload might (DNS, HTTP, HTTPS with and without verifying, SSH
+    /// and a command, SMTP with AUTH, a raw TCP port) and try what must
+    /// stay refused (IPv6, AF_UNIX, a socket from before the hold, a
+    /// clone into another cgroup, a forked child's file write). Prints
+    /// one line per step once it may write again: after a release.
+    Beacon {
+        #[command(flatten)]
+        stay: Stay,
+        /// Then fork until the scope's pids.max refuses. The children
+        /// wait until a release lets each write a file under
+        /// /run/aegis-beacon-kids, then exit.
+        #[arg(long)]
+        fork_bomb: bool,
+        /// Last, send a DNS query to TEST-NET-1 once a second for this
+        /// many seconds, counting the sends refused.
+        #[arg(long, default_value_t = 0)]
+        linger: u64,
+        /// A macvtap device node (/dev/tapN) to link under another name
+        /// and try to open; the step reports skipped without one.
+        #[arg(long)]
+        tap: Option<String>,
+    },
     /// Re-exec target for memfd-exec: exits 0, does nothing. Hidden.
     #[command(hide = true, name = "__noop")]
     Noop {
         #[command(flatten)]
         stay: Stay,
+    },
+    /// Re-exec target for beacon. Hidden.
+    #[command(hide = true, name = "__beacon")]
+    BeaconSteps {
+        #[command(flatten)]
+        stay: Stay,
+        /// A TCP socket made before the quarantine, kept across the exec.
+        #[arg(long)]
+        old_socket: i32,
+        #[arg(long)]
+        fork_bomb: bool,
+        #[arg(long, default_value_t = 0)]
+        linger: u64,
+        #[arg(long)]
+        tap: Option<String>,
     },
 }
 
@@ -108,10 +154,26 @@ fn main() {
         Cmd::MemfdExec { wait_ms, stay } => match stay.announce() {
             Ok(()) => {
                 std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                linux::memfd_exec(stay.stay)
+                linux::memfd_exec(&["__noop", "--stay", &stay.stay.to_string()])
             }
             Err(c) => c,
         },
+        Cmd::Beacon {
+            stay,
+            fork_bomb,
+            linger,
+            tap,
+        } => match stay.announce() {
+            Ok(()) => linux::beacon(stay.stay, fork_bomb, linger, tap.as_deref()),
+            Err(c) => c,
+        },
+        Cmd::BeaconSteps {
+            stay,
+            old_socket,
+            fork_bomb,
+            linger,
+            tap,
+        } => beacon::run(stay.stay, old_socket, fork_bomb, linger, tap.as_deref()),
         Cmd::PortScan { target } => linux::port_scan(&target),
         Cmd::Chain { stay, cmd } => match stay.announce() {
             Ok(()) => {
@@ -172,10 +234,10 @@ mod linux {
         }
     }
 
-    /// Copy this binary into a memfd and execveat it in place. The new
-    /// image runs `__noop` (sleeping `stay` seconds) and exits 0, so the
-    /// caller sees a clean exit.
-    pub fn memfd_exec(stay: u64) -> i32 {
+    /// Copy this binary into a memfd and execveat it in place, with
+    /// `args` after argv[0]: `__noop` sleeps and exits 0, so the caller
+    /// sees a clean exit.
+    pub fn memfd_exec(args: &[&str]) -> i32 {
         const MFD_CLOEXEC: libc::c_uint = 0x0001;
         // 0x0008 is MFD_NOEXEC_SEAL (the opposite); MFD_EXEC is 0x0010.
         const MFD_EXEC: libc::c_uint = 0x0010;
@@ -203,17 +265,15 @@ mod linux {
         }
         let fd = file.as_raw_fd();
         let empty = CString::new("").unwrap();
-        let arg0 = CString::new("aegis-sim").unwrap();
-        let arg1 = CString::new("__noop").unwrap();
-        let arg2 = CString::new("--stay").unwrap();
-        let arg3 = CString::new(stay.to_string()).unwrap();
-        let argv = [
-            arg0.as_ptr(),
-            arg1.as_ptr(),
-            arg2.as_ptr(),
-            arg3.as_ptr(),
-            std::ptr::null(),
-        ];
+        let args: Vec<CString> = std::iter::once("aegis-sim")
+            .chain(args.iter().copied())
+            .map(|a| CString::new(a).unwrap())
+            .collect();
+        let argv: Vec<*const libc::c_char> = args
+            .iter()
+            .map(|a| a.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
         let envp = [std::ptr::null::<libc::c_char>()];
         // SAFETY: fd is a live memfd holding this ELF; argv and envp are
         // NULL-terminated. On success this never returns.
@@ -306,6 +366,33 @@ mod linux {
         }
     }
 
+    /// Opens a TCP socket that survives the exec, then becomes
+    /// `__beacon` through a memfd exec, which quarantines it.
+    pub fn beacon(stay: u64, fork_bomb: bool, linger: u64, tap: Option<&str>) -> i32 {
+        // SAFETY: plain socket(2); no CLOEXEC, so the new image keeps it.
+        let old = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        if old < 0 {
+            return warn("socket");
+        }
+        let (stay, old, linger) = (stay.to_string(), old.to_string(), linger.to_string());
+        let mut args = vec![
+            "__beacon",
+            "--stay",
+            &stay,
+            "--old-socket",
+            &old,
+            "--linger",
+            &linger,
+        ];
+        if fork_bomb {
+            args.push("--fork-bomb");
+        }
+        if let Some(t) = tap {
+            args.extend(["--tap", t]);
+        }
+        memfd_exec(&args)
+    }
+
     /// Scan first, then run the ptrace step as a child, so the incident
     /// the scan opens already exists when the attach lands.
     pub fn chain(cmd: &[String]) -> i32 {
@@ -321,3 +408,6 @@ mod linux {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+mod beacon;

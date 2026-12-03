@@ -1,6 +1,6 @@
 # Installation
 
-Installing Aegis v0.2 from the release RPMs and starting it takes
+Installing Aegis v0.3 from the release RPMs and starting it takes
 about five minutes.
 
 ## Requirements
@@ -32,8 +32,8 @@ them, and install both:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-dnf install ./aegis-v2-0.2.3-1.el10.x86_64.rpm \
-    ./aegis-v2-selinux-0.2.3-1.el10.noarch.rpm
+dnf install ./aegis-v2-0.3.0-1.el10.x86_64.rpm \
+    ./aegis-v2-selinux-0.3.0-1.el10.noarch.rpm
 ```
 
 From v0.2.0, each release also carries a signature over `SHA256SUMS`,
@@ -47,13 +47,14 @@ id='^https://github\.com/jamesconwaydev/aegis-v2/\.github/workflows/release\.yml
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
     --certificate-identity-regexp "$id" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify aegis-v2-0.2.3-1.el10.x86_64.rpm \
+gh attestation verify aegis-v2-0.3.0-1.el10.x86_64.rpm \
     --repo jamesconwaydev/aegis-v2
 ```
 
-`dnf` pulls in `nftables` and `criu`, which the package requires.
-Enforce mode uses `nftables`; `criu` waits for live migration in
-v0.4.0 (see the [roadmap](roadmap.md)).
+`dnf` pulls in `nftables` and `criu`, which the package requires, and
+`acl`, which its post-install step uses. `criu` brings `libnet` and
+`protobuf-c` with it. Enforce mode uses `nftables`; `criu` waits for
+live migration in v0.4.0 (see the [roadmap](roadmap.md)).
 When `selinux-policy-targeted` is installed, as it is on every stock
 Rocky host, `aegis-v2` requires the matching `aegis-v2-selinux`, so
 install the two together.
@@ -70,6 +71,9 @@ it before you start the daemon.
 | `/usr/bin/aegisctl`                         | the CLI                   |
 | `/usr/lib/systemd/system/aegisd.service`    | the systemd unit          |
 | `/usr/libexec/aegis-v2/freeze-quarantine`   | freezes observed trees    |
+| `/usr/libexec/aegis-v2/aegis-honeypot`      | the honeypot              |
+| `/usr/lib/systemd/system/aegis-honeypot.*`  | its socket and service    |
+| `/var/lib/aegis-honeypot/`                  | its CA, keys and spool    |
 | `/etc/aegis-v2/config.toml`                 | main config, mode 0600    |
 | `/etc/aegis-v2/allowlist.d/00-default.toml` | default allowlist         |
 | `/var/lib/aegis-v2/`                        | incident store, mode 0700 |
@@ -79,6 +83,10 @@ it before you start the daemon.
 Both files under `/etc/aegis-v2` are marked `%config(noreplace)`, so an
 upgrade keeps your edits.
 
+The package also creates the `aegis-honeypot` user and group, and
+`/run/aegis-honeypot` at every boot. `aegis-honeypot.socket` stays off
+until you turn on [honeypot mode](honeypot.md#turning-it-on).
+
 ## Start the daemon
 
 ```sh
@@ -86,8 +94,9 @@ systemctl enable --now aegisd
 aegisctl status
 ```
 
-`status` shows `mode audit`, lists nine probes, and has an `events`
-counter that climbs. If it says aegisd isn't running, see
+`status` shows `mode audit`, lists 24 programs (nine probes and the
+15 hold programs), and has an `events` counter that climbs. If it says
+aegisd isn't running, see
 [troubleshooting](troubleshooting.md#aegisd-wont-start).
 
 ## Baseline in audit mode
@@ -123,8 +132,12 @@ netlink, which is why `AF_NETLINK` is among the allowed socket families.
 
 It also sets `NoNewPrivileges=yes` and `ProtectSystem=strict`, so the
 filesystem is read-only to aegisd apart from `/var/lib/aegis-v2`,
-`/run/aegis-v2` and `/var/log/aegis-v2`. `Type=notify` means `systemctl
-start` returns once the probes are attached and the socket is listening.
+`/run/aegis-v2` and `/var/log/aegis-v2`, plus, for honeypot mode,
+`/run/aegis-honeypot` and the honeypot's spool. `ExecStopPost` runs
+`freeze-quarantine` whenever aegisd stops, so a tree it was observing
+in honeypot mode is frozen, not left running without its hold.
+`Type=notify` means `systemctl start` returns once the probes are
+attached and the socket is listening.
 
 A config error exits with status 78, and the unit won't restart on that
 status, since restarting can't fix a bad file. Any other failure
@@ -154,9 +167,22 @@ Do that for every incident whose verdict is `throttled` or
 Then remove it:
 
 ```sh
-systemctl disable --now aegisd
+systemctl disable --now aegisd aegis-honeypot.socket
 dnf remove aegis-v2 aegis-v2-selinux
 rm -rf /var/lib/aegis-v2 /var/log/aegis-v2   # only if you want the incidents gone
+rm -rf /var/lib/aegis-honeypot               # the honeypot's CA and keys
+```
+
+The `aegis-honeypot` user and group stay, as users made by a package
+usually do. `userdel aegis-honeypot` removes both.
+
+If you edited `/etc/aegis-v2/config.toml`, `dnf remove` keeps your copy
+as `/etc/aegis-v2/config.toml.rpmsave`, which is how rpm treats any
+edited config file. For a clean slate, also run:
+
+```sh
+rm -rf /etc/aegis-v2
+userdel aegis-honeypot
 ```
 
 `dnf remove` leaves incidents and logs in place, because aegisd created

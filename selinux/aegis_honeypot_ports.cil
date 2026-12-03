@@ -1,0 +1,8 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+; The honeypot's default ports, [honeypot] tcp_port and dns_port. A .te
+; module can't carry portcon, so they live here, in a module of their
+; own. Ports moved in the config need labelling by hand:
+;   semanage port -a -t aegis_honeypot_port_t -p tcp|udp <port>
+(portcon tcp 2580 (system_u object_r aegis_honeypot_port_t ((s0) (s0))))
+(portcon tcp 2553 (system_u object_r aegis_honeypot_port_t ((s0) (s0))))
+(portcon udp 2553 (system_u object_r aegis_honeypot_port_t ((s0) (s0))))

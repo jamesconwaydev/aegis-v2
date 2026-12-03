@@ -109,6 +109,30 @@ Looks for a `criu` executable on `PATH`.
 - **On failure:** `WARN` (`criu not found (needed from v0.4.0)`)
 - **Fix:** `dnf install criu`
 
+### honeypot
+
+From v0.3.0. Only `network = "honeypot"` in `[quarantine]` uses the
+honeypot, so with `"drop"`, the default, this passes without looking
+(`not used (quarantine.network = "drop")`). With `"honeypot"` it checks
+four things:
+
+- `aegis-honeypot.socket` is active;
+- something listens on `0.0.0.0` on the config's `tcp_port` (TCP) and
+  `dns_port` (UDP), 2580 and 2553 by default;
+- the `aegis-honeypot` user and group exist;
+- root has an rwx ACL on `/var/lib/aegis-honeypot/spool`, and a default
+  one there and on `/var/lib/aegis-honeypot`, so aegisd can clear what
+  it files.
+
+- **On failure:** `FAIL` if the config sets `mode = "enforce"`,
+  otherwise `WARN`. The detail lists everything missing.
+- **Fix:** Install the aegis-v2 package, then `systemctl enable --now
+  aegis-honeypot.socket`. For the ACL:
+  `setfacl -m u:root:rwx,d:u:root:rwx /var/lib/aegis-honeypot/spool &&
+  setfacl -m d:u:root:rwx /var/lib/aegis-honeypot`
+
+[Honeypot mode](honeypot.md#turning-it-on) has the rest of the setup.
+
 ### aegisd
 
 Tries to connect to the control socket, `/run/aegis-v2/aegisd.sock`, or
@@ -127,15 +151,16 @@ started yet.
 On a stock Rocky 10.2 host, after installing but before starting aegisd:
 
 ```text
-kernel   PASS  6.12.0-211.16.1.el10_2.0.1.x86_64 (6.12 or newer needed)
-cgroup2  PASS  cgroup2 mounted at /sys/fs/cgroup
-btf      PASS  /sys/kernel/btf/vmlinux present
-bpf-lsm  PASS  bpf is in the LSM list (lockdown,capability,yama,selinux,bpf,landlock,ima,evm)
-selinux  PASS  SELinux is enforcing
-nft      PASS  nft found
-criu     PASS  criu found
-aegisd   WARN  aegisd is not running (no answer on /run/aegis-v2/aegisd.sock)
-               fix: systemctl enable --now aegisd (after installing the package).
+kernel    PASS  6.12.0-211.16.1.el10_2.0.1.x86_64 (6.12 or newer needed)
+cgroup2   PASS  cgroup2 mounted at /sys/fs/cgroup
+btf       PASS  /sys/kernel/btf/vmlinux present
+bpf-lsm   PASS  bpf is in the LSM list (lockdown,capability,yama,selinux,bpf,landlock,ima,evm)
+selinux   PASS  SELinux is enforcing
+nft       PASS  nft found
+criu      PASS  criu found
+honeypot  PASS  not used (quarantine.network = "drop")
+aegisd    WARN  aegisd is not running (no answer on /run/aegis-v2/aegisd.sock)
+                fix: systemctl enable --now aegisd (after installing the package).
 ```
 
 The exit code there is 2.

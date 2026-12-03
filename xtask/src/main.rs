@@ -19,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Build aegisd and aegisctl into dist/<arch>/.
+    /// Build aegisd, aegisctl and aegis-honeypot into dist/<arch>/.
     Build {
         #[arg(long, value_enum, default_value_t = Arch::host())]
         arch: Arch,
@@ -175,12 +175,16 @@ fn build(engine: &str, arch: Arch, release: bool) -> Result<()> {
         engine,
         arch,
         &format!(
+            // aegis-honeypot alone: built with the others, cargo unifies
+            // features and can hide one it forgot to ask for.
             "cargo build --locked -p aegisd -p aegisctl {flag} \
+             && cargo build --locked -p aegis-honeypot {flag} \
              && mkdir -p dist/{arch} \
-             && cp /target/{profile}/aegisd /target/{profile}/aegisctl dist/{arch}/"
+             && cp /target/{profile}/aegisd /target/{profile}/aegisctl \
+                /target/{profile}/aegis-honeypot dist/{arch}/"
         ),
     )?;
-    println!("built dist/{arch}/aegisd and dist/{arch}/aegisctl");
+    println!("built dist/{arch}/aegisd, aegisctl and aegis-honeypot");
     Ok(())
 }
 

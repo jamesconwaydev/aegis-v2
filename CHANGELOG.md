@@ -8,11 +8,123 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `rpm -V aegis-v2` no longer reports the honeypot spool as changed
+  after every install. The package sets an ACL on
+  `/var/lib/aegis-honeypot/spool` so aegisd can clear it, and rpm
+  counted that as a mode change. The mode is still 0770 and the ACL is
+  unchanged; the spool is now left out of the mode check.
 - `aegisd --check-config` accepted an OTLP endpoint or webhook URL with
   no host, such as `http:///v1/logs` or `https://:8443/hook`, and every
   export then failed at runtime. It now refuses them with "has no
   host". A URL with a space gets its own message too, instead of one
   that said it was empty or had control characters.
+
+## [0.3.0] - 2026-12-02
+
+A quarantine in v0.2 froze the tree and cut it off, so all you learned
+was what it did before the hold. v0.3.0 adds a second kind: the tree
+keeps running, held, with every connection it makes answered by a
+honeypot on loopback, and the incident fills up with what it tried.
+After an hour, by default, it's frozen like any other. It's opt-in:
+`network = "drop"` is still the default and still does exactly what
+v0.2 did, and nothing changes until you turn the honeypot on.
+
+**Upgrading from 0.2.x.** Nothing to migrate. The package adds the
+`aegis-honeypot` user and group and leaves `aegis-honeypot.socket` off.
+Your `config.toml` is kept, so the new `network` setting and the
+`[honeypot]` table take their defaults until you add them.
+
+### Added
+
+- **Honeypot mode.** `[quarantine] network = "honeypot"`, in enforce
+  mode, makes a quarantine hold the tree and move it into its scope as
+  before, with the `[throttle]` limits and `pids.max`, then give it an
+  address in `127.77.0.0/16` and redirect its TCP and DNS there with
+  nftables instead of freezing it. Only sockets it creates inside its
+  scope may connect or send, and it may fork, each child held in the
+  kernel before it runs. After `auto_expire_seconds` (3600, no longer
+  reserved) it's frozen behind its drop rule. A reload to `"drop"`, a
+  restart of aegisd or a honeypot that's down ends the observation the
+  same way, and release and kill work at any point.
+  `aegisctl incidents list` shows such a tree as `observing`.
+  (#69, #70, #71)
+- **The honeypot.** `aegis-honeypot` answers DNS (every A question gets
+  its own address from `198.18.0.0/15`, so later connections are
+  labelled with the name), SSH with a fake shell and scp and sftp
+  uploads, HTTP, HTTPS with a certificate for whatever name the client
+  asks for, SMTP, and a raw catch-all for every other port. It records
+  logins, commands, requests, headers, SNI and JA4, mail and uploads,
+  and writes a pcap per session. (#72, #73, #74, #75, #76)
+- **Sessions filed into the incident.** aegisd copies each finished
+  session into `honeypot/<session>/`, and each payload into
+  `payloads/<sha256>`, root-only and never executable, and adds a
+  `honeypot_session` line to the timeline and a telemetry record. The
+  new `aegis.honeypot.sessions` metric counts them as filed, unmatched
+  or rejected. (#77)
+- **`aegisctl incidents pcap` and `stix`.** `incidents show` gains a
+  honeypot section. `pcap` merges every session into one capture, and
+  `stix` prints a STIX 2.1 bundle of domains, addresses, payload
+  hashes, JA4 and indicators, the same bytes on every export. (#78)
+- **`[honeypot]` settings:** the two ports (2580 and 2553), the byte and
+  time caps per session, `max_tasks` and `max_incidents`.
+  `aegisctl preflight` gains a `honeypot` line, and `aegisctl status`
+  gains `quarantine network`, `observing incidents`,
+  `honeypot down fallbacks` and `hold device list errors`. (#70, #95)
+- **The package ships it confined.** `aegis-honeypot.socket` binds the
+  ports on loopback as root and hands them over; the service runs as
+  its own user with no capabilities, in a network namespace of its
+  own, and in a new SELinux domain, `aegis_honeypot_t`, that can't open
+  a network socket. It refuses to start as root, with a capability, or
+  on a port the config doesn't name. (#94)
+- **An egress guard.** An eBPF program on each observed scope drops
+  anything that isn't bound for the honeypot, so an nftables reload
+  that takes the redirect rules sends the tree's traffic nowhere until
+  aegisd puts them back. (#69, #71)
+- **A dead honeypot is noticed.** Every 10 seconds aegisd checks the
+  honeypot listens and isn't leaving connections queued. If it's down,
+  every observed tree falls back to drop quarantine, with the reason on
+  its timeline. The service gives up after three failed starts in a
+  minute, which closes its ports. (#95)
+- **`aegis-sim beacon`** and nine honeypot scenarios in the end-to-end
+  suite. The full suite passed on x86_64 and on aarch64, both with
+  SELinux enforcing. (#95)
+- **Ten new fuzz targets,** one for each parser the honeypot runs on
+  what an observed tree sends, and for filing and reading back what it
+  wrote. (#72, #73, #74, #75, #76, #77, #78)
+
+### Changed
+
+- **The hold refuses more, in both modes.** A held process can now
+  create only IPv4, IPv6 and unix sockets, and can't open tun/tap,
+  macvtap, ipvtap, kvm or vhost devices, told apart by device number.
+  Each could put packets on the wire past the hold's socket checks.
+  Nothing a quarantined process should keep. (#95)
+- **Stopping aegisd freezes what it was observing.** The unit gains an
+  `ExecStopPost` that freezes any tree aegisd was observing, crashes
+  included, since its hold ends with aegisd. At start aegisd records
+  those observations as ended. Drop-mode trees are frozen already and
+  untouched. (#71)
+- **SELinux policy 0.3.0.** `aegisd_t` may read `/proc/net` and write
+  the honeypot's settings, and read and delete in its spool, but not
+  write there. A second module labels the honeypot's ports. (#94)
+- **The status reply** has `network`, `incidents_observing`,
+  `honeypot_down` and `hold_device_errors`. An older aegisctl ignores
+  them, and asking an older aegisd for a pcap or STIX bundle says it
+  needs v0.3.0. (#70, #78, #95)
+
+### Known limits
+
+- An observed tree still can't write files, so a tool that writes
+  before it calls out fails before you see the call.
+- HTTPS clients that check certificates fail the handshake. The SNI and
+  JA4 are kept; the request isn't.
+- IPv6 is dropped, not answered, and so is UDP to any port but 53.
+- Sockets the tree opened before the hold stay refused, not captured,
+  and local services it reaches over TCP are answered by the honeypot.
+- A tree that crashes the honeypot three times in a minute, or keeps it
+  from accepting, sends every observed tree to drop quarantine.
+- A device driver loaded after a tree is held isn't refused to it until
+  the next quarantine, and VFIO, uio and RDMA devices aren't covered.
 
 ## [0.2.3] - 2026-10-28
 
@@ -362,7 +474,8 @@ the host is stopped, moved or rewritten yet; that starts in v0.2.0.
 
 The [threat model](docs/threat-model.md) has the full list.
 
-[Unreleased]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.0...v0.2.1

@@ -35,8 +35,13 @@ incident counts as open, and
 /var/lib/aegis-v2/incidents/
 └── AEG-20261019-093000-0123456789abcdef/
     ├── incident.json     the summary, rewritten on every record
-    └── timeline.jsonl    one line per record, append-only
+    ├── timeline.jsonl    one line per record, append-only
+    ├── honeypot/         honeypot mode only: one directory per session
+    └── payloads/         honeypot mode only: what the tree sent, by SHA-256
 ```
+
+`honeypot/` and `payloads/` appear only once the honeypot has filed a
+session; [honeypot mode](honeypot.md#where-its-kept) covers them.
 
 The directory is set by `[incidents] dir`. Directories are mode 0700
 and files 0600, owned by root. `incident.json` is written to a temporary
@@ -115,7 +120,9 @@ after the action succeeded. If it failed, the verdict stays at
 So a verdict is history. A tree you released still says `quarantined`.
 For what's in place now, `aegisctl incidents list` has a `STATE` column
 from v0.2.1, worked out from `actions` and the boot: `throttled`,
-`quarantined`, or `held` (kernel holds only) while it's on, then
+`quarantined`, `observing` (from v0.3.0: quarantined and running in
+[honeypot mode](honeypot.md)), or `held` (kernel holds only) while it's
+on, then
 `released`, `killed` or `expired` once it's over, and `-` if nothing was
 ever enforced. [aegisctl](aegisctl.md#incidents-list) has the full table.
 
@@ -182,6 +189,32 @@ to another rule.
 | `kill`        | the processes killed                          |
 | `lift_limits` | a throttle's CPU and memory limits lifted     |
 | `expired`     | release or kill of an earlier boot's incident |
+
+[Honeypot mode](honeypot.md) adds these, from v0.3.0:
+
+| Value            | Meaning                                              |
+| ---------------- | ---------------------------------------------------- |
+| `guard`          | the egress guard put on the scope, or stuck on it    |
+| `nft_accept`     | an nftables rule letting the scope reach its address |
+| `nft_dnat`       | an nftables rule redirecting it to the honeypot      |
+| `nft_redirect`   | putting those rules back failed                      |
+| `honeypot_open`  | the hold opened; `detail` is the incident address    |
+| `observe`        | a failed attempt to observe, frozen instead          |
+| `close`          | the holds opened to the scope closed again           |
+| `honeypot_close` | the observation ended; `detail` says why             |
+
+A drop-mode quarantine records `hold`, `scope`, `freeze`, `nft_drop`.
+An observed one records `hold`, `scope`, `guard`, `nft_drop`, two
+`nft_accept`, two `nft_dnat` and `honeypot_open`, and no `freeze` until
+its window ends. Release and kill remove every rule the incident still
+has, the accept and DNAT rules included. When the honeypot rules go
+missing (a flush, say), the 10-second check puts all four back and
+records them with the reason in `detail`.
+
+`honeypot_close` gives one of: `observation window ended`,
+`quarantine.network is now "drop"`, `the honeypot ports changed`,
+`aegisd restarted`, `released`, `killed`, the reason the honeypot
+counts as down, or `a process in the tree could not be held`.
 
 `systemctl show` on a `scope` or `attach` unit reports `Delegate=yes`.
 That's deliberate: systemd only lets processes join a running scope
@@ -282,6 +315,26 @@ One JSON object per line, one line per recorded decision:
 A line for actions has `ts`, `actions` (the entries added) and
 `verdict`, and no `tgid` or `evidence`. `aegisctl incidents timeline`
 prints it as an `enforcement` row.
+
+### Honeypot events
+
+From v0.3.0, honeypot mode adds three kinds of line, each with `ts` and
+one key:
+
+- `honeypot_session`, one per filed session: `session`, `protocol`,
+  `dst`, `dns_name`, `bytes_in`, `bytes_out`, `payloads` (a count) and
+  `truncated`. Never credentials, commands, headers or payload bytes;
+  those stay in the session's own files.
+- `honeypot_down`, with the `reason`, when the honeypot stopped
+  listening or accepting and the observation ended.
+- `honeypot_cap_reached`, once, when the incident holds 4,096 sessions
+  and later ones are deleted.
+
+<!-- markdownlint-disable MD013 -->
+```json
+{"honeypot_session":{"bytes_in":81,"bytes_out":252,"dns_name":"c2.example","dst":"198.18.0.1:80","payloads":0,"protocol":"http","session":"1796245729211-d4682635","truncated":false},"ts":"2026-12-02T21:08:49Z"}
+```
+<!-- markdownlint-enable MD013 -->
 
 Earlier evidence is on earlier lines. A timeline stops at 10,000 lines.
 One marker line follows (shown wrapped here), and then nothing more is

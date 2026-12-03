@@ -42,7 +42,8 @@ network = "drop"
 # Enforce mode with network = "honeypot" only.
 [honeypot]
 # Where redirected TCP connections and DNS queries land. Distinct,
-# 1024 to 65535. The socket unit listens on them.
+# 1024 to 65535. aegis-honeypot.socket must listen on the same two:
+# change it too, as its comments say, or the honeypot won't start.
 tcp_port = 2580
 dns_port = 2553
 # Most bytes kept from one session, and the longest one may run.

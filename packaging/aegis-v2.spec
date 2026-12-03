@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Built by `cargo xtask rpm`, which compiles aegisd and aegisctl first
-# and runs rpmbuild with _sourcedir at the repository root and
-# aegis_bindir at dist/<arch>. It also defines aegis_version from the
-# workspace version in Cargo.toml.
+# Built by `cargo xtask rpm`, which compiles aegisd, aegisctl and
+# aegis-honeypot first and runs rpmbuild with _sourcedir at the
+# repository root and aegis_bindir at dist/<arch>. It also defines
+# aegis_version from the workspace version in Cargo.toml.
 
 # The binaries come prebuilt from cargo; there's no debuginfo to split.
 %global debug_package %{nil}
@@ -17,7 +17,7 @@ Summary:        Runtime threat detection for Rocky Linux, built on eBPF
 # Aegis itself, the GPL-2.0-only eBPF object aegisd embeds, then every
 # licence of the crates statically linked in (THIRD-PARTY-LICENSES has
 # their texts). Refresh it when Cargo.lock changes:
-#   cargo tree -p aegisd -p aegisctl -e normal,no-proc-macro \
+#   cargo tree -p aegisd -p aegisctl -p aegis-honeypot -e normal,no-proc-macro \
 #     --target x86_64-unknown-linux-gnu --prefix none -f '{l}' | sort -u
 License:        (MIT OR Apache-2.0) AND GPL-2.0-only AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND MIT AND (Apache-2.0 OR ISC OR MIT) AND (MIT OR Unlicense) AND Zlib
 URL:            https://github.com/jamesconwaydev/aegis-v2
@@ -29,13 +29,17 @@ Requires:       nftables
 Requires:       criu
 Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-%{selinuxtype})
 %{?systemd_requires}
+%{?sysusers_requires_compat}
+Requires(post): acl
 
 %description
 aegisd watches every exec, fork, ptrace, memfd and outbound connect
 through eBPF, scores each process for risk, and records an incident
 when one crosses the line. In enforce mode it also throttles or
 quarantines the process tree. aegisctl asks it what it has seen, and
-releases or kills what it holds.
+releases or kills what it holds. aegis-honeypot, off until you enable
+aegis-honeypot.socket, answers what a quarantined tree tries to reach
+and records it.
 
 %package selinux
 Summary:        SELinux policy module for aegisd
@@ -55,19 +59,30 @@ probes need, read access to /proc and to executables, the rpm
 database, its own state, socket and log directories, and the systemd
 and nftables calls enforce mode makes. Outbound network for OTLP and
 webhooks sits behind the aegisd_can_network_connect boolean, off by
-default.
+default. aegis-honeypot runs in aegis_honeypot_t: it serves the sockets
+systemd passes it on its two ports, and can open no network socket of
+its own.
 
 %prep
 
 %build
-cp %{_sourcedir}/selinux/aegis.{te,fc,if} .
+cp %{_sourcedir}/selinux/aegis.{te,fc,if} %{_sourcedir}/selinux/aegis_honeypot_ports.cil .
 %make_build -f %{_datadir}/selinux/devel/Makefile aegis.pp
 
 %install
 install -Dpm 0755 %{aegis_bindir}/aegisd %{buildroot}%{_sbindir}/aegisd
 install -Dpm 0755 %{aegis_bindir}/aegisctl %{buildroot}%{_bindir}/aegisctl
+install -Dpm 0755 %{aegis_bindir}/aegis-honeypot \
+    %{buildroot}%{_libexecdir}/aegis-v2/aegis-honeypot
 install -Dpm 0644 %{_sourcedir}/packaging/aegisd.service \
     %{buildroot}%{_unitdir}/aegisd.service
+install -Dpm 0644 -t %{buildroot}%{_unitdir} \
+    %{_sourcedir}/packaging/aegis-honeypot.socket \
+    %{_sourcedir}/packaging/aegis-honeypot.service
+install -Dpm 0644 %{_sourcedir}/packaging/aegis-honeypot.sysusers \
+    %{buildroot}%{_sysusersdir}/aegis-honeypot.conf
+install -Dpm 0644 %{_sourcedir}/packaging/aegis-honeypot.tmpfiles \
+    %{buildroot}%{_tmpfilesdir}/aegis-honeypot.conf
 install -Dpm 0755 %{_sourcedir}/packaging/freeze-quarantine \
     %{buildroot}%{_libexecdir}/aegis-v2/freeze-quarantine
 install -Dpm 0644 %{_sourcedir}/packaging/config.toml \
@@ -76,14 +91,30 @@ install -Dpm 0644 %{_sourcedir}/packaging/allowlist.d/00-default.toml \
     %{buildroot}%{_sysconfdir}/aegis-v2/allowlist.d/00-default.toml
 install -dm 0700 %{buildroot}%{_sharedstatedir}/aegis-v2
 install -dm 0700 %{buildroot}%{_localstatedir}/log/aegis-v2
-install -Dpm 0644 aegis.pp \
-    %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/aegis.pp
+# Here before either service starts: aegisd's unit opens the spool to
+# it by path, which must exist when aegisd starts.
+install -dm 0770 %{buildroot}%{_sharedstatedir}/aegis-honeypot/spool
+install -Dpm 0644 -t %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype} \
+    aegis.pp aegis_honeypot_ports.cil
 install -Dpm 0644 -t %{buildroot}%{_licensedir}/%{name} \
     %{_sourcedir}/LICENSE-APACHE %{_sourcedir}/LICENSE-MIT \
     %{_sourcedir}/LICENSE-GPL-2.0 %{aegis_bindir}/THIRD-PARTY-LICENSES
 
+# rpm here only reads the sysusers file once the files are in, too late
+# for the honeypot directories' owner, so the user is made first.
+%pre
+%sysusers_create_compat %{_sourcedir}/packaging/aegis-honeypot.sysusers
+
 %post
-%systemd_post aegisd.service
+%systemd_post aegisd.service aegis-honeypot.socket aegis-honeypot.service
+%tmpfiles_create aegis-honeypot.conf
+# aegisd (root, without CAP_DAC_OVERRIDE) clears filed sessions from the
+# honeypot's spool. A named-user ACL lets it, inherited by everything
+# the honeypot makes there; on the state directory too, so a spool the
+# honeypot has to make again gets it. Keys are 0600 or tighter, so the
+# mask leaves root nothing on them.
+setfacl -m u:root:rwx,d:u:root:rwx %{_sharedstatedir}/aegis-honeypot/spool || :
+setfacl -m d:u:root:rwx %{_sharedstatedir}/aegis-honeypot || :
 # Tells you now, not at first start, if the kernel can't run aegisd.
 %{_bindir}/aegisctl preflight || :
 
@@ -94,10 +125,11 @@ if [ $1 -eq 0 ] && [ -n "$(systemctl list-units --all --plain --no-legend 'aegis
     echo "aegis-v2: aegis-incident-* scopes exist; removal will leave them in place." >&2
     echo "aegis-v2: next time, kill or release them with aegisctl before removing." >&2
 fi
-%systemd_preun aegisd.service
+%systemd_preun aegisd.service aegis-honeypot.socket aegis-honeypot.service
 
 %postun
-%systemd_postun_with_restart aegisd.service
+%systemd_postun_with_restart aegisd.service aegis-honeypot.service
+%systemd_postun aegis-honeypot.socket
 # On erase, enforce mode's slices and nftables table outlive the package.
 # Clean them up only when no incident scope is left: stopping the slice
 # would kill a held tree, and deleting the table would free a
@@ -120,23 +152,29 @@ fi
 %selinux_relabel_pre -s %{selinuxtype}
 
 %post selinux
-%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/aegis.pp
+%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/aegis.pp %{_datadir}/selinux/packages/%{selinuxtype}/aegis_honeypot_ports.cil
 
 %postun selinux
-%selinux_modules_uninstall -s %{selinuxtype} aegis
+%selinux_modules_uninstall -s %{selinuxtype} aegis aegis_honeypot_ports
 
 %posttrans selinux
 %selinux_relabel_post -s %{selinuxtype}
-# A running aegisd only enters aegisd_t on its next start.
-systemctl try-restart aegisd.service 2>/dev/null || :
+# A running aegisd only enters aegisd_t on its next start, and the
+# honeypot aegis_honeypot_t.
+systemctl try-restart aegisd.service aegis-honeypot.service 2>/dev/null || :
 
 %files
 %license %{_licensedir}/%{name}
 %{_sbindir}/aegisd
 %{_bindir}/aegisctl
 %{_unitdir}/aegisd.service
+%{_unitdir}/aegis-honeypot.socket
+%{_unitdir}/aegis-honeypot.service
+%{_sysusersdir}/aegis-honeypot.conf
+%{_tmpfilesdir}/aegis-honeypot.conf
 %dir %{_libexecdir}/aegis-v2
 %{_libexecdir}/aegis-v2/freeze-quarantine
+%{_libexecdir}/aegis-v2/aegis-honeypot
 # config.toml may hold an OTLP bearer token.
 %dir %attr(0750,root,root) %{_sysconfdir}/aegis-v2
 %dir %{_sysconfdir}/aegis-v2/allowlist.d
@@ -144,11 +182,24 @@ systemctl try-restart aegisd.service 2>/dev/null || :
 %config(noreplace) %{_sysconfdir}/aegis-v2/allowlist.d/00-default.toml
 %dir %attr(0700,root,root) %{_sharedstatedir}/aegis-v2
 %dir %attr(0700,root,root) %{_localstatedir}/log/aegis-v2
+# The honeypot's CA and SSH keys, and its spool, which aegisd clears
+# through the ACL set at install. rpm counts that ACL as a mode change,
+# so the spool is exempt from the mode check in rpm -V.
+%dir %attr(0750,aegis-honeypot,aegis-honeypot) %{_sharedstatedir}/aegis-honeypot
+%verify(not mode) %dir %attr(0770,aegis-honeypot,aegis-honeypot) %{_sharedstatedir}/aegis-honeypot/spool
 
 %files selinux
 %{_datadir}/selinux/packages/%{selinuxtype}/aegis.pp
+%{_datadir}/selinux/packages/%{selinuxtype}/aegis_honeypot_ports.cil
 
 %changelog
+* Wed Dec 02 2026 James Conway <148910373+jamesconwaydev@users.noreply.github.com> - 0.3.0-1
+- Add honeypot mode: an observed quarantine answered by aegis-honeypot
+  on loopback, with sessions filed into the incident.
+- Ship aegis-honeypot, its socket and service units, its user and the
+  aegis_honeypot_t SELinux domain.
+- Refuse raw, tun/tap, macvtap, kvm and vhost access to held processes.
+
 * Wed Oct 28 2026 James Conway <148910373+jamesconwaydev@users.noreply.github.com> - 0.2.3-1
 - Fix a start-time overflow that hid live processes on hosts up for
   more than about 5.8 years.

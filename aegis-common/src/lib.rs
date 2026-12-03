@@ -145,6 +145,105 @@ pub struct KernelOffsets {
     /// Not an offset: the inode number of the initial network
     /// namespace, which is how the hold recognises `init_net`.
     pub init_net_inum: u32,
+    /// `path.dentry`.
+    pub path_dentry: u32,
+    /// `dentry.d_name.name`, a `const unsigned char *`.
+    pub dentry_name: u32,
+    /// `inode.i_rdev`, a `dev_t` (`major << 20 | minor`).
+    pub inode_i_rdev: u32,
+}
+
+const S_IFMT: u16 = 0o170000;
+const S_IFSOCK: u16 = 0o140000;
+/// `ANON_INODE_FS_MAGIC`: the filesystem every eventfd, epoll, timerfd
+/// and fanotify file shares, told apart only by its dentry's name.
+pub const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
+/// "[eventfd]\0", the name `eventfd2` gives its file, as the first eight
+/// bytes and the last two read little-endian (both target arches are).
+pub const EVENTFD_NAME: (u64, u16) = (
+    u64::from_le_bytes(*b"[eventfd"),
+    u16::from_le_bytes(*b"]\0"),
+);
+
+/// Whether `mode` is a socket's: an open hold's writes to one are
+/// judged by `socket_sendmsg`, and nothing else need be read.
+pub fn is_socket(mode: u16) -> bool {
+    mode & S_IFMT == S_IFSOCK
+}
+
+/// Whether an open hold (honeypot mode) may write to a file with this
+/// inode mode, superblock magic and dentry name: a socket, which
+/// `socket_sendmsg` then judges, or an eventfd. A thread that finished
+/// work wakes the next one through an eventfd (curl's resolver, Go's and
+/// tokio's pollers), so refusing it fails a lookup the honeypot already
+/// answered.
+///
+/// The write adds no outward primitive. The kernel's eventfd consumers
+/// (KVM irqfd, vhost's kick, VFIO's virqfd) fire on an eventfd that is
+/// already readable when they register it, and `eventfd2` with a
+/// non-zero initial value is unrestricted, so a write only repeats what
+/// creating one already does; aio and io_uring only signal eventfds,
+/// they aren't driven by them. Every other file stays refused, fanotify
+/// replies (another anon inode) among them.
+pub fn open_hold_may_write(mode: u16, sb_magic: u64, name: (u64, u16)) -> bool {
+    is_socket(mode) || (sb_magic == ANON_INODE_FS_MAGIC && name == EVENTFD_NAME)
+}
+
+const AF_UNIX: i32 = 1;
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 10;
+
+/// Whether a held task, open hold or plain, may create a socket of
+/// `family`: only IPv4, IPv6 and unix ones, which `socket_connect` and
+/// `socket_sendmsg` then judge. A packet socket (or any other family)
+/// handed to vhost-net or a tap device would send through the driver,
+/// past those hooks, nft and the egress guard, so none is made at all.
+/// A socket the kernel makes for itself (`kern`) isn't the task's.
+pub fn hold_may_create_socket(family: i32, kern: bool) -> bool {
+    kern || matches!(family, AF_UNIX | AF_INET | AF_INET6)
+}
+
+const S_IFCHR: u16 = 0o020000;
+const MISC_MAJOR: u32 = 10;
+/// Misc devices that put packets on the wire past the socket hooks, nft
+/// and the guard, by their fixed minors: tun/tap (200), kvm (232),
+/// vhost-net (238), vhost-vsock (241).
+const NET_MISC_MINORS: [u32; 4] = [200, 232, 238, 241];
+/// Slots in `HOLD_DEVS`, the devices whose numbers the kernel hands out
+/// at load (macvtap, ipvtap, vhost-vdpa, vhost-scsi), which aegisd reads
+/// from /proc and writes there.
+pub const HOLD_DEVS: usize = 16;
+/// The minor in a `HOLD_DEVS` entry that stands for every minor of its
+/// major. 0 is an unused slot.
+pub const ANY_MINOR: u32 = 0xf_ffff;
+
+/// A `HOLD_DEVS` entry, in the kernel's `dev_t` layout.
+pub const fn hold_dev(major: u32, minor: u32) -> u32 {
+    major << 20 | minor
+}
+
+/// Whether a held task, open hold or plain, may open a file, from its
+/// inode mode and `i_rdev`. Only a character device is judged, by its
+/// number, never its name, which a held root could change: the fixed
+/// misc minors, and each `devs` entry (one minor, or `ANY_MINOR` for a
+/// whole major). None is a read that faulted, and refuses.
+pub fn hold_may_open(mode: Option<u16>, rdev: Option<u32>, devs: &[u32]) -> bool {
+    let Some(mode) = mode else {
+        return false;
+    };
+    if mode & S_IFMT != S_IFCHR {
+        return true;
+    }
+    let Some(rdev) = rdev else {
+        return false;
+    };
+    let (major, minor) = (rdev >> 20, rdev & ANY_MINOR);
+    if major == MISC_MAJOR && NET_MISC_MINORS.contains(&minor) {
+        return false;
+    }
+    !devs.iter().any(|&d| {
+        d != 0 && d >> 20 == major && (d & ANY_MINOR == ANY_MINOR || d & ANY_MINOR == minor)
+    })
 }
 
 /// A `HELD` value. `net_cgroup` is 0 for a plain hold (no network); set
@@ -175,6 +274,105 @@ const _: () = assert!(core::mem::size_of::<Hold>() == 16);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn name(n: &[u8; 10]) -> (u64, u16) {
+        (
+            u64::from_le_bytes(n[..8].try_into().unwrap()),
+            u16::from_le_bytes([n[8], n[9]]),
+        )
+    }
+
+    #[test]
+    fn an_open_hold_writes_only_to_sockets_and_eventfds() {
+        let none = (0, 0);
+        assert!(open_hold_may_write(0o140777, 0, none));
+        assert!(open_hold_may_write(
+            0o600,
+            ANON_INODE_FS_MAGIC,
+            name(b"[eventfd]\0")
+        ));
+        // Another anon inode, a lookalike name elsewhere, and the files a
+        // held tree must never write.
+        assert!(!open_hold_may_write(
+            0o600,
+            ANON_INODE_FS_MAGIC,
+            name(b"[fanotify]")
+        ));
+        assert!(!open_hold_may_write(
+            0o600,
+            ANON_INODE_FS_MAGIC,
+            name(b"[eventfdx\0")
+        ));
+        assert!(!open_hold_may_write(0o100644, 0xef53, name(b"[eventfd]\0")));
+        assert!(!open_hold_may_write(0o010600, 0x5049_5045, none));
+        assert!(!open_hold_may_write(0o020620, 0x1cd1, none));
+    }
+
+    #[test]
+    fn a_hold_creates_only_inet_inet6_and_unix_sockets() {
+        for f in [1, 2, 10] {
+            assert!(hold_may_create_socket(f, false), "{f}");
+        }
+        // AF_PACKET, AF_NETLINK, AF_VSOCK, AF_XDP, AF_ALG, AF_UNSPEC,
+        // and the neighbours of the three allowed.
+        for f in [17, 16, 40, 44, 38, 0, 3, 9, 11, -1] {
+            assert!(!hold_may_create_socket(f, false), "{f}");
+        }
+        // The kernel's own sockets, made in the task's context.
+        assert!(hold_may_create_socket(17, true));
+    }
+
+    #[test]
+    fn a_hold_opens_no_device_that_sends_past_the_hooks() {
+        let dev = |ma: u32, mi: u32| Some(ma << 20 | mi);
+        let chr = Some(0o020600);
+        // macvtap (whole major 241), vhost-vdpa (whole major 509) and
+        // vhost-scsi (misc 10:60), as aegisd reads them from /proc.
+        let mut devs = [0; HOLD_DEVS];
+        devs[..3].copy_from_slice(&[
+            hold_dev(241, ANY_MINOR),
+            hold_dev(509, ANY_MINOR),
+            hold_dev(10, 60),
+        ]);
+        // /dev/net/tun, /dev/kvm, /dev/vhost-net, /dev/vhost-vsock, with
+        // or without the list.
+        for mi in [200, 232, 238, 241] {
+            assert!(!hold_may_open(chr, dev(10, mi), &[]), "{mi}");
+            assert!(!hold_may_open(chr, dev(10, mi), &devs), "{mi}");
+        }
+        // Listed: any minor of a listed major, the one listed minor. The
+        // node's name never enters into it, so a renamed or linked
+        // /dev/tap7 or /dev/vhost-vdpa-0 is the same device.
+        for (ma, mi) in [(241, 0), (241, 7), (241, 0xf_fffe), (509, 0), (10, 60)] {
+            assert!(!hold_may_open(chr, dev(ma, mi), &devs), "{ma}:{mi}");
+        }
+        // Near misses: other misc minors, a neighbouring major, an
+        // ordinary device, the listed majors' numbers as minors, and
+        // what an empty list allows.
+        for (ma, mi) in [
+            (10, 59),
+            (10, 61),
+            (10, 199),
+            (10, 201),
+            (240, 0),
+            (242, 0),
+            (1, 3),
+            (5, 0),
+            (1, 241),
+            (1, 509),
+        ] {
+            assert!(hold_may_open(chr, dev(ma, mi), &devs), "{ma}:{mi}");
+        }
+        assert!(hold_may_open(chr, dev(241, 7), &[]));
+        assert!(hold_may_open(chr, dev(10, 60), &[0; HOLD_DEVS]));
+        // Not a character device.
+        assert!(hold_may_open(Some(0o100644), dev(10, 200), &devs));
+        assert!(hold_may_open(Some(0o060660), dev(241, 0), &devs));
+        assert!(hold_may_open(Some(0o040755), None, &devs));
+        // A read that faulted refuses.
+        assert!(!hold_may_open(None, dev(1, 3), &devs));
+        assert!(!hold_may_open(chr, None, &devs));
+    }
 
     #[test]
     fn event_size_is_a_multiple_of_eight() {

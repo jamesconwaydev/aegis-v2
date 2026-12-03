@@ -193,6 +193,13 @@ These should stay at 0. Each one that grows means something was lost.
 - **defer queue overflows:** a process had 64 signals waiting on
   verification, or 8,192 were waiting in all. Report it, with the
   incident.
+- **honeypot down fallbacks:** trees that got drop quarantine because
+  the honeypot was down; see
+  [the honeypot keeps failing](#the-honeypot-keeps-failing).
+- **hold device list errors:** aegisd couldn't read the device numbers
+  a held tree may not open, or couldn't load them into the kernel. The
+  journal has the error. tun, kvm, vhost-net and vhost-vsock stay
+  refused either way.
 - **telemetry dropped: journald:** journald was away or its buffer was
   full. Check `systemctl status systemd-journald`.
 - **telemetry dropped: otlp ... or webhook ...:** see
@@ -254,6 +261,117 @@ Still no rule after half a minute? Look in the journal
 that's no longer frozen gets no rule back: its processes have all
 exited, or something thawed it outside `aegisctl`. See the
 [threat model](threat-model.md#reloading-nftables-opens-a-gap-of-about-ten-seconds).
+
+## Honeypot mode
+
+### The `honeypot` preflight line fails
+
+The detail says which part is missing:
+
+- `aegis-honeypot.socket is not active` or `nothing listens on 0.0.0.0
+  TCP 2580 and UDP 2553`: run `systemctl enable --now
+  aegis-honeypot.socket`. If it's enabled but failed, see
+  [the honeypot keeps failing](#the-honeypot-keeps-failing).
+- `user aegis-honeypot does not exist`, or the group: the package makes
+  both. Put them back with
+  `systemd-sysusers /usr/lib/sysusers.d/aegis-honeypot.conf`.
+- `root has no rwx ACL on /var/lib/aegis-honeypot/spool`: the package
+  sets that ACL at install, and without it aegisd can't clear the
+  spool. The fix line has the two `setfacl` commands.
+
+It's a `FAIL` with an enforce config and a `WARN` with an audit one.
+
+### Quarantined trees are frozen, not observed
+
+`aegisctl incidents list` says `quarantined` where you expected
+`observing`. Usually `incidents show` has a failed `observe` action
+whose error says why. One that failed while the tree was being opened
+reads `not observed, frozen as with network = "drop": <why>`; one the
+10-second check recorded on a tree already observed reads
+`<why>; frozen as with network = "drop"`. The reasons:
+
+- `the honeypot is not listening`: the socket isn't up, or its ports
+  aren't the ones in `[honeypot]`.
+- `the honeypot is not accepting`: connections were queueing on two
+  checks running. The service is stuck or out of file descriptors.
+
+aegisd only observes a tree it holds all of, and a process in it that
+isn't held ends or prevents the observation:
+
+- A tree being quarantined for the first time that has an unheld child,
+  such as one it forked before the quarantine that never scored, gets
+  drop quarantine. Its failed `observe` reads
+  `not observed, frozen as with network = "drop":` and then
+  `a process in the tree could not be held`, and the journal carries
+  the same text after `enforcement failed:`.
+  The honeypot did nothing wrong here, so `honeypot down fallbacks`
+  doesn't count it. The `aegis.enforce.actions` metric does, as
+  `result="failed"`, like any other failed action.
+- A tree already observed that gains a process aegisd can't hold is
+  frozen, with a `honeypot_close` that says
+  `a process in the tree could not be held`.
+
+A tree also gets drop quarantine without a failed `observe` when 32
+trees are observed already (`max_incidents`); the journal says so. And
+a tree observed but later frozen has a `honeypot_close` saying why,
+`observation window ended` being the usual one.
+
+### The honeypot keeps failing
+
+```sh
+systemctl status aegis-honeypot.socket aegis-honeypot.service
+journalctl -u aegis-honeypot -n 20
+```
+
+The service gives up after three failed starts in a minute and takes
+the socket down with it (`service-start-limit-hit`). Fix the cause, then:
+
+```sh
+systemctl reset-failed aegis-honeypot.socket aegis-honeypot.service
+systemctl start aegis-honeypot.socket
+```
+
+What the journal tends to say:
+
+- `/run/aegis-honeypot/config.toml (aegisd writes it when
+  quarantine.network = "honeypot")`: aegisd isn't in honeypot mode, or
+  hasn't started. Set the mode and reload.
+- `... aegis-honeypot.socket's ports must match [honeypot] in aegisd's
+  config`: you moved the ports in one place only. See
+  [changing the settings](honeypot.md#changing-the-settings).
+- `refusing to run as root` or `with capabilities`: something overrode
+  the unit's `User=` or `CapabilityBoundingSet=`. The honeypot won't run
+  privileged.
+
+Each time the honeypot is down, every observed tree falls back to drop
+quarantine, and `honeypot down fallbacks` in `aegisctl status` goes up
+by one per tree.
+
+### Sessions don't show up in the incident
+
+aegisd files sessions every 10 seconds, and a session only once it
+closes, so give it a moment. A DNS session closes 5 seconds after the
+last query from that port. Then look in both journals:
+
+- `aegis-honeypot: /var/lib/aegis-honeypot/spool is low on space or
+  inodes; not recording`: the spool needs 1 GiB and 10,000 inodes free,
+  plus room for every open session.
+- `aegisd: honeypot spool: N sessions rejected and deleted, first ...`:
+  a session failed a check, which the line names. It's counted as
+  `rejected` in the `aegis.honeypot.sessions` metric.
+- `aegisd: honeypot spool: N sessions for no observed address deleted`:
+  nothing was observed on that address, such as a session that came in
+  after the observation's grace ran out.
+- `aegisd: <id>: 4096 honeypot sessions filed; later ones are deleted`:
+  the incident's filing cap.
+
+### A tool fails inside an observed tree
+
+Expected, mostly. An observed tree can't write files, so anything that
+writes a temp file, a log or a download before it calls out stops
+there. HTTPS clients that check certificates fail the handshake, and
+IPv6 goes nowhere. [Honeypot mode](honeypot.md#limits) lists what it
+can't do.
 
 ## A tree is still frozen after uninstalling
 

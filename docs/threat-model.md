@@ -1,10 +1,10 @@
 # Threat model
 
-Read this before you rely on Aegis v0.2.
+Read this before you rely on Aegis v0.3.
 
 ## What it's for
 
-Aegis v0.2 detects common post-exploitation behaviour on a Rocky Linux
+Aegis v0.3 detects common post-exploitation behaviour on a Rocky Linux
 10 host and records it as incidents:
 
 - running a dropped payload from a temp directory
@@ -20,7 +20,11 @@ throttle tier it moves the tree into a scope with CPU and memory limits.
 At the quarantine tier it holds the tree's processes in the kernel,
 moves the tree into its own scope, freezes it and drops its traffic.
 [Below](#children-of-a-caught-tree) is exactly which processes get
-which. It never
+which. With `network = "honeypot"` (from v0.3.0) the quarantined tree
+isn't frozen at once: it keeps running for an observation window with
+its network sent to a local honeypot, and is frozen when the window
+ends. [Honeypot mode](#honeypot-mode) below covers what that does and
+doesn't contain. It never
 kills anything unless you run `aegisctl incidents kill`. It never acts
 on pid 1, on aegisd, or on any ancestor of the tree, so the shell or
 service a payload came from is left alone.
@@ -278,6 +282,15 @@ nftables rule stay, because systemd and nftables keep them, so a
 quarantined tree is still frozen and cut off. `aegisctl incidents
 release` and `kill` read the recorded actions and still work.
 
+A tree observed in honeypot mode isn't frozen, so it's frozen when
+aegisd stops: by aegisd itself on `SIGTERM`, while the holds still
+apply, and by the unit's `ExecStopPost` (`freeze-quarantine`) after any
+stop, crashes included. After a crash that leaves a moment between
+aegisd's exit and the freeze in which the tree runs without its hold
+or its egress guard. nftables still redirects and drops its traffic,
+but it can write files and fork. At its next start aegisd records each of those
+observations as ended.
+
 After a reboot there's nothing left to release: the scope, the freeze
 and the nftables rule went with the old boot. Release or kill of an
 incident from an earlier boot touches nothing on the host and records
@@ -372,6 +385,100 @@ systemctl stop aegis-incident-<id>.scope
 ```
 
 A quarantined tree's scope ends in `-q.scope`.
+
+### Honeypot mode
+
+`network = "honeypot"` trades some containment for evidence: the tree
+runs on, inside its scope, for up to `auto_expire_seconds` (an hour by
+default). Several layers keep it from reaching anything but the
+honeypot, and each one fails closed:
+
+- **The open hold.** A held process may connect and send only on an
+  IPv4 or IPv6 socket created inside its scope, in the host's network
+  namespace. Unix sockets, netlink, sockets from before the hold and
+  sockets in another namespace stay refused. Only IPv4, IPv6 and unix
+  sockets can be created at all. Writes to files stay refused.
+- **nftables.** Accept and DNAT rules send the scope's TCP and its DNS
+  to the honeypot's address; a drop rule takes everything else.
+- **The egress guard,** an eBPF program on the scope's cgroup. It drops
+  every packet that isn't IPv4 TCP or UDP to `127.77.0.0/16` on the
+  honeypot's two ports, so a ruleset flush that takes the DNAT rules
+  sends the tree's traffic nowhere, rather than to the real network.
+  aegisd puts the rules back within about 10 seconds.
+- **The honeypot,** which runs as its own user with no capabilities, in
+  a network namespace with only a loopback in it, and in an SELinux
+  domain that can't open a network socket of its own.
+
+None of this is a defence against root. A tree running as root is held
+like any other, and the hold narrows what it can do a long way, but
+[a root attacker can stop it](#a-root-attacker-can-stop-it) still
+frames everything here. The gaps:
+
+- Writes are refused, so a tool that writes a file before it calls
+  out fails, and you never see the call.
+- HTTPS clients that verify certificates see a handshake failure.
+  The honeypot's CA is never trusted on the host, and shouldn't be.
+- IPv6 is dropped, not answered, and so is UDP to any port but 53,
+  and ICMP. DNS answers AAAA questions empty, so most clients fall back
+  to IPv4.
+- Sockets opened before the hold stay refused, not captured.
+- Local services reached over TCP are answered by the honeypot. A
+  tree that expects its local database sees a fake.
+- It still runs. Until the window ends it can read any file its
+  user can, and use CPU and memory up to the `[throttle]` caps, with
+  `pids.max` at `max_tasks`.
+- Stealth is best effort. The tree can see its cgroup's name, and
+  netlink answering `EPERM` tells it something is watching. `getpeername`
+  shows the address it meant to reach, because the redirect is undone
+  on the way back, but the fake shell and the timing aren't a real
+  host's.
+- A tree can take the honeypot down for everyone. One that crashes
+  it three times in a minute, or keeps it from accepting for two checks
+  running, sends every observed tree to drop quarantine. They all stay
+  contained; the observations are lost. See
+  [when the honeypot is down](honeypot.md#when-the-honeypot-is-down).
+- A ruleset flush opens the honeypot to local users for up to about
+  10 seconds. A rule normally drops anything sent to `127.77.0.0/16`
+  except from an observed scope. Without it, a local process could
+  connect to an incident address and have a session filed into that
+  incident. That's evidence you can't trust, not a way out.
+- A held tree may write to an eventfd. curl's resolver, Go and
+  tokio wake a thread that way, and refusing it broke them. An eventfd
+  write adds to a counter only processes holding that eventfd can read;
+  it never reaches a network device. The kernel's own eventfd users
+  (KVM, vhost, VFIO) fire on an eventfd that's already readable when
+  it's registered, and any process may create one that way, so the
+  write gives the tree nothing it didn't already have.
+
+### Devices and sockets a held tree can't use
+
+Both holds, drop mode's and the honeypot's, refuse a held process:
+
+- any socket but IPv4, IPv6 or unix: packet, netlink, vsock, XDP and
+  the rest get `EPERM`. Sockets the kernel makes for itself aren't
+  checked.
+- opening tun/tap (10:200), `/dev/kvm` (10:232), `/dev/vhost-net`
+  (10:238) and `/dev/vhost-vsock` (10:241), by device number, whatever
+  the node is called.
+- opening macvtap, ipvtap and vhost-vdpa devices, and vhost-scsi. The
+  kernel numbers those when the driver loads, so aegisd reads them from
+  `/proc/devices` and `/proc/misc` at start and again before each
+  quarantine. If it can't, the fixed four stay refused and
+  `hold device list errors` in `aegisctl status` counts it.
+
+Most of these can put packets on the wire past the socket hooks,
+nftables and the guard, and the rest are the same kind of device.
+What's left:
+
+- A driver loaded after a tree is held isn't refused to that tree
+  until the next quarantine job reads the list again.
+- VFIO, uio and RDMA devices aren't covered. Each needs hardware
+  bound to it on the host first.
+- A vhost-net descriptor opened before the hold, with its backend
+  already set, keeps sending: the kernel's vhost worker does the
+  sending, and it isn't held. It's the same class as a socket opened
+  before the hold, except that this one isn't refused. Setting it up
+  takes root's network capabilities.
 
 ### OTLP
 

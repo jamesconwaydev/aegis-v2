@@ -6,18 +6,20 @@ their host.
 
 ## Components
 
-| Piece          | What it is                                         |
-| -------------- | -------------------------------------------------- |
-| `aegis-ebpf`   | The eBPF programs. GPL-2.0-only.                   |
-| `aegis-common` | The event layout shared by kernel and userspace.   |
-| `aegisd`       | The root daemon: loads the probes, scores, records |
-| `aegis-proto`  | The control-socket protocol.                       |
-| `aegisctl`     | The admin CLI.                                     |
-| `aegis-sim`    | Attack simulators for the e2e tests. Never shipped |
-| `xtask`        | Build, RPM and e2e automation.                     |
+| Piece            | What it is                                         |
+| ---------------- | -------------------------------------------------- |
+| `aegis-ebpf`     | The eBPF programs. GPL-2.0-only.                   |
+| `aegis-common`   | The event layout shared by kernel and userspace.   |
+| `aegisd`         | The root daemon: loads the probes, scores, records |
+| `aegis-proto`    | The control-socket protocol.                       |
+| `aegisctl`       | The admin CLI.                                     |
+| `aegis-honeypot` | The honeypot for observed trees (from v0.3.0).     |
+| `aegis-sim`      | Attack simulators for the e2e tests. Never shipped |
+| `xtask`          | Build, RPM and e2e automation.                     |
 
-The RPM installs `aegisd` and `aegisctl`. The eBPF object is compiled
-into `aegisd`, so there's nothing else to deploy.
+The RPM installs `aegisd`, `aegisctl` and, in `/usr/libexec/aegis-v2`,
+`aegis-honeypot`. The eBPF object is compiled into `aegisd`, so there's
+nothing else to deploy.
 
 ## Data flow
 
@@ -49,9 +51,10 @@ flowchart TD
 
 ## Kernel side
 
-At startup aegisd attaches nine probes and the thirteen
+At startup aegisd attaches nine probes and the fifteen
 [hold](#the-hold) programs, and fails to start unless all of them
-attach. The last five probes are ordinary tracepoints; `aegisctl
+attach. It also loads the honeypot's egress guard, which it attaches
+later, one scope at a time. The last five probes are ordinary tracepoints; `aegisctl
 status` shows them with a `tracepoint/` prefix.
 
 | Probe               | Hook                              | Emits       |
@@ -73,22 +76,42 @@ hold programs ever refuse anything.
 
 ### The hold
 
-Thirteen more BPF LSM programs check one map, `HELD`, which holds a
-process's tgid and its leader's start time. A task that isn't in it
-costs one map lookup and is let through. A held task is refused:
+Fifteen more BPF LSM programs check one map, `HELD`, keyed by a
+process's tgid. Each entry holds its leader's start time and, for an
+open hold, the cgroup id of the scope it may use the network from. A
+task that isn't in it costs one map lookup and is let through. A held
+task is refused:
 
-| Hook                                   | Refused for a held task    |
-| -------------------------------------- | -------------------------- |
-| `task_alloc`                           | fork and clone (`-EAGAIN`) |
-| `socket_connect`, `socket_sendmsg`     | connect and send           |
-| `sb_mount`, `move_mount`               | mounts                     |
-| `bpf`                                  | any `bpf()` call           |
-| `kernel_module_request`                | module loading             |
-| `kernel_read_file`, `kernel_load_data` | module loading             |
-| `ptrace_access_check`                  | ptrace as tracer           |
-| `file_permission`                      | writes through any fd      |
-| `userns_create`                        | new user namespaces        |
-| `task_kill`                            | any signal to aegisd       |
+| Hook                                   | Refused for a held task          |
+| -------------------------------------- | -------------------------------- |
+| `task_alloc`                           | fork and clone (`-EAGAIN`)       |
+| `socket_connect`, `socket_sendmsg`     | connect and send                 |
+| `socket_create`                        | any socket but IPv4, IPv6, unix  |
+| `sb_mount`, `move_mount`               | mounts                           |
+| `bpf`                                  | any `bpf()` call                 |
+| `kernel_module_request`                | module loading                   |
+| `kernel_read_file`, `kernel_load_data` | module loading                   |
+| `ptrace_access_check`                  | ptrace as tracer                 |
+| `file_permission`                      | writes through any fd            |
+| `file_open`                            | tun, macvtap, kvm, vhost devices |
+| `userns_create`                        | new user namespaces              |
+| `task_kill`                            | any signal to aegisd             |
+
+`file_open` tells devices apart by number. The fixed ones are compiled
+in; macvtap, ipvtap, vhost-vdpa and vhost-scsi get theirs when the
+driver loads, so aegisd copies them from `/proc/devices` and
+`/proc/misc` into the `HOLD_DEVS` map at start and before each
+quarantine. It's the one hold program that runs on every file open on
+the host, at the cost of the `HELD` lookup.
+
+An open hold, honeypot mode's, changes four answers. `task_alloc` lets
+it fork, but refuses `CLONE_INTO_CGROUP`. `socket_connect` and
+`socket_sendmsg` let it use an IPv4 or IPv6 socket in the host's
+network namespace whose cgroup is the one in its entry, which is only
+true of sockets made inside its scope. `file_permission` lets it write
+to a socket (which `socket_sendmsg` then judges) or an eventfd. The
+fork tracepoint copies a held parent's entry, open or not, to each new
+child before it first runs.
 
 `ptrace_access_check` has a second job that doesn't depend on `HELD`:
 it refuses a ptrace attach to aegisd from any other process, root's
@@ -298,6 +321,18 @@ them, never pid 1, kthreadd, aegisd, or an ancestor of the tree.
   failed is added late only in enforce mode.
 - **Earlier boot:** release or kill of an incident whose `boot_id`
   isn't this boot's runs nothing and records `expired`.
+- **Honeypot mode:** a quarantine is held and moved as above, into a
+  scope with the `[throttle]` limits and `pids.max`. Then, instead of
+  the freeze: pick an address in `127.77.0.0/16`, attach the `aegis_guard`
+  cgroup_skb program to the scope, add the drop rule, add two accept
+  rules to `out` and two DNAT rules to a `nat_out` chain (type nat, hook
+  output), check the honeypot listens in `/proc/net`, and write the
+  scope's cgroup id into each held process's `HELD` entry. Any step that
+  fails freezes the tree instead. The 10-second job also checks the
+  honeypot is up, ends observations whose window has passed, and files
+  finished sessions from the honeypot's spool into their incidents.
+  [Honeypot mode](honeypot.md#what-happens-to-a-quarantined-tree) has
+  the order and the reasons.
 
 The enforcer calls `busctl`, `systemctl` and `nft` by absolute path,
 with separate arguments and no shell, and a 5-second timeout each.
@@ -321,22 +356,50 @@ starting.
 ### Reload and shutdown
 
 `SIGHUP` (`systemctl reload aegisd`) re-reads the config. A bad file is
-logged and the old config stays. The mode, scoring, thresholds and
-allowlists apply at once. Telemetry, `[throttle]` and the incident
-directory take effect at the next restart. The verdict cache is
-emptied, so every allowlisted path is verified again.
+logged and the old config stays. The mode, scoring, thresholds,
+allowlists, `[quarantine]` and `[honeypot]` apply at once, and aegisd
+rewrites the honeypot's settings file. Telemetry, `[throttle]` and the
+incident directory take effect at the next restart. The verdict cache
+is emptied, so every allowlisted path is verified again.
 
 On `SIGTERM`, aegisd scores every held signal, gives the enforcer up
 to 5 seconds to finish the job it's on and anything still queued,
-detaches the probes, lets the incident writer finish its queue, removes
-the socket, and exits 0. Detaching the hold programs lifts every hold;
-a frozen scope and its nftables rule stay. If the probe event stream
-ends for any other reason, aegisd exits non-zero, and systemd restarts
-it.
+freezes every tree it was observing, detaches the probes, lets the
+incident writer finish its queue, removes the socket, and exits 0.
+Detaching the hold programs lifts every hold; a frozen scope and its
+nftables rule stay. If the probe event stream ends for any other
+reason, aegisd exits non-zero, and systemd restarts it.
 
 Those last-moment scores are recorded but never enforced. An
 escalation they cause is written down, and nothing is done to the tree
 for it.
+
+### The honeypot
+
+`aegis-honeypot` is a separate binary on a single-threaded tokio
+runtime. `aegis-honeypot.socket` binds `0.0.0.0:2580` and `0.0.0.0:2553`
+(TCP and UDP) with `BindToDevice=lo` as root and passes the sockets in;
+the service runs as `aegis-honeypot` with no capabilities, in a network
+namespace of its own, and refuses to start as root or with any
+capability. It reads `[honeypot]` from `/run/aegis-honeypot/config.toml`,
+which aegisd writes, and refuses a passed socket on a port the file
+doesn't name.
+
+For each TCP connection it reads the original destination with
+`SO_ORIGINAL_DST` and the incident address with `getsockname`, and
+drops anything not on `127.77.0.0/16`. DNS over UDP gets its incident
+address from `IP_PKTINFO`, and the reply goes out from that address.
+Each session writes `session.json`, `stream.pcap` and payloads under
+`/var/lib/aegis-honeypot/spool/<address>/<id>/`, then renames the
+directory into `done/`.
+
+aegisd never trusts what it finds there. It opens each file without
+following links and checks it's a regular file the honeypot user owns,
+reads `session.json` through a 64 KiB cap into a strict schema, checks
+each payload's SHA-256 against its name, copies the lot into a hidden
+directory in the incident, and renames it into place, so a session is
+filed whole or not at all. Then it deletes the spool copy, through a
+named-user ACL for root that the package sets on the spool.
 
 ## Where to go next
 
