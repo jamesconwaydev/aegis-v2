@@ -19,6 +19,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- After a `systemctl daemon-reload`, aegisd could no longer kill or
+  release a tree it had quarantined: both failed with "Access denied"
+  and the scope stayed frozen. The reload gives the scope a unit file
+  under `/run/systemd/transient`, and systemd then checks kill and thaw
+  against that file's SELinux label, which the policy didn't allow. A
+  dnf transaction that reloads systemd was enough to trigger it. The
+  policy now lets aegisd start, stop and read the status of units
+  labelled `systemd_unit_file_t`, and nothing more (#105).
 - `rpm -V aegis-v2` no longer reports the honeypot spool as changed
   after every install. The package sets an ACL on
   `/var/lib/aegis-honeypot/spool` so aegisd can clear it, and rpm

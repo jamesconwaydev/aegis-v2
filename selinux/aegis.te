@@ -134,6 +134,11 @@ init_start(aegisd_t)
 init_stop(aegisd_t)
 # systemctl reads the unit state back after freeze and thaw.
 init_status(aegisd_t)
+# After a daemon-reload the scope has a unit file in /run/systemd/transient,
+# and systemd checks the same calls against that file's label instead.
+systemd_start_systemd_services(aegisd_t)
+systemd_stop_systemd_services(aegisd_t)
+systemd_status_systemd_services(aegisd_t)
 # nft runs in its own domain, which NoNewPrivileges must let us enter.
 iptables_domtrans(aegisd_t)
 allow aegisd_t iptables_t:process2 nnp_transition;

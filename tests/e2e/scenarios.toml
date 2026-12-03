@@ -269,6 +269,57 @@ timeout 5 sh -c "while kill -0 $P || systemctl is-active -q $U; do sleep 0.1; do
 [ "$(nft list table inet aegis 2>/dev/null | grep -c ' drop$')" = 0 ]
 """
 
+# After a daemon-reload the scope has a unit file under
+# /run/systemd/transient, and systemd checks kill and thaw against that
+# file's label rather than init_t (#105). A dnf transaction is enough to
+# cause one.
+[[scenario]]
+name = "reload-kill-enforce"
+mode = "enforce"
+run = """
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim memfd-exec --stay 60 </dev/null >/dev/null 2>&1
+for i in $(seq 30); do
+  I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+  [ -n "$I" ] && break; sleep 0.5
+done
+[ -n "$I" ] && systemctl daemon-reload && aegisctl incidents kill $I
+"""
+expect = "quarantined"
+check = """
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+case $I in AEG-*) ;; *) exit 1 ;; esac
+case $I in *[!A-Za-z0-9-]*) exit 1 ;; esac
+U=aegis-incident-$I-q.scope
+timeout 5 sh -c "while kill -0 $P || systemctl is-active -q $U; do sleep 0.1; done" 2>/dev/null
+[ "$(nft list table inet aegis 2>/dev/null | grep -c ' drop$')" = 0 ]
+"""
+
+[[scenario]]
+name = "reload-release-enforce"
+mode = "enforce"
+run = """
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim memfd-exec --stay 60 </dev/null >/dev/null 2>&1
+for i in $(seq 30); do
+  I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+  [ -n "$I" ] && break; sleep 0.5
+done
+[ -n "$I" ] && systemctl daemon-reload && aegisctl incidents release $I
+"""
+expect = "quarantined"
+check = """
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+kill -0 $P
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-*-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 0' /sys/fs/cgroup$CG/cgroup.events
+[ "$(nft list table inet aegis 2>/dev/null | grep -c ' drop$')" = 0 ]
+"""
+
 [[scenario]]
 name = "nft-reload-enforce"
 mode = "enforce"

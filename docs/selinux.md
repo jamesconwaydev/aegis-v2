@@ -66,7 +66,9 @@ labels `/usr/bin/aegisd`.
 - **Act on an incident, in enforce mode:** run `busctl` and `systemctl`
   inside `aegisd_t` to ask systemd for a transient scope, then to
   freeze, thaw or kill it. systemd checks those calls as `start`,
-  `stop` and `status` on `init_t`. `nft` runs in its own domain,
+  `stop` and `status` on `init_t`, or, once a `systemctl daemon-reload`
+  has written the scope a unit file, on that file's label,
+  `systemd_unit_file_t`. `nft` runs in its own domain,
   `iptables_t`, to add and remove the egress block.
 - **Honeypot mode:** read `/proc/net/tcp` and `/proc/net/udp` to see
   whether the honeypot listens, write its settings into
