@@ -13,6 +13,15 @@
 //! `init_net` that was created in that cgroup, so sockets from before the
 //! move stay refused. It may fork. Everything else stays refused.
 //!
+//! An entry with `HOLD_DUMPING` in `flags` is a plain hold in the dump
+//! state: while criu dumps the tree, its parasite may connect and send
+//! on unix seqpacket sockets and write to anonymous pipes, and nothing
+//! more. It applies only to a task ptraced by the criu the entry names
+//! (`aegis_common::dump_hold_applies`), so a tree that runs on after
+//! criu let go gets the plain hold back. Only the socket and write
+//! hooks read the flag, and only where a plain hold would refuse; every
+//! other hook treats it as a plain hold.
+//!
 //! `inherit` copies whatever hold the parent has to each new process
 //! before it first runs. A fork that passed `task_alloc` just before its
 //! parent was held, or before an open hold was closed, still yields a
@@ -25,7 +34,7 @@
 //! Separately, `ptrace_access_check` keeps everyone but aegisd itself
 //! from attaching to aegisd (`AEGISD[0]`), held or not.
 
-use aegis_common::Hold;
+use aegis_common::{Hold, HOLD_DUMPING};
 use aya_ebpf::{
     helpers::{bpf_get_current_pid_tgid, bpf_get_current_task},
     macros::{cgroup_skb, lsm, map},
@@ -79,6 +88,21 @@ fn held() -> Option<Hold> {
     (h.start_time_ns == read::<u64>(leader as *const u8, off!(task_start_time))).then_some(h)
 }
 
+/// Whether `h` puts the current task in the dump state. The task's
+/// ptrace state is read only when the flag is set; a read that faults
+/// refuses.
+#[inline(always)]
+fn dumping(h: &Hold) -> bool {
+    if h.flags & HOLD_DUMPING == 0 {
+        return false;
+    }
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    let ptrace = try_read::<u32>(task, off!(task_ptrace));
+    let tracer = try_read::<u64>(task, off!(task_parent))
+        .and_then(|p| try_read::<u32>(p as *const u8, off!(task_tgid)));
+    aegis_common::dump_hold_applies(h, ptrace, tracer)
+}
+
 #[inline(always)]
 fn deny(errno: i32) -> i32 {
     if held().is_some() {
@@ -90,13 +114,16 @@ fn deny(errno: i32) -> i32 {
 
 /// Called from `sched_process_fork`, after the child is set up and
 /// before it is first woken. The child gets the parent's hold as it
-/// stands now, open or not, so nothing it runs ever goes unheld.
+/// stands now, open or not, so nothing it runs ever goes unheld. The
+/// dump state is not copied: a dumping hold refuses every fork anyway.
 #[inline(always)]
 pub(crate) fn inherit(child_tgid: u32, child_start_time_ns: u64) {
     if let Some(h) = held() {
         let hold = Hold {
             start_time_ns: child_start_time_ns,
             net_cgroup: h.net_cgroup,
+            flags: 0,
+            tracer_tgid: 0,
         };
         let _ = HELD.insert(&child_tgid, &hold, 0);
     }
@@ -120,17 +147,27 @@ pub fn aegis_hold_fork(ctx: LsmContext) -> i32 {
     0
 }
 
-/// Whether an open hold may use `sock` (a `struct socket *`).
+/// Whether an open hold, or a plain one in the dump state, may use
+/// `sock` (a `struct socket *`).
 #[inline(always)]
 fn sock_net(sock: *const u8) -> i32 {
     let Some(h) = held() else {
         return 0;
     };
-    if h.net_cgroup == 0 {
-        return -EPERM;
-    }
     let sk: u64 = read(sock, off!(sock_sk));
     let sk = sk as *const u8;
+    if h.net_cgroup == 0 {
+        if dumping(&h) {
+            let family = try_read::<u16>(sk, off!(sk_family));
+            let kind = try_read::<u16>(sk, off!(sk_type));
+            if let (Some(f), Some(t)) = (family, kind) {
+                if aegis_common::dump_hold_may_connect(f, t) {
+                    return 0;
+                }
+            }
+        }
+        return -EPERM;
+    }
     let family: u16 = read(sk, off!(sk_family));
     if family != AF_INET && family != AF_INET6 {
         return -EPERM;
@@ -214,7 +251,8 @@ pub fn aegis_hold_ptrace(ctx: LsmContext) -> i32 {
 
 /// Writes through any fd, including ones opened before the hold. An
 /// open hold may write to a socket, which `socket_sendmsg` then decides,
-/// or an eventfd (`aegis_common::open_hold_may_write`).
+/// or an eventfd (`aegis_common::open_hold_may_write`); a plain hold in
+/// the dump state, to a pipe (`aegis_common::dump_hold_may_write`).
 #[lsm(hook = "file_permission")]
 pub fn aegis_hold_write(ctx: LsmContext) -> i32 {
     let mask: i32 = ctx.arg(1);
@@ -240,6 +278,17 @@ pub fn aegis_hold_write(ctx: LsmContext) -> i32 {
         let name = name as *const u8;
         if aegis_common::open_hold_may_write(mode, magic, (read(name, 0), read(name, 8))) {
             return 0;
+        }
+    } else if dumping(&h) {
+        let file: *const u8 = ctx.arg(0);
+        let inode = try_read::<u64>(file, off!(file_f_inode)).map(|i| i as *const u8);
+        let mode = inode.and_then(|i| try_read::<u16>(i, off!(inode_i_mode)));
+        let sb = inode.and_then(|i| try_read::<u64>(i, off!(inode_i_sb)));
+        let magic = sb.and_then(|sb| try_read::<u64>(sb as *const u8, off!(super_block_s_magic)));
+        if let (Some(mode), Some(magic)) = (mode, magic) {
+            if aegis_common::dump_hold_may_write(mode, magic) {
+                return 0;
+            }
         }
     }
     -EPERM

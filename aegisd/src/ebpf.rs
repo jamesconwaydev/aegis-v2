@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aegis_common::{Event, Hold, KernelOffsets};
+use aegis_common::{Event, Hold, KernelOffsets, HOLD_DUMPING};
 use aegis_proto::ProbeStatus;
 use anyhow::{anyhow, Context as _, Result};
 use aya::{
@@ -289,8 +289,41 @@ impl Holds {
         let h = Hold {
             start_time_ns: k.start_time_ns,
             net_cgroup: 0,
+            flags: 0,
+            tracer_tgid: 0,
         };
         self.set(k.tgid, h, 0)
+    }
+
+    /// Puts `k`'s plain hold in the dump state for the criu whose tgid is
+    /// `tracer` (`Some`), or takes it out (`None`), changing nothing else.
+    /// The hooks apply it only while `k` is ptraced by that tgid. Errors
+    /// unless that exact process is held and the hold is not open, so
+    /// clearing a process that has exited errors too.
+    ///
+    /// Read, then written with `BPF_EXIST`: like `open` and `close`, a
+    /// tgid that exits and is reused and held between the two would get
+    /// the old start time back.
+    #[cfg_attr(not(test), allow(dead_code))] // tests; the migration later
+    pub fn dumping(&mut self, k: ProcKey, tracer: Option<u32>) -> Result<()> {
+        anyhow::ensure!(tracer != Some(0), "dumping {}: no dumper", k.tgid);
+        let h = self
+            .get(k.tgid)?
+            .filter(|h| h.start_time_ns == k.start_time_ns && h.net_cgroup == 0)
+            .ok_or_else(|| anyhow!("dumping {}: not held plain", k.tgid))?;
+        let h = match tracer {
+            Some(t) => Hold {
+                flags: h.flags | HOLD_DUMPING,
+                tracer_tgid: u64::from(t),
+                ..h
+            },
+            None => Hold {
+                flags: h.flags & !HOLD_DUMPING,
+                tracer_tgid: 0,
+                ..h
+            },
+        };
+        self.set(k.tgid, h, BPF_EXIST)
     }
 
     /// Opens `k`'s hold to sockets created in cgroup `cgroup_id`, and has
@@ -307,6 +340,8 @@ impl Holds {
         let h = Hold {
             start_time_ns: k.start_time_ns,
             net_cgroup: cgroup_id,
+            flags: 0,
+            tracer_tgid: 0,
         };
         self.set(k.tgid, h, BPF_EXIST)
     }
@@ -469,6 +504,9 @@ fn kernel_offsets(btf: &btf::Btf) -> Result<KernelOffsets> {
         path_dentry: btf.offset("path", "dentry")?,
         dentry_name: btf.offset("dentry", "d_name")? + btf.offset("qstr", "name")?,
         inode_i_rdev: btf.offset("inode", "i_rdev")?,
+        task_ptrace: btf.offset("task_struct", "ptrace")?,
+        task_parent: btf.offset("task_struct", "parent")?,
+        sk_type: btf.offset("sock", "sk_type")?,
     })
 }
 
@@ -832,6 +870,8 @@ mod tests {
             Hold {
                 start_time_ns: 9,
                 net_cgroup: 99,
+                flags: 0,
+                tracer_tgid: 0,
             },
         );
 
@@ -861,6 +901,78 @@ mod tests {
         assert_eq!(h.close(read, 99).unwrap(), vec![11]);
         assert_eq!(net(&h, 10), None);
         assert_eq!(net(&h, 11), Some(0));
+    }
+
+    #[test]
+    fn dumping_needs_that_exact_process_held_plain() {
+        let mut h = Holds::default();
+        assert!(h.dumping(key(4242, 7), Some(500)).is_err());
+        h.hold(key(4242, 7)).unwrap();
+        assert!(h.dumping(key(4242, 8), Some(500)).is_err());
+        // No dumper named.
+        assert!(h.dumping(key(4242, 7), Some(0)).is_err());
+        h.open(key(4242, 7), 99).unwrap();
+        assert!(h.dumping(key(4242, 7), Some(500)).is_err());
+        assert!(h.dumping(key(4242, 7), None).is_err());
+        let e = h.get(4242).unwrap().unwrap();
+        assert_eq!((e.flags, e.tracer_tgid), (0, 0));
+    }
+
+    #[test]
+    fn dumping_sets_and_clears_only_the_flag_and_tracer() {
+        let mut h = Holds::default();
+        h.hold(key(4242, 7)).unwrap();
+        let plain = h.get(4242).unwrap().unwrap();
+        h.dumping(key(4242, 7), Some(500)).unwrap();
+        assert_eq!(
+            h.get(4242).unwrap(),
+            Some(Hold {
+                flags: HOLD_DUMPING,
+                tracer_tgid: 500,
+                ..plain
+            })
+        );
+        h.dumping(key(4242, 7), None).unwrap();
+        assert_eq!(h.get(4242).unwrap(), Some(plain));
+    }
+
+    #[test]
+    fn hold_leaves_a_dumping_hold_alone() {
+        let mut h = Holds::default();
+        h.hold(key(4242, 7)).unwrap();
+        h.dumping(key(4242, 7), Some(500)).unwrap();
+        h.hold(key(4242, 7)).unwrap();
+        let e = h.get(4242).unwrap().unwrap();
+        assert_eq!((e.flags, e.tracer_tgid), (HOLD_DUMPING, 500));
+    }
+
+    #[test]
+    fn open_clears_the_dump_state() {
+        let mut h = Holds::default();
+        h.hold(key(4242, 7)).unwrap();
+        h.dumping(key(4242, 7), Some(500)).unwrap();
+        h.open(key(4242, 7), 99).unwrap();
+        let e = h.get(4242).unwrap().unwrap();
+        assert_eq!((e.net_cgroup, e.flags, e.tracer_tgid), (99, 0, 0));
+    }
+
+    #[test]
+    fn close_and_release_scope_ignore_the_flag() {
+        let mut h = Holds::default();
+        for (tgid, cg) in [(10, 99), (11, 0)] {
+            h.hold(key(tgid, 7)).unwrap();
+            if cg != 0 {
+                h.open(key(tgid, 7), cg).unwrap();
+            }
+        }
+        h.dumping(key(11, 7), Some(500)).unwrap();
+        assert_eq!(h.close_scope(99).unwrap(), vec![10]);
+        assert!(h.release_scope(99).unwrap().is_empty());
+        assert!(!h.close_one(key(11, 7), 0).unwrap());
+        assert_eq!(h.get(11).unwrap().unwrap().flags, HOLD_DUMPING);
+        assert_eq!(h.get(10).unwrap().unwrap().flags, 0);
+        h.release(key(11, 7)).unwrap();
+        assert_eq!(h.held(), 1);
     }
 
     #[test]

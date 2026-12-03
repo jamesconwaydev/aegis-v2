@@ -151,6 +151,12 @@ pub struct KernelOffsets {
     pub dentry_name: u32,
     /// `inode.i_rdev`, a `dev_t` (`major << 20 | minor`).
     pub inode_i_rdev: u32,
+    /// `task_struct.ptrace`, non-zero while the task is traced.
+    pub task_ptrace: u32,
+    /// `task_struct.parent`: the tracer while the task is traced.
+    pub task_parent: u32,
+    /// `sock.sk_type`.
+    pub sk_type: u32,
 }
 
 const S_IFMT: u16 = 0o170000;
@@ -246,6 +252,51 @@ pub fn hold_may_open(mode: Option<u16>, rdev: Option<u32>, devs: &[u32]) -> bool
     })
 }
 
+const S_IFIFO: u16 = 0o010000;
+/// `PIPEFS_MAGIC`: the filesystem of every `pipe(2)`, and of no FIFO
+/// that has a name on disk.
+pub const PIPEFS_MAGIC: u64 = 0x5049_5045;
+const SOCK_SEQPACKET: u16 = 5;
+
+/// Whether a plain hold in the dump state may write to a file with this
+/// inode mode and superblock magic: an anonymous pipe only. criu's
+/// parasite writes its log lines to the descriptor criu hands it, and
+/// criu is given a pipe for its log. A named FIFO, a regular file, a
+/// socket written with write(2) and a device stay refused; the
+/// parasite's pages leave by `vmsplice`, which no hook sees.
+pub fn dump_hold_may_write(mode: u16, sb_magic: u64) -> bool {
+    mode & S_IFMT == S_IFIFO && sb_magic == PIPEFS_MAGIC
+}
+
+/// Whether a plain hold in the dump state may connect or send on a
+/// socket of `family` and `sk_type`: the parasite's transport to criu,
+/// which compel makes `AF_UNIX`, `SOCK_SEQPACKET`. Stream and datagram
+/// unix sockets, the kind dbus, systemd and container daemons listen
+/// on, stay refused.
+pub fn dump_hold_may_connect(family: u16, sk_type: u16) -> bool {
+    family == AF_UNIX as u16 && sk_type == SOCK_SEQPACKET
+}
+
+/// `Hold::flags`: the process is being dumped by criu, and the hooks
+/// allow what `dump_hold_may_write` and `dump_hold_may_connect` do, but
+/// only under `dump_hold_applies`.
+pub const HOLD_DUMPING: u64 = 1;
+
+/// Whether `h` puts the current task in the dump state: a plain hold
+/// with the flag and a dumper named, and the task ptraced by that
+/// dumper. `ptrace` is the task's `ptrace` field and `tracer` the tgid
+/// of its `parent` (the tracer while it is traced); None is a read that
+/// faulted, and refuses. A task that runs untraced (criu crashed and
+/// let go) or traced by anyone else (`PTRACE_TRACEME`) gets the plain
+/// hold: the flag is only safe while the parasite is all that runs.
+pub fn dump_hold_applies(h: &Hold, ptrace: Option<u32>, tracer: Option<u32>) -> bool {
+    h.net_cgroup == 0
+        && h.flags & HOLD_DUMPING != 0
+        && h.tracer_tgid != 0
+        && ptrace.is_some_and(|p| p != 0)
+        && tracer.is_some_and(|t| u64::from(t) == h.tracer_tgid)
+}
+
 /// A `HELD` value. `net_cgroup` is 0 for a plain hold (no network); set
 /// to a cgroup id, the held process may use sockets created in that
 /// cgroup, and its new processes inherit the hold.
@@ -255,6 +306,12 @@ pub struct Hold {
     /// The group leader's start time, so a recycled tgid isn't held.
     pub start_time_ns: u64,
     pub net_cgroup: u64,
+    /// `HOLD_DUMPING` or 0. A field of its own, not a value of
+    /// `net_cgroup`, so a hook that never reads it sees a plain hold.
+    pub flags: u64,
+    /// With `HOLD_DUMPING`, the tgid of the criu that dumps the tree;
+    /// 0 otherwise.
+    pub tracer_tgid: u64,
 }
 
 #[cfg(feature = "user")]
@@ -269,7 +326,7 @@ const _: () = assert!(core::mem::offset_of!(Event, cgroup_id) == 40);
 const _: () = assert!(core::mem::offset_of!(Event, child_start_time_ns) == 368);
 const _: () = assert!(core::mem::offset_of!(Event, exe_ino) == 376);
 const _: () = assert!(core::mem::size_of::<Event>() == 392);
-const _: () = assert!(core::mem::size_of::<Hold>() == 16);
+const _: () = assert!(core::mem::size_of::<Hold>() == 32);
 
 #[cfg(test)]
 mod tests {
@@ -306,6 +363,60 @@ mod tests {
         assert!(!open_hold_may_write(0o100644, 0xef53, name(b"[eventfd]\0")));
         assert!(!open_hold_may_write(0o010600, 0x5049_5045, none));
         assert!(!open_hold_may_write(0o020620, 0x1cd1, none));
+    }
+
+    #[test]
+    fn dump_state_allows_only_pipes_and_unix_sockets() {
+        const S_IFREG: u16 = 0o100000;
+        const EXT4: u64 = 0xef53;
+        assert!(dump_hold_may_write(S_IFIFO | 0o600, PIPEFS_MAGIC));
+        // A named FIFO on disk, a regular file, a socket written with
+        // write(2) and a device stay refused.
+        assert!(!dump_hold_may_write(S_IFIFO | 0o600, EXT4));
+        assert!(!dump_hold_may_write(S_IFREG | 0o644, PIPEFS_MAGIC));
+        assert!(!dump_hold_may_write(S_IFSOCK | 0o777, 0x534f_434b));
+        assert!(!dump_hold_may_write(S_IFCHR | 0o620, 0x1cd1));
+        assert!(!dump_hold_may_write(0, 0));
+        // Only compel's transport: AF_UNIX, SOCK_SEQPACKET.
+        assert!(dump_hold_may_connect(1, 5));
+        // SOCK_STREAM and SOCK_DGRAM (dbus, systemd, docker.sock).
+        assert!(!dump_hold_may_connect(1, 1));
+        assert!(!dump_hold_may_connect(1, 2));
+        // AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNSPEC.
+        for f in [2, 10, 16, 17, 0] {
+            assert!(!dump_hold_may_connect(f, 5), "{f}");
+        }
+    }
+
+    #[test]
+    fn the_dump_state_applies_only_while_traced_by_the_dumper() {
+        let h = Hold {
+            start_time_ns: 7,
+            net_cgroup: 0,
+            flags: HOLD_DUMPING,
+            tracer_tgid: 500,
+        };
+        assert!(dump_hold_applies(&h, Some(0x1), Some(500)));
+        // Untraced (criu crashed and the tasks ran on), traced by
+        // anyone else (PTRACE_TRACEME to its own parent), a read that
+        // faulted.
+        assert!(!dump_hold_applies(&h, Some(0), Some(500)));
+        assert!(!dump_hold_applies(&h, Some(0x1), Some(501)));
+        assert!(!dump_hold_applies(&h, None, Some(500)));
+        assert!(!dump_hold_applies(&h, Some(0x1), None));
+        // No flag, no tracer stored, or an open hold.
+        let plain = Hold { flags: 0, ..h };
+        assert!(!dump_hold_applies(&plain, Some(0x1), Some(500)));
+        let nobody = Hold {
+            tracer_tgid: 0,
+            ..h
+        };
+        assert!(!dump_hold_applies(&nobody, Some(0x1), Some(0)));
+        let open = Hold {
+            net_cgroup: 99,
+            ..h
+        };
+        assert!(!dump_hold_applies(&open, Some(0x1), Some(500)));
     }
 
     #[test]
