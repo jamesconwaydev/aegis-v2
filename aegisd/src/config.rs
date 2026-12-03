@@ -343,7 +343,13 @@ impl OtlpConfig {
             self.timeout_secs,
             &self.headers,
             "[telemetry.otlp.headers]",
-        )
+        )?;
+        // /v1/logs and /v1/metrics are appended, so a query or fragment
+        // would end up in the middle of the URL.
+        if self.endpoint.contains(['?', '#']) {
+            return Err("otlp endpoint must not have a query or fragment".into());
+        }
+        Ok(())
     }
 }
 
@@ -363,24 +369,36 @@ fn validate_http(
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
         .ok_or(format!("{what} must start with http:// or https://"))?;
-    if host.split('/').next().is_some_and(|a| a.contains('@')) {
-        return Err(format!(
-            "{what} must not carry user:pass@; put credentials in {table}"
-        ));
-    }
     if bad(url) {
         return Err(format!("{what} has control characters"));
     }
     if url.contains(' ') {
         return Err(format!("{what} must not contain spaces"));
     }
-    // The authority ends at the path, query or fragment; the host is
-    // what's left once a `:port` is dropped (an IPv6 literal keeps its
-    // brackets, colons and all).
+    // The authority ends at the path, query or fragment, so an `@` in a
+    // query string is fine.
     let authority = host.split(['/', '?', '#']).next().unwrap_or_default();
-    let name = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
+    if authority.contains('@') {
+        return Err(format!(
+            "{what} must not carry user:pass@; put credentials in {table}"
+        ));
+    }
+    // An IPv6 literal keeps its colons inside the brackets; the port is
+    // whatever follows the host's `:`.
+    let (name, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((addr, rest))
+                if (rest.is_empty() || rest.starts_with(':'))
+                    && addr.parse::<std::net::Ipv6Addr>().is_ok() =>
+            {
+                (addr, rest.strip_prefix(':'))
+            }
+            _ => return Err(format!("{what} has a bad [IPv6] host")),
+        },
+        None => match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        },
     };
     if name.is_empty() {
         // A webhook URL can carry a token, so only the endpoint is echoed.
@@ -389,6 +407,23 @@ fn validate_http(
         } else {
             format!("{what} has no host")
         });
+    }
+    // `:` only ever reaches here inside an IPv6 literal that already parsed.
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._:".contains(c))
+    {
+        return Err(format!(
+            "{what} host may only use letters, digits, '-', '.' and '_'"
+        ));
+    }
+    // ureq quietly falls back to 80 or 443 for a port it can't read.
+    if port.is_some_and(|p| !p.is_empty() && !p.parse::<u16>().is_ok_and(|n| n > 0)) {
+        return Err(format!("{what} port must be a number from 1 to 65535"));
+    }
+    // The client's own parser has the last word on the path and query.
+    if ureq::http::Uri::try_from(url).is_err() {
+        return Err(format!("{what} is not a valid URL"));
     }
     if timeout_secs == 0 {
         return Err(format!("{what} timeout_secs must be at least 1"));
@@ -955,6 +990,24 @@ mod tests {
             "endpoint = \"https://\"",
             "endpoint = \"http://[]:4318\"",
             "endpoint = \"http://?x\"",
+            "endpoint = \"http://[::1\"",
+            "endpoint = \"http://[::1/v1/logs\"",
+            "endpoint = \"http://[::1]x:4318\"",
+            "endpoint = \"http://[zz]\"",
+            "endpoint = \"http://[[::1]]\"",
+            "endpoint = \"http://[::1]]\"",
+            "endpoint = \"http://h[::1]\"",
+            "endpoint = \"http://h:abc\"",
+            "endpoint = \"http://h:99999\"",
+            "endpoint = \"http://h:0\"",
+            "endpoint = \"http://[::1]:8a\"",
+            "endpoint = \"http://hé/x\"",
+            "endpoint = \"http://h\\\\x/y\"",
+            "endpoint = \"http://h%41/\"",
+            "endpoint = \"http://h/a<b>\"",
+            "endpoint = \"http://h/\\tx\"",
+            "endpoint = \"http://h/v1/logs?k=v\"",
+            "endpoint = \"http://h#x\"",
         ] {
             let r = load(&t, &format!("[telemetry.otlp]\n{bad}\n"));
             assert!(r.is_err(), "{bad}");
@@ -964,6 +1017,11 @@ mod tests {
             "http://h:4318/v1/logs",
             "http://[::1]:4318",
             "https://[fd00::1]/v1/logs",
+            "http://[::1]",
+            "http://[::1]/p",
+            "http://h:",
+            "http://h./x",
+            "http://h_1.example-2:65535",
         ] {
             let r = load(&t, &format!("[telemetry.otlp]\nendpoint = {good:?}\n"));
             assert!(r.is_ok(), "{good}: {r:?}");
@@ -975,6 +1033,13 @@ mod tests {
         );
         let e = load(&t, "[telemetry.otlp]\nendpoint = \"http://h/a b\"\n").unwrap_err();
         assert_eq!(e.message, "otlp endpoint must not contain spaces");
+        let e = load(&t, "[telemetry.otlp]\nendpoint = \"http://[::1:4318\"\n").unwrap_err();
+        assert_eq!(e.message, "otlp endpoint has a bad [IPv6] host");
+        let e = load(&t, "[telemetry.otlp]\nendpoint = \"http://h:abc\"\n").unwrap_err();
+        assert_eq!(
+            e.message,
+            "otlp endpoint port must be a number from 1 to 65535"
+        );
     }
 
     #[test]
@@ -1000,6 +1065,8 @@ mod tests {
             "url = \"http://h\"\n[telemetry.webhook.headers]\nX = \"a\\r\\nB: c\"",
             "url = \"https:///x\"",
             "url = \"https://:8443/hook\"",
+            "url = \"https://h:abc/x\"",
+            "url = \"https://h?x=a b\"",
         ] {
             let r = load(&t, &format!("[[telemetry.webhook]]\n{bad}\n"));
             assert!(r.is_err(), "{bad}");
@@ -1011,6 +1078,17 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.message, "webhook url has no host");
+        let e = load(&t, "[[telemetry.webhook]]\nurl = \"https://[::1/s3cret\"\n").unwrap_err();
+        assert_eq!(e.message, "webhook url has a bad [IPv6] host");
+        // A query is the webhook's business, even with an @ in it.
+        for good in [
+            "https://h/hook?token=a@b",
+            "https://h/hook#a@b",
+            "https://[::1]:8443/x",
+        ] {
+            let r = load(&t, &format!("[[telemetry.webhook]]\nurl = {good:?}\n"));
+            assert!(r.is_ok(), "{good}: {r:?}");
+        }
         let e = load(&t, "[[telemetry.webhook]]\nurl = \"https://h/a b\"\n").unwrap_err();
         assert_eq!(e.message, "webhook url must not contain spaces");
     }

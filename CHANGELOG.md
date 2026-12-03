@@ -18,6 +18,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   export then failed at runtime. It now refuses them with "has no
   host". A URL with a space gets its own message too, instead of one
   that said it was empty or had control characters.
+- A few more OTLP endpoints and webhook URLs passed `--check-config`
+  and then misbehaved at runtime. A port that isn't a number from 1 to
+  65535 (`http://h:abc`) quietly became 80 or 443, so the export went
+  to the wrong place. An OTLP endpoint with a query or fragment had
+  `/v1/metrics` appended after it and sent metrics to the logs path.
+  An unclosed or invalid `[IPv6]` host, or a host or path the HTTP
+  client can't parse, failed on every export. All of these are now
+  refused up front. An `@` in a webhook's query string is no longer
+  mistaken for credentials.
 
 ## [0.3.0] - 2026-12-02
 
