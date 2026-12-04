@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# One run of the box helper for one incident: aegisd writes
+# box/job.json in the incident's directory and starts this unit; the
+# helper answers in box/result.json. Nothing else should start it.
+[Unit]
+Description=Aegis v2 box helper for incident %i
+Documentation=https://github.com/jamesconwaydev/aegis-v2
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/aegis-v2/aegis-box run %i
+# aegisd gives up at 120 s and stops the unit; this is the backstop.
+TimeoutStartSec=130
+# The helper exits 0 once it has written a result. Otherwise (timed
+# out, killed, or unable to answer) this takes down whatever it built.
+ExecStopPost=/usr/libexec/aegis-v2/aegis-box stop %i
+# Deliberately bare: no NoNewPrivileges, no SystemCallFilter, no
+# CapabilityBoundingSet, no namespace sandboxing. The box init and,
+# through it, the restored tree are forked from this service, so any of
+# those would cross fork and bind the tree for the rest of its life.

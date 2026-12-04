@@ -19,6 +19,7 @@ dependencies = [
  "aegis-common",
  "aegis-proto",
  "libc",
+ "serde_json",
 ]
 
 [[package]]

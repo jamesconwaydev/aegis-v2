@@ -102,13 +102,19 @@ impl Env {
             hz: sysconf(libc::_SC_CLK_TCK, 100),
             offset_ns: boottime_offset_ns(),
             page_size: sysconf(libc::_SC_PAGESIZE, 4096),
+            // fstatat, not std's statx: a mount point of an automount
+            // must not be mounted on the host by looking at it.
             stat: Box::new(|p| {
-                use std::os::unix::fs::MetadataExt;
-                let m = std::fs::metadata(p).ok()?;
-                Some(FileStat {
-                    mode: m.mode(),
-                    rdev: m.rdev(),
-                    dev: m.dev(),
+                let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()?;
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: a NUL-terminated path; fstatat fills st, which we own.
+                let r = unsafe {
+                    libc::fstatat(libc::AT_FDCWD, c.as_ptr(), &mut st, libc::AT_NO_AUTOMOUNT)
+                };
+                (r == 0).then_some(FileStat {
+                    mode: st.st_mode,
+                    rdev: st.st_rdev,
+                    dev: st.st_dev,
                 })
             }),
             unix_peers,
@@ -128,7 +134,7 @@ impl Env {
     }
 }
 
-fn sysconf(name: libc::c_int, default: u64) -> u64 {
+pub(crate) fn sysconf(name: libc::c_int, default: u64) -> u64 {
     // SAFETY: sysconf takes a constant and only reads a value.
     let v = unsafe { libc::sysconf(name) };
     u64::try_from(v).ok().filter(|&v| v > 0).unwrap_or(default)
@@ -136,7 +142,7 @@ fn sysconf(name: libc::c_int, default: u64) -> u64 {
 
 /// CLOCK_BOOTTIME minus CLOCK_MONOTONIC: time spent suspended, which
 /// `/proc`'s start times count and the probe's don't.
-fn boottime_offset_ns() -> u64 {
+pub(crate) fn boottime_offset_ns() -> u64 {
     let read = |clock| {
         let mut ts = libc::timespec {
             tv_sec: 0,

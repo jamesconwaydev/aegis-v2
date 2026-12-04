@@ -1,13 +1,59 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The logic aegis-box decides with before it touches anything: which
 //! trees qualify for a box (design §4.4) and how their mounts are
-//! carried into it (§4.5).
+//! carried into it (§4.5); then the box itself.
 
 use std::fmt;
 
+pub mod build;
 pub mod check;
 mod diag;
+pub mod image;
+pub mod init;
 pub mod mounts;
+pub mod scope;
+pub mod teardown;
+
+/// Where aegisd keeps incidents (its default `[incident] dir`).
+pub const INCIDENTS: &str = "/var/lib/aegis-v2/incidents";
+/// Size of the box's `/dev` and each other small tmpfs it makes.
+pub const BOX_TMPFS_MB: u32 = 16;
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cmd {
+    /// `run <incident>`: the unit's `ExecStart`, the id from `%i`.
+    Run(String),
+    /// `init`: PID 1 of a box.
+    Init,
+    /// `stop <incident>`: the unit's `ExecStopPost`.
+    Stop(String),
+}
+
+/// Reads the command line, without the program name. The incident id is
+/// only ever taken from here, and only in its one shape.
+pub fn cmd(args: &[String]) -> Option<Cmd> {
+    match args {
+        [c, id] if c == "run" && aegis_proto::is_incident_id(id) => Some(Cmd::Run(id.clone())),
+        [c] if c == "init" => Some(Cmd::Init),
+        [c, id] if c == "stop" && aegis_proto::is_incident_id(id) => Some(Cmd::Stop(id.clone())),
+        _ => None,
+    }
+}
+
+/// Runs `prog args` to the end; stdout, or stderr as the error.
+pub(crate) fn run_prog(prog: &str, args: &[String]) -> Result<String, String> {
+    let o = std::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{prog}: {e}"))?;
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        return Err(format!("{prog}: {}: {}", o.status, err.trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
 
 pub use check::{qualify, ExternalEnd, Tree};
 
@@ -119,6 +165,35 @@ impl fmt::Display for Refusal {
                 "the tree uses {mount_point:?}, a writable mount the box can't overlay"
             ),
             Self::Unreadable { what } => write!(f, "couldn't read {what}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_command_line_takes_an_incident_id_or_init_and_nothing_else() {
+        let id = "AEG-20261203-101500-0123456789abcdef";
+        assert_eq!(cmd(&a(&["run", id])), Some(Cmd::Run(id.into())));
+        assert_eq!(cmd(&a(&["init"])), Some(Cmd::Init));
+        assert_eq!(cmd(&a(&["stop", id])), Some(Cmd::Stop(id.into())));
+        assert_eq!(cmd(&a(&["stop", "../x"])), None);
+        for bad in [
+            &["run", "../../etc"][..],
+            &["run", "AEG-20261203-101500-0123456789ABCDEF"],
+            &["run"],
+            &["run", id, "x"],
+            &["init", "x"],
+            &[],
+            &["teardown", id],
+        ] {
+            assert_eq!(cmd(&a(bad)), None, "{bad:?}");
         }
     }
 }
