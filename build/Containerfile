@@ -4,8 +4,11 @@ FROM docker.io/rockylinux/rockylinux:10.2@sha256:827d37bc128288ccf160ee318bb3cb9
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
+# glibc-static: aegis-box is linked statically, because the box init it
+# becomes runs with no host libraries in reach.
 RUN dnf -y install gcc clang llvm rpm-build selinux-policy-devel \
         systemd-rpm-macros git zstd \
+    && dnf -y --enablerepo=crb install glibc-static \
     && dnf clean all
 
 # RUST_STABLE must match rust-toolchain.toml. aegisd/build.rs hands

@@ -179,14 +179,53 @@ fn build(engine: &str, arch: Arch, release: bool) -> Result<()> {
             // features and can hide one it forgot to ask for.
             "cargo build --locked -p aegisd -p aegisctl {flag} \
              && cargo build --locked -p aegis-honeypot {flag} \
-             && cargo build --locked -p aegis-box {flag} \
+             && RUSTFLAGS='-C target-feature=+crt-static' \
+                cargo build --locked -p aegis-box --target {arch}-unknown-linux-gnu {flag} \
              && mkdir -p dist/{arch} \
              && cp /target/{profile}/aegisd /target/{profile}/aegisctl \
-                /target/{profile}/aegis-honeypot /target/{profile}/aegis-box dist/{arch}/"
+                /target/{profile}/aegis-honeypot \
+                /target/{arch}-unknown-linux-gnu/{profile}/aegis-box dist/{arch}/"
         ),
     )?;
+    let helper = PathBuf::from(format!("dist/{arch}/aegis-box"));
+    if has_interp(&std::fs::read(&helper).with_context(|| helper.display().to_string())?)? {
+        bail!(
+            "{} is dynamically linked: the box init would load the box's libc",
+            helper.display()
+        );
+    }
     println!("built dist/{arch}/aegisd, aegisctl, aegis-honeypot and aegis-box");
     Ok(())
+}
+
+/// Whether an ELF64 little-endian file asks for a dynamic loader
+/// (a `PT_INTERP` program header).
+fn has_interp(elf: &[u8]) -> Result<bool> {
+    let u16_at = |o: usize| elf.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| {
+        elf.get(o..o + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let u64_at = |o: usize| {
+        elf.get(o..o + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    if elf.get(..6) != Some(b"\x7fELF\x02\x01".as_slice()) {
+        bail!("not a 64-bit little-endian ELF file");
+    }
+    let (Some(phoff), Some(phentsize), Some(phnum)) = (u64_at(0x20), u16_at(0x36), u16_at(0x38))
+    else {
+        bail!("truncated ELF header");
+    };
+    for i in 0..usize::from(phnum) {
+        let at = usize::try_from(phoff)? + i * usize::from(phentsize);
+        match u32_at(at) {
+            Some(3) => return Ok(true),
+            Some(_) => {}
+            None => bail!("truncated program headers"),
+        }
+    }
+    Ok(false)
 }
 
 /// Runs `script` in the build image with the repo at /src, building the
@@ -217,4 +256,34 @@ fn in_container(engine: &str, arch: Arch, script: &str) -> Result<()> {
         .args(["-v", &format!("aegis-target-{arch}:/target")])
         .args(["-e", "CARGO_TARGET_DIR=/target", "-w", "/src"])
         .args([&arch.image(), "sh", "-c", script]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ELF64 header with program headers of the given types.
+    fn elf(types: &[u32]) -> Vec<u8> {
+        let mut e = vec![0u8; 64 + 56 * types.len()];
+        e[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        e[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        e[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        e[0x38..0x3a].copy_from_slice(&(types.len() as u16).to_le_bytes());
+        for (i, t) in types.iter().enumerate() {
+            e[64 + 56 * i..68 + 56 * i].copy_from_slice(&t.to_le_bytes());
+        }
+        e
+    }
+
+    #[test]
+    fn a_dynamic_helper_is_caught_by_its_interpreter_header() {
+        // PT_PHDR, PT_INTERP, PT_LOAD: dynamic.
+        assert!(has_interp(&elf(&[6, 3, 1])).unwrap());
+        // PT_LOAD, PT_DYNAMIC (a static PIE has one), PT_GNU_STACK: static.
+        assert!(!has_interp(&elf(&[1, 2, 0x6474_e551])).unwrap());
+        assert!(has_interp(b"#!/bin/sh").is_err());
+        let mut short = elf(&[1, 3]);
+        short.truncate(100);
+        assert!(has_interp(&short).is_err());
+    }
 }
