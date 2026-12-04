@@ -3,8 +3,11 @@
 //! `ss -x` shows, which `/proc` doesn't.
 
 use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 const NETLINK_SOCK_DIAG: libc::c_int = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
@@ -15,7 +18,7 @@ const NLMSG_DONE: u16 = 3;
 const UDIAG_SHOW_PEER: u32 = 4;
 const UNIX_DIAG_PEER: u16 = 2;
 
-/// Peer inode by socket inode, for every connected unix socket in this
+/// Peer inode by socket inode (0: none), for every unix socket in this
 /// network namespace.
 pub fn unix_peers() -> io::Result<BTreeMap<u64, u64>> {
     // SAFETY: socket(2) with constant arguments; the fd is ours alone.
@@ -63,6 +66,26 @@ pub fn unix_peers() -> io::Result<BTreeMap<u64, u64>> {
     }
 }
 
+/// A socket's protocol name (`UNIX-STREAM`, `TCP` and so on), through a
+/// path to it such as `/proc/<pid>/fd/<n>`.
+pub fn sock_proto(p: &Path) -> Option<String> {
+    let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut buf = [0u8; 64];
+    // SAFETY: NUL-terminated path and name; getxattr writes at most
+    // buf.len() bytes into buf.
+    let n = unsafe {
+        libc::getxattr(
+            c.as_ptr(),
+            c"system.sockprotoname".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let n = usize::try_from(n).ok()?;
+    let s = String::from_utf8_lossy(&buf[..n]);
+    Some(s.trim_end_matches('\0').to_string())
+}
+
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_ne_bytes(b.get(i..i + 2)?.try_into().ok()?))
 }
@@ -91,6 +114,8 @@ fn parse(mut b: &[u8], peers: &mut BTreeMap<u64, u64>) -> io::Result<bool> {
                 // then attributes.
                 let msg = &b[16..len];
                 let ino = u32_at(msg, 4).ok_or_else(bad)?;
+                // Every socket is listed, with 0 for no peer.
+                peers.entry(u64::from(ino)).or_insert(0);
                 let mut a = msg.get(16..).unwrap_or_default();
                 while a.len() >= 4 {
                     let alen = usize::from(u16_at(a, 0).ok_or_else(bad)?);
@@ -129,5 +154,12 @@ mod tests {
         let peers = unix_peers().unwrap();
         assert_eq!(peers.get(&ia), Some(&ib));
         assert_eq!(peers.get(&ib), Some(&ia));
+        let fd = std::path::PathBuf::from(format!("/proc/self/fd/{}", a.as_raw_fd()));
+        assert!(
+            sock_proto(&fd).unwrap().starts_with("UNIX"),
+            "{:?}",
+            sock_proto(&fd)
+        );
+        assert_eq!(sock_proto(Path::new("/proc/self/exe")), None);
     }
 }

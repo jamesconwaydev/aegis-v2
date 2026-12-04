@@ -5,27 +5,33 @@
 
 use std::collections::BTreeSet;
 
-use aegis_box::mounts::{parse, plan, record, Planned, FRESH_FS, MAX_LINES, OVERLAY_FS};
+use aegis_box::mounts::{parse, plan, record, Planned, MAX_LINES, OVERLAY_FS};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(m) = parse(&String::from_utf8_lossy(data)) else {
+    let text = String::from_utf8_lossy(data);
+    let Ok(m) = parse(&text) else {
         return;
     };
+    // The oracle: each line's per-mount options, split from the raw text
+    // with no help from `parse` or `Mount`.
+    let raw_ro: Vec<bool> = text
+        .lines()
+        .map(|l| l.split(' ').nth(5).unwrap_or("").split(',').any(|o| o == "ro"))
+        .collect();
+    assert_eq!(raw_ro.len(), m.len());
     assert!(m.len() <= MAX_LINES);
     // Every mount marked used, then none: the same overlays or a refusal.
     let all: BTreeSet<u32> = m.iter().map(|m| m.id).collect();
     let used = plan(&m, &all);
     let p = plan(&m, &BTreeSet::new()).unwrap();
     let mut n = 0;
-    for (mount, w) in &p {
+    for (i, (mount, w)) in p.iter().enumerate() {
         match w {
-            Planned::Keep => {
-                assert!(mount.read_only() || FRESH_FS.contains(&mount.fstype.as_str()))
-            }
+            Planned::Keep => assert!(raw_ro[i], "kept a writable mount: {mount:?}"),
             Planned::Overlay { n: k } => {
                 assert_eq!(*k, n);
-                assert!(OVERLAY_FS.contains(&mount.fstype.as_str()));
+                assert!(!raw_ro[i] && OVERLAY_FS.contains(&mount.fstype.as_str()));
                 n += 1;
             }
             _ => {}

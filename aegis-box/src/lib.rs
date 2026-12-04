@@ -26,7 +26,11 @@ pub enum Refusal {
     Traced { tgid: u32 },
     IoUring { tgid: u32 },
     SysvShm { tgid: u32 },
-    Cgroupfs { tgid: u32 },
+    AbsentFs { tgid: u32, fstype: String },
+    ForeignNetNs,
+    UnknownSocket { tgid: u32 },
+    Unlisted { tgid: u32 },
+    UnsupportedFd { tgid: u32, kind: String },
     NamespaceFd { tgid: u32 },
     Device { tgid: u32, major: u32, minor: u32 },
     MountNotMigrated { mount_point: String },
@@ -69,7 +73,28 @@ impl fmt::Display for Refusal {
             Self::Traced { tgid } => write!(f, "process {tgid} is being traced"),
             Self::IoUring { tgid } => write!(f, "process {tgid} has an io_uring"),
             Self::SysvShm { tgid } => write!(f, "process {tgid} has SysV shared memory mapped"),
-            Self::Cgroupfs { tgid } => write!(f, "process {tgid} has a file open on cgroupfs"),
+            Self::AbsentFs { tgid, fstype } => write!(
+                f,
+                "process {tgid} uses a file on {fstype:?}, which the box doesn't have"
+            ),
+            Self::ForeignNetNs => write!(
+                f,
+                "the tree has its own network namespace, so its sockets can't be checked"
+            ),
+            Self::UnknownSocket { tgid } => write!(
+                f,
+                "process {tgid} has a unix socket the kernel's socket table doesn't list"
+            ),
+            Self::Unlisted { tgid } => write!(
+                f,
+                "process {tgid} is in the incident's scope but wasn't recorded as part of the tree"
+            ),
+            Self::UnsupportedFd { tgid, kind } => {
+                write!(
+                    f,
+                    "process {tgid} has a {kind:?} descriptor, which can't be moved"
+                )
+            }
             Self::NamespaceFd { tgid } => {
                 write!(f, "process {tgid} holds a namespace open as a file")
             }

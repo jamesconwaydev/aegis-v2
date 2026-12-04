@@ -5,9 +5,13 @@
 //! what is known not to work.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use std::os::fd::AsRawFd;
 
 use aegis_proto::boxed::{Job, Proc};
+
+use crate::mounts::Mount;
 
 use crate::Refusal;
 
@@ -24,6 +28,9 @@ pub struct Tree {
     pub used_mounts: BTreeSet<u32>,
     /// Ends whose other side is outside the tree, each once.
     pub external: Vec<ExternalEnd>,
+    /// The tree's mount table, file mount points marked: what
+    /// `mounts::plan` takes.
+    pub mounts: Vec<Mount>,
 }
 
 /// A descriptor whose other end is outside the tree: restore hands criu
@@ -49,9 +56,19 @@ pub struct Env {
     pub page_size: u64,
     /// `stat` of an open descriptor, through its `/proc/<pid>/fd/<n>`.
     pub stat: StatFn,
-    /// Each unix socket's peer, by inode.
+    /// Every unix socket in the helper's network namespace, by inode,
+    /// with its peer's inode (0: none).
     pub unix_peers: BTreeMap<u64, u64>,
+    /// The helper's own network namespace link (`net:[...]`).
+    pub net_ns: String,
+    /// Where cgroup2 is mounted, for the scope's `cgroup.procs`.
+    pub cgroup_root: PathBuf,
+    /// A socket's `system.sockprotoname`, through its fd path.
+    pub sock_proto: SockProtoFn,
 }
+
+/// `getxattr(system.sockprotoname)` through a path, as `Env` takes it.
+pub type SockProtoFn = Box<dyn Fn(&Path) -> Option<String>>;
 
 /// `stat(2)` through a path, as `Env` takes it.
 pub type StatFn = Box<dyn Fn(&Path) -> Option<FileStat>>;
@@ -90,6 +107,12 @@ impl Env {
                 })
             }),
             unix_peers,
+            net_ns: std::fs::read_link("/proc/self/ns/net")
+                .map_err(|e| unreadable(format!("the helper's network namespace: {e}")))?
+                .to_string_lossy()
+                .into_owned(),
+            cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            sock_proto: Box::new(crate::diag::sock_proto),
         })
     }
 }
@@ -119,9 +142,21 @@ fn boottime_offset_ns() -> u64 {
 /// user namespace is a container; one with its own mount namespace is
 /// refused on its own count.
 const NS: [&str; 8] = ["cgroup", "ipc", "mnt", "net", "pid", "time", "user", "uts"];
+const NS_MNT: usize = 2;
+const NS_NET: usize = 3;
+const NS_PID: usize = 4;
+const NS_USER: usize = 6;
 const S_IFMT: u32 = 0o170000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFBLK: u32 = 0o060000;
+/// Anonymous descriptors criu dumps and restores; any other kind refuses.
+const ANON_OK: [&str; 5] = [
+    "anon_inode:[eventfd]",
+    "anon_inode:[eventpoll]",
+    "anon_inode:[timerfd]",
+    "anon_inode:[signalfd]",
+    "anon_inode:inotify",
+];
 
 fn read(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok()
@@ -147,7 +182,50 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-/// `qualify` against a given host.
+fn unreadable(what: String) -> Refusal {
+    Refusal::Unreadable { what }
+}
+
+/// Every namespace link under `d`, all of them read.
+fn ns_of(d: &Path) -> Result<[String; 8], Refusal> {
+    let mut out: [String; 8] = Default::default();
+    for (i, n) in NS.iter().enumerate() {
+        let p = d.join("ns").join(n);
+        out[i] = link(&p).ok_or_else(|| unreadable(format!("namespace {n} of {}", d.display())))?;
+    }
+    Ok(out)
+}
+
+/// Fields 4 (ppid) and 22 (start time, in ticks) of a stat file.
+fn stat_fields(d: &Path) -> Option<(u32, u64)> {
+    let stat = read(&d.join("stat"))?;
+    let rest: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    Some((rest.get(1)?.parse().ok()?, rest.get(19)?.parse().ok()?))
+}
+
+/// The tgids in `dir`'s `cgroup.procs` and every cgroup below it.
+fn cgroup_members(dir: &Path, out: &mut BTreeSet<u32>) -> Result<(), Refusal> {
+    let procs = read(&dir.join("cgroup.procs"))
+        .ok_or_else(|| unreadable(format!("{}/cgroup.procs", dir.display())))?;
+    for l in procs.lines() {
+        out.insert(
+            l.trim()
+                .parse()
+                .map_err(|_| unreadable(format!("{}/cgroup.procs", dir.display())))?,
+        );
+    }
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| unreadable(format!("{}: {e}", dir.display())))?;
+    for e in entries {
+        let e = e.map_err(|e| unreadable(format!("{}: {e}", dir.display())))?;
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            cgroup_members(&e.path(), out)?;
+        }
+    }
+    Ok(())
+}
+
+/// `qualify` against a given host. Anything it can't read refuses.
 pub fn qualify_in(
     proc_root: &Path,
     job: &Job,
@@ -166,31 +244,26 @@ pub fn qualify_in(
             return Err(Refusal::Recycled { tgid: p.tgid });
         }
     }
-    let dir = |t: u32| proc_root.join(t.to_string());
 
-    // Each is the process aegisd quarantined, in its scope; and they
-    // make one tree under the root.
+    // Pin each process: one descriptor on its /proc directory, its start
+    // time checked through it, and everything after read through it. A
+    // tgid reused after this reads as gone, never as someone else.
+    // The suspend offset is read now; if the host suspends between the
+    // freeze and here, start times stop matching and the check refuses.
     let tick = 1_000_000_000 / env.hz.max(1);
+    let start_matches =
+        |p: &Proc, ticks: u64| p.start_time_ns.saturating_add(env.offset_ns) / tick == ticks;
+    let mut pins: BTreeMap<u32, (std::fs::File, PathBuf)> = BTreeMap::new();
     let mut parent = BTreeMap::new();
     for (&t, p) in &procs {
         let gone = Refusal::Gone { tgid: t };
-        let stat = read(&dir(t).join("stat")).ok_or(gone.clone())?;
-        let rest: Vec<&str> = stat
-            .rfind(')')
-            .map(|i| stat[i + 1..].split_whitespace().collect())
-            .ok_or(gone.clone())?;
-        let ppid: u32 = rest
-            .get(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or(gone.clone())?;
-        let ticks: u64 = rest
-            .get(19)
-            .and_then(|s| s.parse().ok())
-            .ok_or(gone.clone())?;
-        if p.start_time_ns.saturating_add(env.offset_ns) / tick != ticks {
+        let f = std::fs::File::open(proc_root.join(t.to_string())).map_err(|_| gone.clone())?;
+        let base = PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+        let (ppid, ticks) = stat_fields(&base).ok_or(gone.clone())?;
+        if !start_matches(p, ticks) {
             return Err(Refusal::Recycled { tgid: t });
         }
-        let cg = read(&dir(t).join("cgroup")).ok_or(gone)?;
+        let cg = read(&base.join("cgroup")).ok_or(gone)?;
         let in_scope = cg.lines().any(|l| {
             l.strip_prefix("0::")
                 .and_then(|path| path.rsplit('/').next())
@@ -200,7 +273,9 @@ pub fn qualify_in(
             return Err(Refusal::OutsideScope { tgid: t });
         }
         parent.insert(t, ppid);
+        pins.insert(t, (f, base));
     }
+    let base = |t: u32| pins[&t].1.clone();
     let root = job.root.tgid;
     for &t in procs.keys() {
         let (mut at, mut steps) = (t, 0);
@@ -215,52 +290,69 @@ pub fn qualify_in(
         return Err(Refusal::NotOneRoot);
     }
 
+    // Every process in the scope, and below it, is one the job names.
+    let cg = read(&base(root).join("cgroup")).ok_or(Refusal::Gone { tgid: root })?;
+    let cg_path = cg
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or(Refusal::OutsideScope { tgid: root })?;
+    let mut members = BTreeSet::new();
+    cgroup_members(
+        &env.cgroup_root.join(cg_path.trim_start_matches('/')),
+        &mut members,
+    )?;
+    if let Some(&t) = members.iter().find(|t| !procs.contains_key(t)) {
+        return Err(Refusal::Unlisted { tgid: t });
+    }
+
     // Namespaces and the root filesystem, against the host's (pid 1).
     let host = proc_root.join("1");
-    let ns_of = |d: &Path| NS.map(|n| link(&d.join("ns").join(n)));
-    let host_ns = ns_of(&host);
-    let mut tree_ns = None;
+    let host_ns = ns_of(&host)?;
+    let mut tree_ns: Option<[String; 8]> = None;
     for &t in procs.keys() {
-        let ns = ns_of(&dir(t));
-        let foreign = |n: &str| {
-            let i = NS.iter().position(|x| *x == n).unwrap_or(0);
-            ns[i] != host_ns[i]
-        };
-        if foreign("pid") || foreign("user") || link(&dir(t).join("root")).as_deref() != Some("/") {
+        let ns = ns_of(&base(t))?;
+        let root_link = link(&base(t).join("root")).ok_or(Refusal::Gone { tgid: t })?;
+        if ns[NS_PID] != host_ns[NS_PID] || ns[NS_USER] != host_ns[NS_USER] || root_link != "/" {
             return Err(Refusal::Container { tgid: t });
         }
-        if *tree_ns.get_or_insert(ns.clone()) != ns {
+        if *tree_ns.get_or_insert_with(|| ns.clone()) != ns {
             return Err(Refusal::MixedNamespaces);
         }
     }
+    let tree_ns = tree_ns.ok_or(Refusal::NotOneRoot)?;
     let gone = Refusal::Gone { tgid: root };
-    let mounts = read(&dir(root).join("mountinfo"))
+    let mut mounts = read(&base(root).join("mountinfo"))
         .and_then(|s| crate::mounts::parse(&s).ok())
         .ok_or(gone.clone())?;
     let host_mounts = read(&host.join("mountinfo"))
         .and_then(|s| crate::mounts::parse(&s).ok())
-        .ok_or(Refusal::Unreadable {
-            what: "the host's mount table".into(),
-        })?;
-    let slash = |m: &[crate::mounts::Mount]| {
-        crate::mounts::mount_of(m, "/").map(|m| (m.major, m.minor, m.root.clone()))
-    };
+        .ok_or(unreadable("the host's mount table".into()))?;
+    let slash =
+        |m: &[Mount]| crate::mounts::mount_of(m, "/").map(|m| (m.major, m.minor, m.root.clone()));
     if slash(&mounts).is_none() || slash(&mounts) != slash(&host_mounts) {
         return Err(Refusal::Container { tgid: root });
     }
-    let tree_ns = tree_ns.unwrap_or_default();
-    let mnt = NS.iter().position(|x| *x == "mnt").unwrap_or(0);
-    if tree_ns[mnt] != host_ns[mnt] {
+    if tree_ns[NS_MNT] != host_ns[NS_MNT] {
         return Err(Refusal::SandboxedUnit);
     }
-    let mnt_ns = tree_ns[mnt].as_deref().and_then(ns_ino).ok_or(gone)?;
+    // The socket table is this namespace's; a tree in another can't be checked.
+    if tree_ns[NS_NET] != env.net_ns {
+        return Err(Refusal::ForeignNetNs);
+    }
+    let mnt_ns = ns_ino(&tree_ns[NS_MNT]).ok_or(gone)?;
+    crate::mounts::mark_files(&mut mounts, &base(root).join("root"));
 
-    // What each process holds.
+    // What each process, and each of its threads, holds.
     let ids: BTreeSet<u32> = mounts.iter().map(|m| m.id).collect();
-    let cgroupfs = |id: u32| {
+    let devs: BTreeSet<u64> = mounts
+        .iter()
+        .map(|m| libc::makedev(m.major, m.minor))
+        .collect();
+    let absent = |id: u32| {
         mounts
             .iter()
-            .any(|m| m.id == id && matches!(m.fstype.as_str(), "cgroup" | "cgroup2"))
+            .find(|m| m.id == id && crate::mounts::ABSENT_FS.contains(&m.fstype.as_str()))
+            .map(|m| m.fstype.clone())
     };
     let mut used = BTreeSet::new();
     let mut external: Vec<ExternalEnd> = Vec::new();
@@ -268,12 +360,8 @@ pub fn qualify_in(
     let mut pipes: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
     let mut rss_pages = 0u64;
     for &t in procs.keys() {
-        let d = dir(t);
+        let d = base(t);
         let gone = Refusal::Gone { tgid: t };
-        let status = read(&d.join("status")).ok_or(gone.clone())?;
-        if field(&status, "TracerPid").is_none_or(|v| v != "0") {
-            return Err(Refusal::Traced { tgid: t });
-        }
         let statm = read(&d.join("statm")).ok_or(gone.clone())?;
         rss_pages += statm
             .split(' ')
@@ -281,18 +369,40 @@ pub fn qualify_in(
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or(gone.clone())?;
 
-        // cwd, root and every mapping: by path, on the tree's mounts.
+        // A device, by its stat: the pty is an end, anything else must be
+        // in the box's set.
+        let device = |st: &FileStat, external: &mut Vec<ExternalEnd>| -> Result<bool, Refusal> {
+            if !matches!(st.mode & S_IFMT, S_IFCHR | S_IFBLK) {
+                return Ok(false);
+            }
+            let (major, minor) = (libc::major(st.rdev), libc::minor(st.rdev));
+            if st.mode & S_IFMT == S_IFCHR && (136..=143).contains(&major) {
+                let (Ok(rdev), Ok(dev)) = (u32::try_from(st.rdev), u32::try_from(st.dev)) else {
+                    return Err(Refusal::Device {
+                        tgid: t,
+                        major,
+                        minor,
+                    });
+                };
+                push(external, ExternalEnd::Tty { rdev, dev });
+                return Ok(true);
+            }
+            let mode = u16::try_from(st.mode).ok();
+            if !aegis_common::box_may_open(mode, Some(aegis_common::hold_dev(major, minor))) {
+                return Err(Refusal::Device {
+                    tgid: t,
+                    major,
+                    minor,
+                });
+            }
+            Ok(false)
+        };
+        // A path on the tree's mounts: used, unless the box won't have it.
         let mut on_path = |path: &str| -> Result<(), Refusal> {
             let path = path.strip_suffix(" (deleted)").unwrap_or(path);
-            if path.starts_with("/SYSV") {
-                return Err(Refusal::SysvShm { tgid: t });
-            }
-            if !path.starts_with('/') || path.starts_with("/memfd:") {
-                return Ok(());
-            }
             if let Some(m) = crate::mounts::mount_of(&mounts, path) {
-                if cgroupfs(m.id) {
-                    return Err(Refusal::Cgroupfs { tgid: t });
+                if let Some(fstype) = absent(m.id) {
+                    return Err(Refusal::AbsentFs { tgid: t, fstype });
                 }
                 used.insert(m.id);
             }
@@ -301,92 +411,144 @@ pub fn qualify_in(
         for l in ["cwd", "root"] {
             on_path(&link(&d.join(l)).ok_or(gone.clone())?)?;
         }
+        // Mappings are the process's, shared by its threads.
         for l in read(&d.join("maps")).ok_or(gone.clone())?.lines() {
-            if let Some(path) = l.splitn(6, ' ').nth(5) {
-                on_path(path.trim_start())?;
+            let mut f = l.splitn(6, ' ');
+            let range = f.next().unwrap_or_default();
+            let Some(path) = f.nth(4).map(str::trim_start).filter(|p| p.starts_with('/')) else {
+                continue;
+            };
+            if path.starts_with("/SYSV") {
+                return Err(Refusal::SysvShm { tgid: t });
+            }
+            // map_files names a range without padding; maps pads to 8.
+            let name = range
+                .split_once('-')
+                .and_then(|(a, b)| {
+                    Some((
+                        u64::from_str_radix(a, 16).ok()?,
+                        u64::from_str_radix(b, 16).ok()?,
+                    ))
+                })
+                .map(|(a, b)| format!("{a:x}-{b:x}"))
+                .ok_or(gone.clone())?;
+            let st = (env.stat)(&d.join("map_files").join(&name))
+                .ok_or_else(|| unreadable(format!("mapping {name} of process {t}")))?;
+            device(&st, &mut external)?;
+            let memfd = path.starts_with("/memfd:")
+                && path.ends_with(" (deleted)")
+                && !devs.contains(&st.dev);
+            if !memfd {
+                on_path(path)?;
             }
         }
 
-        // Descriptors, in number order.
-        let mut fds: Vec<u32> = std::fs::read_dir(d.join("fd"))
+        let tids: Vec<u32> = std::fs::read_dir(d.join("task"))
             .map_err(|_| gone.clone())?
-            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-            .collect();
-        fds.sort_unstable();
-        for n in fds {
-            let fd = d.join("fd").join(n.to_string());
-            // Closed since the listing: nothing to dump.
-            let Some(target) = link(&fd) else { continue };
-            let info = read(&d.join("fdinfo").join(n.to_string())).unwrap_or_default();
-            let num = |k: &str| field(&info, k).and_then(|v| v.parse::<u64>().ok());
-            let inode = |pfx: &str| {
-                target
-                    .strip_prefix(pfx)?
-                    .strip_suffix(']')?
-                    .parse::<u64>()
-                    .ok()
+            .map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .collect::<Option<_>>()
+            .ok_or_else(|| unreadable(format!("the threads of process {t}")))?;
+        if tids.is_empty() {
+            return Err(gone);
+        }
+        for tid in tids {
+            let td = if tid == t {
+                d.clone()
+            } else {
+                d.join("task").join(tid.to_string())
             };
-            if target == "anon_inode:[io_uring]" {
-                return Err(Refusal::IoUring { tgid: t });
+            if ns_of(&td)? != tree_ns {
+                return Err(Refusal::MixedNamespaces);
             }
-            if ns_ino(&target).is_some() {
-                return Err(Refusal::NamespaceFd { tgid: t });
+            let status = read(&td.join("status")).ok_or(Refusal::Gone { tgid: t })?;
+            if field(&status, "TracerPid").is_none_or(|v| v != "0") {
+                return Err(Refusal::Traced { tgid: t });
             }
-            if let Some(ino) = inode("socket:[") {
-                sockets.insert(ino);
-                push(&mut external, ExternalEnd::Unix { ino });
-                continue;
-            }
-            if let Some(ino) = inode("pipe:[") {
-                let flags = field(&info, "flags").and_then(|v| u32::from_str_radix(v, 8).ok());
-                pipes
-                    .entry(ino)
-                    .or_default()
-                    .insert(flags.map_or(2, |f| f & 3));
-                push(&mut external, ExternalEnd::Pipe { ino });
-                continue;
-            }
-            if !target.starts_with('/') || target.starts_with("/memfd:") {
-                continue;
-            }
-            let mnt_id = num("mnt_id")
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or(gone.clone())?;
-            let mounted = ids.contains(&mnt_id);
-            if mounted {
-                if cgroupfs(mnt_id) {
-                    return Err(Refusal::Cgroupfs { tgid: t });
+            // Descriptors, in number order. Frozen, so a read that fails
+            // is no race: it refuses.
+            let mut fds: Vec<u32> = std::fs::read_dir(td.join("fd"))
+                .map_err(|_| unreadable(format!("the descriptors of process {t}")))?
+                .map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                .collect::<Option<_>>()
+                .ok_or_else(|| unreadable(format!("the descriptors of process {t}")))?;
+            fds.sort_unstable();
+            for n in fds {
+                let what = || unreadable(format!("descriptor {n} of process {t}"));
+                let fd = td.join("fd").join(n.to_string());
+                let target = link(&fd).ok_or_else(what)?;
+                let info = read(&td.join("fdinfo").join(n.to_string())).ok_or_else(what)?;
+                let num = |k: &str| field(&info, k).and_then(|v| v.parse::<u64>().ok());
+                let inode = |pfx: &str| {
+                    target
+                        .strip_prefix(pfx)?
+                        .strip_suffix(']')?
+                        .parse::<u64>()
+                        .ok()
+                };
+                if target == "anon_inode:[io_uring]" {
+                    return Err(Refusal::IoUring { tgid: t });
                 }
-                used.insert(mnt_id);
-            }
-            let st = (env.stat)(&fd).ok_or(gone.clone())?;
-            if matches!(st.mode & S_IFMT, S_IFCHR | S_IFBLK) {
-                let (major, minor) = (libc::major(st.rdev), libc::minor(st.rdev));
-                if st.mode & S_IFMT == S_IFCHR && (136..=143).contains(&major) {
-                    let (Ok(rdev), Ok(dev)) = (u32::try_from(st.rdev), u32::try_from(st.dev))
-                    else {
-                        return Err(Refusal::Device {
-                            tgid: t,
-                            major,
-                            minor,
-                        });
-                    };
-                    push(&mut external, ExternalEnd::Tty { rdev, dev });
+                if ns_ino(&target).is_some() {
+                    return Err(Refusal::NamespaceFd { tgid: t });
+                }
+                if let Some(ino) = inode("socket:[") {
+                    let proto = (env.sock_proto)(&fd).ok_or_else(what)?;
+                    if proto.starts_with("UNIX") {
+                        if !env.unix_peers.contains_key(&ino) {
+                            return Err(Refusal::UnknownSocket { tgid: t });
+                        }
+                        sockets.insert(ino);
+                        push(&mut external, ExternalEnd::Unix { ino });
+                    }
                     continue;
                 }
-                let mode = u16::try_from(st.mode).ok();
-                if !aegis_common::box_may_open(mode, Some(aegis_common::hold_dev(major, minor))) {
-                    return Err(Refusal::Device {
+                if let Some(ino) = inode("pipe:[") {
+                    let flags = field(&info, "flags")
+                        .and_then(|v| u32::from_str_radix(v, 8).ok())
+                        .ok_or_else(what)?;
+                    pipes.entry(ino).or_default().insert(flags & 3);
+                    push(&mut external, ExternalEnd::Pipe { ino });
+                    continue;
+                }
+                if ANON_OK.contains(&target.as_str()) {
+                    continue;
+                }
+                if !target.starts_with('/') {
+                    return Err(Refusal::UnsupportedFd {
                         tgid: t,
-                        major,
-                        minor,
+                        kind: target,
                     });
                 }
+                let mnt_id = num("mnt_id")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(what)?;
+                let mounted = ids.contains(&mnt_id);
+                if mounted {
+                    if let Some(fstype) = absent(mnt_id) {
+                        return Err(Refusal::AbsentFs { tgid: t, fstype });
+                    }
+                    used.insert(mnt_id);
+                }
+                let st = (env.stat)(&fd).ok_or_else(what)?;
+                if device(&st, &mut external)? {
+                    continue;
+                }
+                // A memfd lives on a hidden mount: deleted, and on no mount
+                // the tree has. criu dumps its contents.
+                let memfd =
+                    target.starts_with("/memfd:") && target.ends_with(" (deleted)") && !mounted;
+                if !mounted && !memfd {
+                    let ino = num("ino").ok_or_else(what)?;
+                    push(&mut external, ExternalEnd::File { mnt_id, ino });
+                }
             }
-            if !mounted {
-                let ino = num("ino").ok_or(gone.clone())?;
-                push(&mut external, ExternalEnd::File { mnt_id, ino });
-            }
+        }
+    }
+    // Nothing above may have been read from a process that went away.
+    for (&t, p) in &procs {
+        let (_, ticks) = stat_fields(&base(t)).ok_or(Refusal::Gone { tgid: t })?;
+        if !start_matches(p, ticks) {
+            return Err(Refusal::Recycled { tgid: t });
         }
     }
     // A pipe is external when the tree holds only one end of it; a unix
@@ -408,6 +570,7 @@ pub fn qualify_in(
         mnt_ns,
         used_mounts: used,
         external,
+        mounts,
     })
 }
 
@@ -465,6 +628,23 @@ mod tests {
                 &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/proc/shell"),
                 &dir,
             );
+            // What /proc has and the capture left out: each process's own
+            // task entry (single-threaded) and its map_files links.
+            for t in TREE {
+                let d = dir.join(t.to_string());
+                std::fs::create_dir_all(d.join("task").join(t.to_string())).unwrap();
+                std::fs::create_dir_all(d.join("map_files")).unwrap();
+                for l in std::fs::read_to_string(d.join("maps")).unwrap().lines() {
+                    let f: Vec<&str> = l.splitn(6, ' ').collect();
+                    if let Some(path) = f
+                        .get(5)
+                        .map(|p| p.trim_start())
+                        .filter(|p| p.starts_with('/'))
+                    {
+                        let _ = symlink(path, d.join("map_files").join(f[0]));
+                    }
+                }
+            }
             Fx(dir)
         }
 
@@ -503,7 +683,9 @@ mod tests {
                 .unwrap()
                 .lines()
                 .map(|l| {
-                    let f: Vec<&str> = l.split(' ').collect();
+                    // The target may hold spaces: the last three fields are fixed.
+                    let mut f: Vec<&str> = l.rsplitn(4, ' ').collect();
+                    f.reverse();
                     let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
                     let (ma, mi) = f[2].split_once(':').unwrap();
                     let rdev = libc::makedev(hex(ma) as u32, hex(mi) as u32);
@@ -523,6 +705,14 @@ mod tests {
                     (a.parse().unwrap(), b.parse().unwrap())
                 })
                 .collect();
+            let protos: BTreeMap<String, String> = std::fs::read_to_string(self.p("sock_proto"))
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let (a, b) = l.split_once(' ').unwrap();
+                    (a.to_string(), b.to_string())
+                })
+                .collect();
             Env {
                 hz: 100,
                 offset_ns: 0,
@@ -536,6 +726,13 @@ mod tests {
                     }))
                 }),
                 unix_peers: peers,
+                net_ns: "net:[4026531840]".into(),
+                cgroup_root: self.p("cgroup"),
+                sock_proto: Box::new(move |p| {
+                    let t = std::fs::read_link(p).ok()?;
+                    let ino = t.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
+                    protos.get(ino).cloned()
+                }),
             }
         }
 
@@ -686,10 +883,22 @@ mod tests {
             43,
             77,
         );
-        assert_eq!(fx.check().unwrap_err(), Refusal::Cgroupfs { tgid: ROOT });
+        assert_eq!(
+            fx.check().unwrap_err(),
+            Refusal::AbsentFs {
+                tgid: ROOT,
+                fstype: "cgroup2".into()
+            }
+        );
         let fx = Fx::new("cgcwd");
         fx.link("371839/cwd", "/sys/fs/cgroup/system.slice");
-        assert_eq!(fx.check().unwrap_err(), Refusal::Cgroupfs { tgid: 371839 });
+        assert_eq!(
+            fx.check().unwrap_err(),
+            Refusal::AbsentFs {
+                tgid: 371839,
+                fstype: "cgroup2".into()
+            }
+        );
 
         let fx = Fx::new("nsfd");
         fx.fd(371837, 5, "net:[4026531840]", "0100000", 4, 4026531840);
@@ -821,5 +1030,228 @@ mod tests {
             .sum();
         assert!(pages > 0);
         assert_eq!(fx.check().unwrap().rss_bytes, pages * 4096);
+    }
+
+    #[test]
+    fn a_unix_socket_missing_from_the_table_is_refused() {
+        let fx = Fx::new("nosock");
+        fx.write("unix_peers", "1599816 1599242\n");
+        assert_eq!(
+            fx.check().unwrap_err(),
+            Refusal::UnknownSocket { tgid: 371835 }
+        );
+        // A socket whose protocol can't be read is refused too.
+        let fx = Fx::new("noproto");
+        fx.write("sock_proto", "");
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Unreadable { .. }
+        ));
+        // A TCP socket isn't looked for in the unix table.
+        let fx = Fx::new("tcp");
+        fx.write("sock_proto", "1599242 TCP\n");
+        fx.write("unix_peers", "");
+        assert!(fx.check().is_ok());
+    }
+
+    #[test]
+    fn a_tree_in_another_network_namespace_is_refused() {
+        let fx = Fx::new("netns");
+        for t in TREE {
+            fx.link(&format!("{t}/ns/net"), "net:[4026532601]");
+        }
+        assert_eq!(fx.check().unwrap_err(), Refusal::ForeignNetNs);
+    }
+
+    #[test]
+    fn a_memfd_name_is_no_way_past_the_checks() {
+        // Not deleted: an ordinary path, on cgroupfs here.
+        let fx = Fx::new("memfd1");
+        fx.fd(371836, 3, "/memfd:x", "0100002", 43, 6);
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::AbsentFs { tgid: 371836, .. }
+        ));
+        // Deleted, but on a mount the tree has: an ordinary path again.
+        fx.fd(371836, 3, "/memfd:x (deleted)", "0100002", 46, 6);
+        assert!(matches!(fx.check().unwrap_err(), Refusal::AbsentFs { .. }));
+        // A real memfd, but a device all the same.
+        let mut st = std::fs::read_to_string(fx.p("fd_stat")).unwrap();
+        st.push_str("/memfd:x (deleted) 2180 1:1 6\n");
+        fx.write("fd_stat", &st);
+        fx.fd(371836, 3, "/memfd:x (deleted)", "0100002", 1, 6);
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Device {
+                major: 1,
+                minor: 1,
+                ..
+            }
+        ));
+        // A real memfd passes and is no external end.
+        fx.fd(371836, 3, "/memfd:y (deleted)", "0100002", 1, 7);
+        assert_eq!(fx.check().unwrap().external.len(), 3);
+    }
+
+    #[test]
+    fn every_thread_is_checked() {
+        let thread = |fx: &Fx| {
+            copy(&fx.p("371836/task/371836"), &fx.p("371836/task/371900"));
+            let t = fx.p("371836/task/371900");
+            copy(&fx.p("371836/ns"), &t.join("ns"));
+            copy(&fx.p("371836/fd"), &t.join("fd"));
+            copy(&fx.p("371836/fdinfo"), &t.join("fdinfo"));
+            std::fs::copy(fx.p("371836/status"), t.join("status")).unwrap();
+        };
+        let fx = Fx::new("thr-ok");
+        thread(&fx);
+        assert!(fx.check().is_ok());
+        let fx = Fx::new("thr-trace");
+        thread(&fx);
+        fx.edit(
+            "371836/task/371900/status",
+            "TracerPid:\t0",
+            "TracerPid:\t77",
+        );
+        assert_eq!(fx.check().unwrap_err(), Refusal::Traced { tgid: 371836 });
+        let fx = Fx::new("thr-ns");
+        thread(&fx);
+        fx.link("371836/task/371900/ns/net", "net:[4026532602]");
+        assert_eq!(fx.check().unwrap_err(), Refusal::MixedNamespaces);
+        let fx = Fx::new("thr-fd");
+        thread(&fx);
+        // unshare(CLONE_FILES): this thread's table differs from the process's.
+        fx.fd(371836, 0, "/dev/null", "0", 38, 1);
+        fx.link("371836/task/371900/fd/9", "anon_inode:[io_uring]");
+        fx.write(
+            "371836/task/371900/fdinfo/9",
+            "pos:\t0\nflags:\t02\nmnt_id:\t15\nino:\t1\n",
+        );
+        assert_eq!(fx.check().unwrap_err(), Refusal::IoUring { tgid: 371836 });
+    }
+
+    #[test]
+    fn a_scope_member_missing_from_the_job_is_refused() {
+        let fx = Fx::new("unlisted");
+        let p = "cgroup/system.slice/fixture-q.scope/cgroup.procs";
+        let mut s = std::fs::read_to_string(fx.p(p)).unwrap();
+        s.push_str("371999\n");
+        fx.write(p, &s);
+        assert_eq!(fx.check().unwrap_err(), Refusal::Unlisted { tgid: 371999 });
+        std::fs::remove_file(fx.p(p)).unwrap();
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Unreadable { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_fd_or_fdinfo_is_refused() {
+        let fx = Fx::new("nofdinfo");
+        std::fs::remove_file(fx.p("371838/fdinfo/1")).unwrap();
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Unreadable { .. }
+        ));
+        let fx = Fx::new("nofdlink");
+        std::fs::remove_file(fx.p("371838/fd/2")).unwrap();
+        fx.write("371838/fd/2", "not a link");
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Unreadable { .. }
+        ));
+    }
+
+    #[test]
+    fn only_known_anonymous_fds_pass() {
+        let fx = Fx::new("anon");
+        for ok in [
+            "anon_inode:[eventfd]",
+            "anon_inode:[eventpoll]",
+            "anon_inode:[timerfd]",
+            "anon_inode:[signalfd]",
+            "anon_inode:inotify",
+        ] {
+            fx.fd(371836, 5, ok, "02", 15, 1);
+            assert!(fx.check().is_ok(), "{ok}");
+        }
+        for bad in [
+            "anon_inode:[pidfd]",
+            "anon_inode:bpf-map",
+            "anon_inode:[perf_event]",
+            "anon_inode:[userfaultfd]",
+            "anon_inode:[fanotify]",
+            "anon_inode:[vfio-device]",
+            "weird:[1]",
+        ] {
+            fx.fd(371836, 5, bad, "02", 15, 1);
+            assert!(
+                matches!(
+                    fx.check().unwrap_err(),
+                    Refusal::UnsupportedFd { tgid: 371836, .. }
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_namespace_link_is_refused_even_if_the_host_lacks_it_too() {
+        let fx = Fx::new("nons");
+        std::fs::remove_file(fx.p("1/ns/time")).unwrap();
+        for t in TREE {
+            std::fs::remove_file(fx.p(&format!("{t}/ns/time"))).unwrap();
+        }
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Unreadable { .. }
+        ));
+    }
+
+    #[test]
+    fn an_fd_or_mapping_on_an_absent_filesystem_is_refused() {
+        for (id, fs) in [
+            (46, "bpf"),
+            (31, "tracefs"),
+            (42, "securityfs"),
+            (30, "debugfs"),
+            (47, "configfs"),
+            (45, "efivarfs"),
+        ] {
+            let fx = Fx::new(&format!("absent-{fs}"));
+            fx.fd(371837, 6, "/sys/x", "0", id, 3);
+            assert_eq!(
+                fx.check().unwrap_err(),
+                Refusal::AbsentFs {
+                    tgid: 371837,
+                    fstype: fs.into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_mapped_device_is_refused() {
+        let fx = Fx::new("mapdev");
+        let mut st = std::fs::read_to_string(fx.p("fd_stat")).unwrap();
+        st.push_str("/dev/mem 2180 1:1 6\n");
+        fx.write("fd_stat", &st);
+        let maps = std::fs::read_to_string(fx.p("371835/maps")).unwrap();
+        fx.write("371835/maps", &format!("{maps}ffff9c000000-ffff9c010000 rw-s 00000000 00:06 9                          /dev/mem\n"));
+        fx.link("371835/map_files/ffff9c000000-ffff9c010000", "/dev/mem");
+        assert_eq!(
+            fx.check().unwrap_err(),
+            Refusal::Device {
+                tgid: 371835,
+                major: 1,
+                minor: 1
+            }
+        );
+        // A mapping whose file can't be looked at is refused too.
+        std::fs::remove_file(fx.p("371835/map_files/ffff9c000000-ffff9c010000")).unwrap();
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Unreadable { .. }
+        ));
     }
 }

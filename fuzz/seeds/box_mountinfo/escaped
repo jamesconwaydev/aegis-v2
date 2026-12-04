@@ -1,0 +1,2 @@
+1 0 0:70 / /merged rw,relatime shared:1 - overlay overlay lowerdir=/a\054ro\054b,upperdir=/u
+2 1 252:3 / /srv rw,relatime - xfs /dev/vda3 ro

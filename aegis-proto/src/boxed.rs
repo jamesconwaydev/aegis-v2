@@ -55,8 +55,51 @@ pub fn read_capped<T: DeserializeOwned>(dir_fd: BorrowedFd, name: &str) -> Resul
     serde_json::from_slice(&buf).map_err(|e| format!("{name}: {e}"))
 }
 
+/// `box/result.json`, read and checked.
+pub fn read_result(dir_fd: BorrowedFd, name: &str) -> Result<BoxResult, String> {
+    let mut r: BoxResult = read_capped(dir_fd, name)?;
+    r.error = r.error.as_deref().map(cut_error);
+    r.check().map_err(|e| format!("{name}: {e}"))?;
+    Ok(r)
+}
+
+/// `box/job.json`, read and checked.
+pub fn read_job(dir_fd: BorrowedFd, name: &str) -> Result<Job, String> {
+    let j: Job = read_capped(dir_fd, name)?;
+    j.check().map_err(|e| format!("{name}: {e}"))?;
+    Ok(j)
+}
+
+/// An incident id as aegisd makes it: `AEG-`, then ASCII letters,
+/// digits and dashes.
+fn is_incident(s: &str) -> bool {
+    s.len() <= 64
+        && s.strip_prefix("AEG-").is_some_and(|r| {
+            !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+impl Job {
+    /// What the shape can't say: the incident is an id, and the scope is
+    /// that incident's `-q` scope.
+    pub fn check(&self) -> Result<(), String> {
+        if !is_incident(&self.incident) {
+            return Err("incident isn't an incident id".into());
+        }
+        if self.scope != format!("aegis-incident-{}-q.scope", self.incident) {
+            return Err("scope isn't the incident's".into());
+        }
+        Ok(())
+    }
+}
+
 /// `s` cut to at most `MAX_ERROR` bytes, on a character boundary.
+/// Control characters, newlines included, become spaces: one line.
 pub fn cut_error(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let mut end = s.len().min(MAX_ERROR);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -139,6 +182,18 @@ pub struct BoxResult {
 }
 
 impl BoxResult {
+    /// What the shape can't say: a success names a live box, a failure
+    /// names its stage and why.
+    pub fn check(&self) -> Result<(), String> {
+        if self.ok && (self.init_pid == 0 || self.init_start_time_ns == 0 || self.cgroup_id == 0) {
+            return Err("a success without the box's init or scope".into());
+        }
+        if !self.ok && (self.stage.is_none() || self.error.is_none()) {
+            return Err("a failure without its stage or error".into());
+        }
+        Ok(())
+    }
+
     /// A failure at `stage`, its text cut to `MAX_ERROR`.
     pub fn failure(stage: Stage, error: &str) -> Self {
         Self {
@@ -272,8 +327,12 @@ mod tests {
         let p = |n: &str| d.0.join(n);
         std::fs::create_dir_all(&d.0).unwrap();
         std::fs::write(p("good"), RESULT).unwrap();
-        let mut big = RESULT.trim_end_matches('}').to_string();
-        big.push_str(&format!(r#","pad":"{}"}}"#, "x".repeat(65 * 1024)));
+        // Every field known: only its size is wrong.
+        let big = RESULT.replace(
+            r#""error":null"#,
+            &format!(r#""error":"{}""#, "x".repeat(65 * 1024)),
+        );
+        assert!(serde_json::from_str::<BoxResult>(&big).is_ok());
         std::fs::write(p("big"), big).unwrap();
         std::os::unix::fs::symlink("good", p("link")).unwrap();
         std::fs::create_dir(p("dir")).unwrap();
@@ -306,5 +365,109 @@ mod tests {
             .error
             .unwrap();
         assert!(e.len() <= MAX_ERROR && e.len() == 512, "{}", e.len());
+    }
+
+    fn in_dir(files: &[(&str, &str)]) -> (Dir, File) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d =
+            Dir(std::env::temp_dir().join(format!("aegis-proto-chk-{}-{n}", std::process::id())));
+        std::fs::create_dir_all(&d.0).unwrap();
+        for (name, body) in files {
+            std::fs::write(d.0.join(name), body).unwrap();
+        }
+        let f = File::open(&d.0).unwrap();
+        (d, f)
+    }
+
+    #[test]
+    fn a_result_is_checked_after_it_parses() {
+        let fail = r#"{"ok":false,"stage":"dump","error":"criu exited 1","init_pid":0,"init_start_time_ns":0,"cgroup_id":0,"root_exe_sha256":null,"ms":{}}"#;
+        let cases = [
+            ("good", RESULT.to_string(), true),
+            ("fail", fail.to_string(), true),
+            (
+                "no_pid",
+                RESULT.replace(r#""init_pid":5001"#, r#""init_pid":0"#),
+                false,
+            ),
+            (
+                "no_start",
+                RESULT.replace(
+                    r#""init_start_time_ns":12000000"#,
+                    r#""init_start_time_ns":0"#,
+                ),
+                false,
+            ),
+            (
+                "no_cg",
+                RESULT.replace(r#""cgroup_id":8812"#, r#""cgroup_id":0"#),
+                false,
+            ),
+            (
+                "no_stage",
+                fail.replace(r#""stage":"dump""#, r#""stage":null"#),
+                false,
+            ),
+            (
+                "no_error",
+                fail.replace(r#""error":"criu exited 1""#, r#""error":null"#),
+                false,
+            ),
+        ];
+        let files: Vec<(&str, &str)> = cases.iter().map(|(n, b, _)| (*n, b.as_str())).collect();
+        let (_d, dir) = in_dir(&files);
+        for (n, _, ok) in &cases {
+            assert_eq!(read_result(dir.as_fd(), n).is_ok(), *ok, "{n}");
+        }
+        // The error comes back as one printable line, cut, however it was written.
+        let hostile = fail.replace(
+            "criu exited 1",
+            &format!(r"a\nb\u001b[31mc\t{}", "é".repeat(400)),
+        );
+        let (_d, dir) = in_dir(&[("r", &hostile)]);
+        let e = read_result(dir.as_fd(), "r").unwrap().error.unwrap();
+        assert!(e.starts_with("a b [31mc "), "{e:?}");
+        assert!(
+            e.len() <= MAX_ERROR && !e.chars().any(char::is_control),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_job_is_checked_after_it_parses() {
+        let cases = [
+            ("good", JOB.to_string(), true),
+            (
+                "slash",
+                JOB.replace(
+                    "AEG-20261203-101500-0123456789abcdef\",\"root",
+                    "AEG-../x\",\"root",
+                ),
+                false,
+            ),
+            (
+                "empty",
+                JOB.replace(
+                    "\"incident\":\"AEG-20261203-101500-0123456789abcdef\"",
+                    "\"incident\":\"\"",
+                ),
+                false,
+            ),
+            ("scope", JOB.replace("-q.scope", "-x.scope"), false),
+            (
+                "other",
+                JOB.replace(
+                    "aegis-incident-AEG-20261203-101500-0123456789abcdef-q",
+                    "aegis-incident-AEG-20261203-101500-0123456789abcdee-q",
+                ),
+                false,
+            ),
+        ];
+        let files: Vec<(&str, &str)> = cases.iter().map(|(n, b, _)| (*n, b.as_str())).collect();
+        let (_d, dir) = in_dir(&files);
+        for (n, _, ok) in &cases {
+            assert_eq!(read_job(dir.as_fd(), n).is_ok(), *ok, "{n}");
+        }
     }
 }

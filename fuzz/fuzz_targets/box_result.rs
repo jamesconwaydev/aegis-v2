@@ -13,11 +13,16 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(serde_json::from_slice::<BoxResult>(&back).unwrap(), r);
         if let Some(e) = &r.error {
             let c = cut_error(e);
-            assert!(c.len() <= MAX_ERROR && e.starts_with(&c));
+            assert!(c.len() <= MAX_ERROR && !c.chars().any(char::is_control));
+            assert_eq!(cut_error(&c), c);
         }
+        let _ = r.check();
     }
     if let Ok(j) = serde_json::from_slice::<Job>(data) {
         let back = serde_json::to_vec(&j).unwrap();
         assert_eq!(serde_json::from_slice::<Job>(&back).unwrap(), j);
+        if j.check().is_ok() {
+            assert!(j.incident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        }
     }
 });

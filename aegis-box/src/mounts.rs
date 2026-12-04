@@ -44,16 +44,18 @@ pub struct Mount {
     pub options: String,
     pub fstype: String,
     pub source: String,
-    /// Superblock options.
+    /// Superblock options, as the kernel wrote them (not decoded).
     pub super_options: String,
     /// The mount point is a file, not a directory (`mark_files`).
     pub file: bool,
 }
 
 impl Mount {
+    /// Read-only as mounted here. A read-only superblock under a
+    /// writable mount doesn't count: remounting the mount read-write is
+    /// all it takes, so it is treated as writable.
     pub fn read_only(&self) -> bool {
-        let ro = |o: &str| o.split(',').any(|x| x == "ro");
-        ro(&self.options) || ro(&self.super_options)
+        self.options.split(',').any(|x| x == "ro")
     }
 
     pub fn dev(&self) -> String {
@@ -104,7 +106,8 @@ fn parse_line(l: &str) -> Option<Mount> {
         options: f[5].into(),
         fstype: unescape(fstype),
         source: unescape(source),
-        super_options: unescape(super_options),
+        // Raw: decoding first would let a path in an option read as "ro".
+        super_options: super_options.to_string(),
         file: false,
     })
 }
@@ -156,7 +159,8 @@ pub fn mount_of<'a>(mounts: &'a [Mount], path: &str) -> Option<&'a Mount> {
 pub fn mark_files(mounts: &mut [Mount], root: &Path) {
     for m in mounts {
         let p = root.join(m.mount_point.trim_start_matches('/'));
-        m.file = std::fs::metadata(p).is_ok_and(|d| !d.is_dir());
+        // One that can't be looked at counts as a file: it gets no overlay.
+        m.file = std::fs::metadata(p).map_or(true, |d| !d.is_dir());
     }
 }
 
@@ -358,24 +362,90 @@ mod tests {
         }
     }
 
+    /// The per-mount options of each line, split from the raw text: an
+    /// oracle that shares no code with `parse` or `Mount`.
+    fn raw_mount_ro(text: &str) -> Vec<bool> {
+        text.lines()
+            .map(|l| l.split(' ').nth(5).unwrap().split(',').any(|o| o == "ro"))
+            .collect()
+    }
+
     #[test]
     fn the_plan_never_keeps_a_writable_host_filesystem() {
-        for f in ["host", "sandboxed-unit", "podman"] {
-            for (m, w) in plan(&fixture(f), &BTreeSet::new()).unwrap() {
-                if w == Planned::Keep {
-                    assert!(
-                        m.read_only() || FRESH_FS.contains(&m.fstype.as_str()),
-                        "{f}: {m:?}"
-                    );
+        let extra = line(1, "0:70", "/", "/merged", "rw,relatime", r"overlay")
+            .replace("src rw", r"overlay lowerdir=/a\054ro\054b,upperdir=/u")
+            + &line(2, "252:3", "/", "/srv/ro-sb", "rw,relatime", "xfs")
+                .replace("src rw", "/dev/vda3 ro")
+            + &line(3, "0:71", "/", "/opt/ro-sb", "rw", "squashfs")
+                .replace("src rw", "/dev/loop1 ro");
+        let mut texts: Vec<String> = ["host", "sandboxed-unit", "podman"]
+            .iter()
+            .map(|f| {
+                let p = format!(
+                    "{}/tests/fixtures/mountinfo/{f}",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                std::fs::read_to_string(p).unwrap()
+            })
+            .collect();
+        texts.push(extra);
+        for t in &texts {
+            let ro = raw_mount_ro(t);
+            for (i, (m, w)) in plan(&parse(t).unwrap(), &BTreeSet::new())
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                if *w == Planned::Keep {
+                    assert!(ro[i], "kept a mount that is writable per mount: {m:?}");
                 }
                 if let Planned::Overlay { .. } = w {
                     assert!(
-                        !m.file && OVERLAY_FS.contains(&m.fstype.as_str()),
-                        "{f}: {m:?}"
+                        !ro[i] && !m.file && OVERLAY_FS.contains(&m.fstype.as_str()),
+                        "{m:?}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn super_options_are_not_decoded_before_they_are_split() {
+        // An overlay whose lowerdir holds "\054ro\054" isn't read-only.
+        let t = line(1, "0:70", "/", "/merged", "rw,relatime", "overlay")
+            .replace("src rw", r"overlay lowerdir=/a\054ro\054b,upperdir=/u");
+        let m = parse(&t).unwrap();
+        assert_eq!(m[0].super_options, r"lowerdir=/a\054ro\054b,upperdir=/u");
+        assert!(!m[0].read_only());
+        assert_eq!(plan(&m, &BTreeSet::new()).unwrap()[0].1, Planned::Dropped);
+    }
+
+    #[test]
+    fn a_read_only_superblock_under_a_writable_mount_is_not_kept() {
+        let t = line(1, "252:3", "/", "/srv", "rw,relatime", "xfs")
+            .replace("src rw", "/dev/vda3 ro")
+            + &line(2, "0:71", "/", "/opt", "rw", "squashfs").replace("src rw", "/dev/loop1 ro");
+        let p = plan(&parse(&t).unwrap(), &BTreeSet::new()).unwrap();
+        assert_eq!(p[0].1, Planned::Overlay { n: 0 });
+        assert_eq!(p[1].1, Planned::Dropped);
+        assert!(plan(&parse(&t).unwrap(), &BTreeSet::from([2])).is_err());
+    }
+
+    #[test]
+    fn mark_files_finds_a_file_mount_point_under_the_root() {
+        let d = std::env::temp_dir().join(format!("aegis-box-mf-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("etc/dir")).unwrap();
+        std::fs::write(d.join("etc/resolv.conf"), "").unwrap();
+        let t = line(1, "0:29", "/r", "/etc/resolv.conf", "rw", "tmpfs")
+            + &line(2, "0:29", "/d", "/etc/dir", "rw", "tmpfs")
+            + &line(3, "0:29", "/g", "/gone", "rw", "tmpfs");
+        let mut m = parse(&t).unwrap();
+        mark_files(&mut m, &d);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(
+            m.iter().map(|m| m.file).collect::<Vec<_>>(),
+            [true, false, true]
+        );
     }
 
     #[test]
