@@ -52,6 +52,8 @@ pub struct EbpfHandle {
     /// Taken by the enforcer at startup.
     pub holds: Holds,
     /// Taken by the enforcer at startup.
+    pub boxes: Boxes,
+    /// Taken by the enforcer at startup.
     pub guard: Option<EgressGuard>,
 }
 
@@ -451,6 +453,107 @@ impl Holds {
     }
 }
 
+/// The `-b` scopes the kernel's box hooks contain, by cgroup id, and
+/// `BOXES[0]`, how many there are, which every box hook reads first.
+/// The count is kept true by recounting the map after each change, so
+/// it is never 0 while a scope is armed.
+#[derive(Default)]
+pub struct Boxes {
+    map: Option<HashMap<MapData, u64, u32>>,
+    count: Option<Array<MapData, u32>>,
+    /// Stand in for the maps when there are none (tests).
+    mem: std::collections::BTreeSet<u64>,
+    mem_count: u32,
+    /// Makes the double's insert fail.
+    #[cfg(test)]
+    fail_insert: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // tests; the migration later
+impl Boxes {
+    /// Raises the count, puts a `-b` scope's cgroup id in `BOXED`, then
+    /// counts again. The count goes first so that no failure leaves a
+    /// scope armed while the count is 0; one may leave it high, which
+    /// costs a map lookup. Arming one that is armed changes nothing.
+    /// Whatever runs in the scope is boxed from then on, `setns()` into
+    /// its namespaces included, so a caller joins every namespace first.
+    pub fn arm(&mut self, cgroup_id: u64) -> Result<()> {
+        anyhow::ensure!(cgroup_id != 0, "arming a box: no cgroup id");
+        let n = u32::try_from(self.ids()?.len() + 1)?;
+        self.set_count(n)?;
+        match &mut self.map {
+            Some(m) => m
+                .insert(&cgroup_id, &0, 0)
+                .with_context(|| format!("arming the box {cgroup_id}"))?,
+            None => {
+                #[cfg(test)]
+                anyhow::ensure!(!self.fail_insert, "arming the box {cgroup_id}: test");
+                self.mem.insert(cgroup_id);
+            }
+        }
+        self.recount()
+    }
+
+    /// Takes a scope out of `BOXED`, then counts again. Quiet if it was
+    /// never armed.
+    pub fn disarm(&mut self, cgroup_id: u64) -> Result<()> {
+        match &mut self.map {
+            Some(m) => match m.remove(&cgroup_id) {
+                Err(MapError::SyscallError(e))
+                    if e.io_error.kind() == std::io::ErrorKind::NotFound => {}
+                r => r.with_context(|| format!("disarming the box {cgroup_id}"))?,
+            },
+            None => {
+                self.mem.remove(&cgroup_id);
+            }
+        }
+        self.recount()
+    }
+
+    /// The armed scopes' cgroup ids, in order; ids that can't be read
+    /// are left out.
+    pub fn armed(&self) -> Vec<u64> {
+        self.ids().unwrap_or_default()
+    }
+
+    fn ids(&self) -> Result<Vec<u64>> {
+        match &self.map {
+            Some(m) => {
+                let mut ids = m
+                    .keys()
+                    .collect::<Result<Vec<_>, _>>()
+                    .context("reading BOXED")?;
+                ids.sort_unstable();
+                Ok(ids)
+            }
+            None => Ok(self.mem.iter().copied().collect()),
+        }
+    }
+
+    /// Sets `BOXES[0]` to the number of entries. A map that can't be read
+    /// leaves the count as it was, never lower.
+    fn recount(&mut self) -> Result<()> {
+        let n = u32::try_from(self.ids()?.len())?;
+        self.set_count(n)
+    }
+
+    fn set_count(&mut self, n: u32) -> Result<()> {
+        match &mut self.count {
+            Some(c) => c.set(0, &n, 0).context("writing BOXES")?,
+            None => self.mem_count = n,
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> u32 {
+        match &self.count {
+            Some(c) => c.get(&0, 0).unwrap_or(0),
+            None => self.mem_count,
+        }
+    }
+}
+
 impl EbpfHandle {
     /// Events the probes couldn't fit in the ring buffer, since load.
     pub fn dropped_events(&self) -> u64 {
@@ -511,7 +614,55 @@ fn kernel_offsets(btf: &btf::Btf) -> Result<KernelOffsets> {
         task_ptrace: btf.offset("task_struct", "ptrace")?,
         task_parent: btf.offset("task_struct", "parent")?,
         sk_type: btf.offset("sock", "sk_type")?,
+        task_cred: btf.offset("task_struct", "cred")?,
+        task_real_cred: btf.offset("task_struct", "real_cred")?,
+        task_cgroups: btf.offset("task_struct", "cgroups")?,
+        css_set_dfl_cgrp: btf.offset("css_set", "dfl_cgrp")?,
+        cgroup_level: btf.offset("cgroup", "level")?,
+        cgroup_ancestors: btf.offset("cgroup", "ancestors")?,
+        box_read_ids: box_load_ids(|n| btf.enum_value(n), "READING"),
+        box_load_ids: box_load_ids(|n| btf.enum_value(n), "LOADING"),
+        #[cfg(target_arch = "x86_64")]
+        pt_regs_syscall: btf.offset("pt_regs", "orig_ax")?,
+        #[cfg(target_arch = "aarch64")]
+        pt_regs_syscall: btf.offset("pt_regs", "syscallno")?,
+        handle_syscalls: HANDLE_SYSCALLS,
     })
+}
+
+/// `name_to_handle_at` and `open_by_handle_at`, natively and from an
+/// ia32 process, whose number `orig_ax` holds as it came (the native
+/// table has nothing at 341 or 342). The el10 kernel has no x32 ABI.
+#[cfg(target_arch = "x86_64")]
+const HANDLE_SYSCALLS: [u32; 4] = [303, 304, 341, 342];
+/// The el10 aarch64 kernel is built without CONFIG_COMPAT, so there are
+/// no arm32 numbers to match; the native pair fills the four slots.
+#[cfg(target_arch = "aarch64")]
+const HANDLE_SYSCALLS: [u32; 4] = [264, 265, 264, 265];
+
+/// The `<prefix>_*` enum values a box may not read or load: modules and
+/// kexec images, as `aegis_common::box_refuses_load` slots. One that
+/// every kernel has and this one's BTF lacks makes its slot match every
+/// id, so the box refuses all of them; the compressed-module value only
+/// RHEL carries is left out where it is missing.
+fn box_load_ids(value: impl Fn(&str) -> Option<u32>, prefix: &str) -> [u32; 4] {
+    use aegis_common::{LOAD_ID_ANY, LOAD_ID_NONE};
+    let id = |what: &str, missing: u32| {
+        value(&format!("{prefix}_{what}")).unwrap_or_else(|| {
+            if missing == LOAD_ID_ANY {
+                eprintln!(
+                    "aegisd: {prefix}_{what} not in kernel BTF; a box may read and load nothing"
+                );
+            }
+            missing
+        })
+    };
+    [
+        id("MODULE", LOAD_ID_ANY),
+        id("KEXEC_IMAGE", LOAD_ID_ANY),
+        id("KEXEC_INITRAMFS", LOAD_ID_ANY),
+        id("MODULE_COMPRESSED", LOAD_ID_NONE),
+    ]
 }
 
 /// The initial network namespace's inode number, from pid 1's. An open
@@ -589,6 +740,30 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
         ("aegis_hold_kill", "task_kill"),
         ("aegis_hold_socket", "socket_create"),
         ("aegis_hold_open", "file_open"),
+        // The box. Each refuses a task in an armed `-b` scope.
+        ("aegis_box_capable", "capable"),
+        ("aegis_box_mount", "sb_mount"),
+        ("aegis_box_move_mount", "move_mount"),
+        ("aegis_box_umount", "sb_umount"),
+        ("aegis_box_remount", "sb_remount"),
+        ("aegis_box_pivot", "sb_pivotroot"),
+        ("aegis_box_bpf", "bpf"),
+        ("aegis_box_modreq", "kernel_module_request"),
+        ("aegis_box_modread", "kernel_read_file"),
+        ("aegis_box_modload", "kernel_load_data"),
+        ("aegis_box_userns", "userns_create"),
+        ("aegis_box_socket", "socket_create"),
+        ("aegis_box_unix_connect", "unix_stream_connect"),
+        ("aegis_box_unix_send", "unix_may_send"),
+        ("aegis_box_open", "file_open"),
+        ("aegis_box_mknod", "inode_mknod"),
+        ("aegis_box_ptrace", "ptrace_access_check"),
+        ("aegis_box_kill", "task_kill"),
+        ("aegis_box_fork", "task_alloc"),
+        ("aegis_box_key_alloc", "key_alloc"),
+        ("aegis_box_key_perm", "key_permission"),
+        ("aegis_box_uring_creds", "uring_override_creds"),
+        ("aegis_box_uring_sqpoll", "uring_sqpoll"),
     ] {
         let p: &mut Lsm = prog(&mut ebpf, name)?;
         p.load(hook, &kernel_btf)
@@ -641,6 +816,15 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
         refreshes: 0,
     };
     holds.refresh_devs();
+    let boxes = Boxes {
+        map: Some(HashMap::try_from(
+            ebpf.take_map("BOXED").context("no BOXED map")?,
+        )?),
+        count: Some(Array::try_from(
+            ebpf.take_map("BOXES").context("no BOXES map")?,
+        )?),
+        ..Default::default()
+    };
     let ports = Array::try_from(ebpf.take_map("GUARD_PORTS").context("no GUARD_PORTS map")?)?;
     let dropped = PerCpuArray::try_from(ebpf.take_map("DROPPED").context("no DROPPED map")?)?;
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("no EVENTS map")?)?;
@@ -696,6 +880,7 @@ pub fn start(cfg: &Config) -> Result<(EbpfHandle, mpsc::Receiver<Event>)> {
             probes,
             hold_dev_errors,
             holds,
+            boxes,
             guard: Some(guard),
         },
         rx,
@@ -715,6 +900,84 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm_and_disarm_keep_the_count_true() {
+        let mut b = Boxes::default();
+        b.arm(7).unwrap();
+        b.arm(9).unwrap();
+        // Arming twice counts once.
+        b.arm(9).unwrap();
+        assert_eq!(b.count(), 2);
+        b.disarm(7).unwrap();
+        b.disarm(7).unwrap();
+        assert_eq!(b.armed(), vec![9]);
+        assert_eq!(b.count(), 1);
+        b.disarm(9).unwrap();
+        assert_eq!(b.armed(), Vec::<u64>::new());
+        assert_eq!(b.count(), 0);
+        assert!(b.arm(0).is_err());
+        assert_eq!(b.count(), 0);
+    }
+
+    #[test]
+    fn the_handle_syscalls_are_this_arch_s() {
+        assert_eq!(
+            HANDLE_SYSCALLS[..2],
+            [
+                libc::SYS_name_to_handle_at as u32,
+                libc::SYS_open_by_handle_at as u32
+            ]
+        );
+        // asm/unistd_32.h; native x86_64 numbers stop at 335 below 424.
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(HANDLE_SYSCALLS[2..], [341, 342]);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(HANDLE_SYSCALLS[2..], HANDLE_SYSCALLS[..2]);
+    }
+
+    #[test]
+    fn a_failed_arm_never_leaves_the_count_below_the_boxes() {
+        let mut b = Boxes::default();
+        b.arm(7).unwrap();
+        b.fail_insert = true;
+        assert!(b.arm(9).is_err());
+        assert_eq!(b.armed(), vec![7]);
+        // Raised before the insert, and left high: never 0 with one armed.
+        assert_eq!(b.count(), 2);
+        b.fail_insert = false;
+        b.arm(9).unwrap();
+        assert_eq!(b.count(), 2);
+        b.disarm(7).unwrap();
+        b.disarm(9).unwrap();
+        b.fail_insert = true;
+        assert!(b.arm(5).is_err());
+        assert_eq!(b.count(), 1);
+    }
+
+    #[test]
+    fn load_ids_come_from_btf_and_refuse_everything_when_one_is_missing() {
+        use aegis_common::{LOAD_ID_ANY, LOAD_ID_NONE};
+        let el10 = |n: &str| match n {
+            "READING_MODULE" => Some(2),
+            "READING_KEXEC_IMAGE" => Some(3),
+            "READING_KEXEC_INITRAMFS" => Some(4),
+            "READING_MODULE_COMPRESSED" => Some(7),
+            _ => None,
+        };
+        assert_eq!(box_load_ids(el10, "READING"), [2, 3, 4, 7]);
+        // Upstream 6.12: no compressed-module value.
+        let upstream = |n: &str| el10(n).filter(|_| n != "READING_MODULE_COMPRESSED");
+        assert_eq!(box_load_ids(upstream, "READING"), [2, 3, 4, LOAD_ID_NONE]);
+        // A kernel that renumbered: whatever BTF says.
+        let moved = |n: &str| el10(n).map(|v| v + 10);
+        assert_eq!(box_load_ids(moved, "READING"), [12, 13, 14, 17]);
+        let no_kexec = |n: &str| el10(n).filter(|_| !n.contains("KEXEC_IMAGE"));
+        let ids = box_load_ids(no_kexec, "READING");
+        assert_eq!(ids[1], LOAD_ID_ANY);
+        assert!(aegis_common::box_refuses_load(0, &ids));
+        assert_eq!(box_load_ids(el10, "LOADING")[0], LOAD_ID_ANY);
+    }
 
     #[test]
     fn a_refresh_never_drops_an_entry_that_stays() {

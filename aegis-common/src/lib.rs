@@ -157,6 +157,30 @@ pub struct KernelOffsets {
     pub task_parent: u32,
     /// `sock.sk_type`.
     pub sk_type: u32,
+    /// `task_struct.cred`: the credentials the task acts with, which
+    /// the kernel overrides for a while on some paths (overlayfs).
+    pub task_cred: u32,
+    /// `task_struct.real_cred`: the task's own credentials.
+    pub task_real_cred: u32,
+    /// `task_struct.cgroups`, a `struct css_set *`.
+    pub task_cgroups: u32,
+    /// `css_set.dfl_cgrp`: the task's cgroup v2 cgroup.
+    pub css_set_dfl_cgrp: u32,
+    /// `cgroup.level`: the root is 0.
+    pub cgroup_level: u32,
+    /// `cgroup.ancestors`: one `struct cgroup *` per level, itself last.
+    pub cgroup_ancestors: u32,
+    /// Not offsets: the `kernel_read_file_id` values a box may not read
+    /// (`box_refuses_load`), from BTF.
+    pub box_read_ids: [u32; 4],
+    /// The same for `kernel_load_data_id`.
+    pub box_load_ids: [u32; 4],
+    /// `pt_regs.orig_ax` on x86_64, `pt_regs.syscallno` on aarch64: the
+    /// syscall the task is in.
+    pub pt_regs_syscall: u32,
+    /// Not offsets: `name_to_handle_at` and `open_by_handle_at` on this
+    /// arch, native and compat (`box_denies_cap_in`).
+    pub handle_syscalls: [u32; 4],
 }
 
 const S_IFMT: u16 = 0o170000;
@@ -250,6 +274,122 @@ pub fn hold_may_open(mode: Option<u16>, rdev: Option<u32>, devs: &[u32]) -> bool
     !devs.iter().any(|&d| {
         d != 0 && d >> 20 == major && (d & ANY_MINOR == ANY_MINOR || d & ANY_MINOR == minor)
     })
+}
+
+/// The depth of an incident's `-b` scope in the cgroup tree
+/// (`aegis.slice/aegis-quarantine.slice/<scope>`). A task is boxed if
+/// its ancestor at this level is in `BOXED`, so a sub-cgroup made inside
+/// the box changes nothing.
+pub const BOX_LEVEL: i32 = 3;
+
+/// The capabilities a boxed task never has, whatever its credentials
+/// say: SYS_ADMIN, SYS_MODULE, SYS_RAWIO, SYS_BOOT, SYS_TIME, SYS_PACCT,
+/// SYS_TTY_CONFIG, NET_ADMIN, MKNOD, SYSLOG, AUDIT_CONTROL, MAC_ADMIN,
+/// MAC_OVERRIDE, BPF, PERFMON, CHECKPOINT_RESTORE, WAKE_ALARM and
+/// SYS_NICE (real-time scheduling could starve the host's CPUs). One
+/// check on `capable` instead of a hook for each thing root could do to
+/// the host with them (the clock, I/O ports, swap, the kernel log, the
+/// box's own network). DAC_READ_SEARCH is refused only in the handle
+/// syscalls (`box_denies_cap_in`).
+pub const BOX_DENIED_CAPS: [u8; 18] = [
+    21, 16, 17, 22, 25, 20, 26, 12, 27, 34, 30, 33, 32, 39, 38, 40, 35, 23,
+];
+
+pub const CAP_DAC_READ_SEARCH: u32 = 2;
+
+/// Whether a boxed task acting with its own credentials is refused
+/// `cap` inside `syscall` (None: it couldn't be read). DAC_READ_SEARCH
+/// is refused only in `name_to_handle_at` and `open_by_handle_at`
+/// (`handle_syscalls`, native and compat numbers), which open a host
+/// file by handle, past the
+/// box's mounts; everywhere else it lets root, and helpers like
+/// `unix_chkpwd` that SELinux allows only it, read what they could on
+/// the host. An unread syscall refuses it.
+pub fn box_denies_cap_in(cap: u32, syscall: Option<u32>, handle_syscalls: &[u32; 4]) -> bool {
+    box_denies_cap(cap)
+        || (cap == CAP_DAC_READ_SEARCH && syscall.is_none_or(|n| handle_syscalls.contains(&n)))
+}
+
+const BOX_CAP_MASK: u64 = {
+    let mut m = 0u64;
+    let mut i = 0;
+    while i < BOX_DENIED_CAPS.len() {
+        m |= 1 << BOX_DENIED_CAPS[i];
+        i += 1;
+    }
+    m
+};
+
+/// Whether a boxed task acting with its own credentials is refused
+/// `cap`. The hook passes a check made under overridden credentials:
+/// overlayfs makes the whiteout and the opaque xattr with the mounter's.
+pub fn box_denies_cap(cap: u32) -> bool {
+    cap < 64 && BOX_CAP_MASK >> cap & 1 != 0
+}
+
+const S_IFBLK: u16 = 0o060000;
+
+/// Whether a boxed task may `mknod` a node of `mode` and `rdev`: no
+/// device node but character 0:0, the whiteout overlayfs makes in the
+/// task's context when a lower file is unlinked or renamed.
+pub fn box_may_mknod(mode: u16, rdev: u32) -> bool {
+    match mode & S_IFMT {
+        S_IFCHR => rdev == 0,
+        S_IFBLK => false,
+        _ => true,
+    }
+}
+
+/// Whether a boxed task may open a file, from its inode mode and
+/// `i_rdev`: no block device, and no character device but the box's
+/// own set, by number: null, zero, full, random, urandom, tty, ptmx and
+/// the pts majors (136 to 143). None is a read that faulted, and
+/// refuses.
+pub fn box_may_open(mode: Option<u16>, rdev: Option<u32>) -> bool {
+    let Some(mode) = mode else {
+        return false;
+    };
+    match mode & S_IFMT {
+        S_IFBLK => false,
+        S_IFCHR => rdev.is_some_and(|r| {
+            let (major, minor) = (r >> 20, r & ANY_MINOR);
+            matches!((major, minor), (1, 3 | 5 | 7 | 8 | 9) | (5, 0 | 2))
+                || (136..=143).contains(&major)
+        }),
+        _ => true,
+    }
+}
+
+/// A `box_read_ids` / `box_load_ids` slot that matches no id: a value
+/// the kernel lacks.
+pub const LOAD_ID_NONE: u32 = u32::MAX;
+/// A slot that matches every id: a value that should be there and
+/// couldn't be resolved, so the box refuses every read and load.
+pub const LOAD_ID_ANY: u32 = u32::MAX - 1;
+
+/// Whether a boxed task is refused a kernel read or load of `id`
+/// (modules and kexec images), given the ids resolved at load.
+pub fn box_refuses_load(id: u32, ids: &[u32; 4]) -> bool {
+    ids.iter().any(|&i| i == LOAD_ID_ANY || i == id)
+}
+
+const AF_NETLINK: i32 = 16;
+const EPERM: i32 = 1;
+const EAFNOSUPPORT: i32 = 97;
+
+/// The errno a box refuses a new socket of `family` with, or 0 if it
+/// may have one: the families a hold allows (`hold_may_create_socket`).
+/// Netlink is refused as unsupported, not forbidden: libaudit takes
+/// EAFNOSUPPORT as "no audit here" and carries on, where EPERM fails
+/// PAM, and with it `sudo`, `su` and `runuser`.
+pub fn box_socket_errno(family: i32, kern: bool) -> i32 {
+    if hold_may_create_socket(family, kern) {
+        0
+    } else if family == AF_NETLINK {
+        EAFNOSUPPORT
+    } else {
+        EPERM
+    }
 }
 
 const S_IFIFO: u16 = 0o010000;
@@ -505,6 +645,138 @@ mod tests {
         // A read that faulted refuses.
         assert!(!hold_may_open(None, dev(1, 3), &devs));
         assert!(!hold_may_open(chr, None, &devs));
+    }
+
+    const S_IFREG: u16 = 0o100000;
+    const S_IFDIR: u16 = 0o040000;
+
+    #[test]
+    fn the_box_denies_exactly_the_eighteen_capabilities() {
+        // SYS_ADMIN 21, SYS_MODULE 16, SYS_RAWIO 17, SYS_BOOT 22, SYS_TIME 25,
+        // SYS_PACCT 20, SYS_TTY_CONFIG 26, NET_ADMIN 12, MKNOD 27, SYSLOG 34,
+        // AUDIT_CONTROL 30, MAC_ADMIN 33, MAC_OVERRIDE 32, BPF 39, PERFMON 38,
+        // CHECKPOINT_RESTORE 40, WAKE_ALARM 35
+        // SYS_NICE 23
+        let mut want = [
+            21, 16, 17, 22, 25, 20, 26, 12, 27, 34, 30, 33, 32, 39, 38, 40, 35, 23,
+        ];
+        want.sort();
+        let got: Vec<u32> = (0..64).filter(|c| box_denies_cap(*c)).collect();
+        // CAP_SETUID 7, CAP_NET_RAW 13, CAP_SYS_CHROOT 18, CAP_DAC_OVERRIDE 1
+        // and, outside two syscalls, CAP_DAC_READ_SEARCH 2 pass.
+        assert_eq!(got, want);
+        let mut listed = BOX_DENIED_CAPS.map(u32::from);
+        listed.sort();
+        assert_eq!(listed, want);
+        // Out of range, as a negative int arrives once cast.
+        assert!(!box_denies_cap(64));
+        assert!(!box_denies_cap(u32::MAX));
+    }
+
+    #[test]
+    fn dac_read_search_is_refused_only_in_the_handle_syscalls() {
+        // x86_64 native and ia32; aarch64, which has no compat table on el10.
+        for (h, other) in [([303, 304, 341, 342], 257), ([264, 265, 264, 265], 56)] {
+            // name_to_handle_at, open_by_handle_at, and an unread syscall.
+            for n in h {
+                assert!(box_denies_cap_in(2, Some(n), &h), "{n}");
+            }
+            assert!(box_denies_cap_in(2, None, &h));
+            // openat (unix_chkpwd reading /etc/shadow), and no syscall.
+            assert!(!box_denies_cap_in(2, Some(other), &h));
+            assert!(!box_denies_cap_in(2, Some(u32::MAX), &h));
+            // The others go by the list alone.
+            assert!(box_denies_cap_in(21, Some(other), &h));
+            assert!(!box_denies_cap_in(1, Some(h[1]), &h));
+            assert!(!box_denies_cap_in(1, None, &h));
+        }
+    }
+
+    #[test]
+    fn a_whiteout_is_the_only_device_node_a_box_may_make() {
+        // An overlayfs whiteout.
+        assert!(box_may_mknod(S_IFCHR, hold_dev(0, 0)));
+        assert!(!box_may_mknod(S_IFCHR, hold_dev(1, 3)));
+        assert!(!box_may_mknod(S_IFBLK, hold_dev(8, 0)));
+        assert!(!box_may_mknod(S_IFBLK, hold_dev(0, 0)));
+        assert!(box_may_mknod(S_IFREG, 0));
+        assert!(box_may_mknod(S_IFIFO, 0));
+        assert!(box_may_mknod(S_IFSOCK, 0));
+    }
+
+    #[test]
+    fn a_box_opens_only_its_small_device_set() {
+        // null 1:3, zero 1:5, full 1:7, random 1:8, urandom 1:9, tty 5:0,
+        // ptmx 5:2, pts 136..=143
+        for (ma, mi) in [
+            (1, 3),
+            (1, 5),
+            (1, 7),
+            (1, 8),
+            (1, 9),
+            (5, 0),
+            (5, 2),
+            (136, 0),
+            (143, 7),
+        ] {
+            assert!(
+                box_may_open(Some(S_IFCHR), Some(hold_dev(ma, mi))),
+                "{ma}:{mi}"
+            );
+        }
+        // kvm, mem, kmsg, console, a tty, the neighbours of pts, the root disk.
+        for (ma, mi) in [
+            (10, 232),
+            (1, 1),
+            (1, 11),
+            (5, 1),
+            (4, 1),
+            (135, 0),
+            (144, 0),
+        ] {
+            assert!(
+                !box_may_open(Some(S_IFCHR), Some(hold_dev(ma, mi))),
+                "{ma}:{mi}"
+            );
+        }
+        assert!(!box_may_open(Some(S_IFBLK), Some(hold_dev(8, 0))));
+        assert!(box_may_open(Some(S_IFREG), None));
+        assert!(box_may_open(Some(S_IFDIR), None));
+        // Unreadable: refused.
+        assert!(!box_may_open(Some(S_IFCHR), None));
+        assert!(!box_may_open(None, Some(hold_dev(1, 3))));
+    }
+
+    #[test]
+    fn a_box_refuses_the_loads_resolved_and_all_if_one_was_not() {
+        let ids = [2, 3, 4, LOAD_ID_NONE];
+        for id in [2, 3, 4] {
+            assert!(box_refuses_load(id, &ids), "{id}");
+        }
+        // Firmware, a policy, a certificate; and the empty slot matches
+        // nothing.
+        for id in [0, 1, 5, 6, 7, LOAD_ID_ANY - 1] {
+            assert!(!box_refuses_load(id, &ids), "{id}");
+        }
+        let unresolved = [2, LOAD_ID_ANY, 4, LOAD_ID_NONE];
+        for id in [0, 1, 5, 99] {
+            assert!(box_refuses_load(id, &unresolved), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_box_refuses_netlink_so_pam_carries_on() {
+        // libaudit takes EAFNOSUPPORT as "no audit" and carries on; EPERM
+        // fails sudo, su and runuser.
+        assert_eq!(box_socket_errno(16, false), 97);
+        // AF_PACKET, AF_VSOCK, AF_XDP, AF_ALG, AF_UNSPEC: EPERM.
+        for f in [17, 40, 44, 38, 0, -1] {
+            assert_eq!(box_socket_errno(f, false), 1, "{f}");
+        }
+        for f in [1, 2, 10] {
+            assert_eq!(box_socket_errno(f, false), 0, "{f}");
+        }
+        assert_eq!(box_socket_errno(16, true), 0);
     }
 
     #[test]

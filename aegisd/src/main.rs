@@ -286,6 +286,7 @@ async fn run(cli: &Cli, cfg: ConfigHandle) -> Result<()> {
         store.clone(),
         Backends {
             holds: std::mem::take(&mut handle.holds),
+            boxes: std::mem::take(&mut handle.boxes),
             sys: Systemd::new(),
             nft: Nft::new(),
         },

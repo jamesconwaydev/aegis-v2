@@ -6,6 +6,7 @@ use anyhow::{bail, ensure, Context as _, Result};
 
 const KIND_STRUCT: u32 = 4;
 const KIND_UNION: u32 = 5;
+const KIND_ENUM: u32 = 6;
 const KIND_TYPEDEF: u32 = 8;
 const KIND_VOLATILE: u32 = 9;
 const KIND_CONST: u32 = 10;
@@ -18,7 +19,8 @@ struct Type {
     kind_flag: bool,
     /// `type` for modifiers and typedefs.
     size_or_type: u32,
-    /// (name_off, type, offset) for structs and unions.
+    /// (name_off, type, offset) for structs and unions; (name_off,
+    /// value, 0) for an enum's values.
     members: Vec<(u32, u32, u32)>,
 }
 
@@ -79,6 +81,12 @@ impl Btf {
                 2 | 7..=12 | 16 | 18 => 0,
                 _ => bail!("unknown BTF kind {kind}"),
             };
+            if kind == KIND_ENUM {
+                for m in 0..vlen {
+                    let m = at + m * 8;
+                    ty.members.push((u32_at(tys, m)?, u32_at(tys, m + 4)?, 0));
+                }
+            }
             if kind == KIND_STRUCT || kind == KIND_UNION {
                 for m in 0..vlen {
                     let m = at + m * 12;
@@ -133,6 +141,17 @@ impl Btf {
         None
     }
 
+    /// The value of the enumerator `name`, from any enum: C enumerator
+    /// names share one namespace. None if the kernel has no such value.
+    pub fn enum_value(&self, name: &str) -> Option<u32> {
+        self.types
+            .iter()
+            .filter(|t| t.kind == KIND_ENUM)
+            .flat_map(|t| &t.members)
+            .find(|&&(n, _, _)| self.name(n) == name.as_bytes())
+            .map(|&(_, v, _)| v)
+    }
+
     /// Byte offset of `strukt.member`.
     pub fn offset(&self, strukt: &str, member: &str) -> Result<u32> {
         let ty = self
@@ -180,5 +199,31 @@ mod tests {
         assert_eq!(btf.offset("s", "b").unwrap(), 4);
         assert_eq!(btf.offset("s", "c").unwrap(), 8);
         assert!(btf.offset("s", "d").is_err());
+    }
+
+    /// enum e { A = 2, B = 7 }, after a struct whose member is named A.
+    #[test]
+    fn finds_enum_values_by_name() {
+        let strings = b"\0e\0A\0B\0s\0int\0";
+        let mut t = Vec::new();
+        let mut ty = |name: u32, info: u32, size: u32, extra: &[u32]| {
+            for w in [name, info, size].iter().chain(extra) {
+                t.extend_from_slice(&w.to_le_bytes());
+            }
+        };
+        ty(9, 1 << 24, 4, &[32]); // 1: int
+        ty(7, 4 << 24 | 1, 4, &[3, 1, 0]); // 2: struct s { int A; }
+        ty(1, 6 << 24 | 2, 4, &[3, 2, 5, 7]); // 3: enum e { A = 2, B = 7 }
+        let mut data = vec![0x9f, 0xeb, 1, 0];
+        for w in [24, 0, t.len() as u32, t.len() as u32, strings.len() as u32] {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+        data.extend_from_slice(&t);
+        data.extend_from_slice(strings);
+        let btf = Btf::parse(&data).unwrap();
+        assert_eq!(btf.enum_value("A"), Some(2));
+        assert_eq!(btf.enum_value("B"), Some(7));
+        assert_eq!(btf.enum_value("s"), None);
+        assert_eq!(btf.enum_value("C"), None);
     }
 }

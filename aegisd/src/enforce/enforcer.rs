@@ -17,7 +17,7 @@ use super::nft::Nft;
 use super::systemd::Run;
 use super::systemd::{Limits, Systemd};
 use crate::config::Mode;
-use crate::ebpf::Holds;
+use crate::ebpf::{Boxes, Holds};
 use crate::incident::{verdict_rank, ActionRecord, IncidentId, IncidentStore};
 use crate::pipeline::{proc_start_matches, proc_stat};
 use crate::proctable::{ProcKey, ProcTable};
@@ -224,13 +224,19 @@ impl EnforcerHandle {
 /// The three things the enforcer drives.
 pub struct Backends {
     pub holds: Holds,
+    pub boxes: Boxes,
     pub sys: Systemd,
     pub nft: Nft,
 }
 
 pub fn spawn_enforcer(
     store: Arc<IncidentStore>,
-    Backends { holds, sys, nft }: Backends,
+    Backends {
+        holds,
+        boxes,
+        sys,
+        nft,
+    }: Backends,
     limits: Limits,
     sinks: Arc<Sinks>,
     enforcing: Arc<AtomicBool>,
@@ -241,6 +247,7 @@ pub fn spawn_enforcer(
     let mut e = Enforcer {
         store,
         holds,
+        boxes,
         sys,
         nft,
         limits,
@@ -461,6 +468,9 @@ fn live_rules(acts: &[ActionRecord]) -> Vec<u64> {
 pub struct Enforcer {
     store: Arc<IncidentStore>,
     holds: Holds,
+    /// The box hooks' scopes; armed and disarmed by the migration.
+    #[allow(dead_code)] // the migration later
+    boxes: Boxes,
     sys: Systemd,
     nft: Nft,
     limits: Limits,
@@ -1553,6 +1563,7 @@ mod tests {
         let e = Enforcer {
             store: Arc::new(store),
             holds: Holds::default(),
+            boxes: Boxes::default(),
             sys: Systemd::with(run, alive),
             nft: Nft::with(run),
             limits: Limits {
@@ -1648,6 +1659,7 @@ mod tests {
             f.e.store.clone(),
             Backends {
                 holds: Holds::default(),
+                boxes: Boxes::default(),
                 sys: Systemd::with(slow, alive),
                 nft: Nft::with(slow),
             },
@@ -2216,6 +2228,7 @@ mod tests {
         let mut e2 = Enforcer {
             store: Arc::new(store),
             holds: Holds::default(),
+            boxes: Boxes::default(),
             sys: Systemd::with(ok, alive),
             nft: Nft::with(ok),
             limits: Limits {

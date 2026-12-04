@@ -9,6 +9,7 @@
 #![no_std]
 #![no_main]
 
+mod boxed;
 mod connect;
 mod env;
 mod exec;
@@ -69,6 +70,16 @@ static OFFSETS: KernelOffsets = KernelOffsets {
     task_ptrace: 0,
     task_parent: 0,
     sk_type: 0,
+    task_cred: 0,
+    task_real_cred: 0,
+    task_cgroups: 0,
+    css_set_dfl_cgrp: 0,
+    cgroup_level: 0,
+    cgroup_ancestors: 0,
+    box_read_ids: [0; 4],
+    box_load_ids: [0; 4],
+    pt_regs_syscall: 0,
+    handle_syscalls: [0; 4],
 };
 
 /// Volatile, so the compiler can't fold the zero the object ships with.
