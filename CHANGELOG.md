@@ -16,6 +16,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `aegis-box@.service` is missing. `aegisctl preflight` runs
   `criu check` and gains a `box` line, both a pass under `"refuse"`;
   `aegisctl status` shows the filesystem mode and the running boxes.
+- With `filesystem = "overlay"` in enforce mode, a quarantined tree is
+  copied into a box and its copy runs on there, its writes kept off your
+  files. aegisd freezes and cuts off the tree first, as in drop mode, and
+  any failure leaves it exactly that way; the original is killed only
+  once the copy is checked and contained, and the copy runs only once
+  the original has gone. Each step is an action on the incident, and
+  `incidents list` shows the new `boxed` state. A tree that isn't tried
+  (too many boxes, too big, a process aegisd couldn't hold) gets v0.3's
+  behaviour and says why. The criu dumping a tree for a migration
+  isn't scored while that migration runs; any other criu is.
 
 ### Security
 

@@ -24,7 +24,10 @@ use crate::proctable::{ProcKey, ProcTable};
 use crate::scoring::Tier;
 use crate::telemetry::{now_ns, rfc3339, Sinks, TelemetryRecord};
 
+mod boxed;
 mod honeypot;
+use boxed::{Armed, Migration, Reads};
+pub use boxed::{BoxParts, BoxSettings, Helper, SystemdHelper};
 use honeypot::Observed;
 pub use honeypot::{freeze_marked, Guard, Honeypot, HoneypotParts, MARKS};
 
@@ -77,6 +80,17 @@ pub enum EnforceJob {
     /// Sent every 10 seconds: put back any quarantined tree's drop rule
     /// that a ruleset flush removed.
     Reassert,
+    /// Sent by a migration's watcher: the helper has named criu in
+    /// `box/criu.pid` and waits for the tree's holds to be set for it.
+    DumpArm {
+        id: String,
+    },
+    /// Sent by a migration's watcher: `box/result.json` is there, or the
+    /// helper didn't write it within `HELPER_LIMIT`.
+    BoxResult {
+        id: String,
+        timed_out: bool,
+    },
 }
 
 pub struct EnforcerHandle {
@@ -93,6 +107,9 @@ pub struct EnforcerHandle {
     fork_drops_logged: AtomicBool,
     /// A reassert is queued and hasn't started; the enforcer clears it.
     reassert_pending: Arc<AtomicBool>,
+    /// Set at shutdown: the enforcer stops once its queue is empty, and
+    /// the migrations' watchers stop.
+    closing: Arc<AtomicBool>,
     /// Honeypot sessions filed and deleted.
     pub filing: Arc<crate::spool::Counts>,
     /// Trees quarantined with the network dropped, or observations
@@ -112,6 +129,7 @@ impl EnforcerHandle {
             sinks,
             fork_drops_logged: AtomicBool::new(false),
             reassert_pending: Arc::default(),
+            closing: Arc::default(),
             filing: Arc::default(),
             honeypot_down: Arc::default(),
             thread: None,
@@ -121,7 +139,13 @@ impl EnforcerHandle {
     /// Closes the queue and waits up to `cap` for the enforcer to finish
     /// the job in hand and those still queued. False if it hadn't.
     pub fn shutdown(self, cap: Duration) -> bool {
-        let Self { tx, thread, .. } = self;
+        let Self {
+            tx,
+            thread,
+            closing,
+            ..
+        } = self;
+        closing.store(true, Ordering::Relaxed);
         drop(tx);
         let Some(t) = thread else { return true };
         let until = std::time::Instant::now() + cap;
@@ -200,7 +224,11 @@ impl EnforcerHandle {
             }
             EnforceJob::Throttle { id, pids } => (id, Tier::Throttle, pids.first()),
             EnforceJob::Quarantine { id, pids } => (id, Tier::Quarantine, pids.first()),
-            EnforceJob::Release { .. } | EnforceJob::Kill { .. } | EnforceJob::Reassert => return,
+            EnforceJob::Release { .. }
+            | EnforceJob::Kill { .. }
+            | EnforceJob::Reassert
+            | EnforceJob::DumpArm { .. }
+            | EnforceJob::BoxResult { .. } => return,
         };
         let reason = "enforcement failed: queue full, nothing was done".to_string();
         eprintln!("aegisd: {id}: {reason}");
@@ -241,9 +269,10 @@ pub fn spawn_enforcer(
     sinks: Arc<Sinks>,
     enforcing: Arc<AtomicBool>,
     hp: HoneypotParts,
+    bx: BoxParts,
 ) -> EnforcerHandle {
     let (tx, rx) = sync_channel(QUEUE);
-    let mut h = EnforcerHandle::new(tx, sinks.clone());
+    let mut h = EnforcerHandle::new(tx.clone(), sinks.clone());
     let mut e = Enforcer {
         store,
         holds,
@@ -272,15 +301,35 @@ pub fn spawn_enforcer(
         filing: h.filing.clone(),
         honeypot_down: h.honeypot_down.clone(),
         backlog_seen: false,
+        boxing: bx.settings,
+        helper: bx.helper,
+        reads: Reads::default(),
+        migrating: HashMap::new(),
+        pending: HashMap::new(),
+        boxed: HashMap::new(),
+        killing: HashMap::new(),
+        dumpers: bx.dumpers,
+        jobs: Some(tx),
+        closing: h.closing.clone(),
+        cutover_wait: boxed::CUTOVER_WAIT,
     };
+    let closing = h.closing.clone();
     let t = std::thread::Builder::new()
         .name("aegis-enforce".into())
         .spawn(move || {
             // Holds and the guard died with the last aegisd, and its
             // ExecStopPost froze what it was observing.
             e.close_observing();
-            for job in rx {
-                e.run(job);
+            // The enforcer keeps a sender for the watchers it starts, so
+            // the queue never disconnects: shutdown says so instead, and
+            // what is still queued runs first.
+            loop {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(job) => e.run(job),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        if !closing.load(Ordering::Relaxed) => {}
+                    Err(_) => break,
+                }
             }
         })
         .expect("spawning the enforcer thread");
@@ -404,7 +453,8 @@ fn state(acts: &[ActionRecord]) -> Option<&str> {
 /// a hold-only tree let go), expired (an earlier boot, whose scopes and
 /// holds went with it). In place: throttled (in the throttle scope),
 /// quarantined (in the -q scope and frozen), held (kernel holds only:
-/// the move failed, or the tree was moved but never frozen). None if
+/// the move failed, or the tree was moved but never frozen), boxed (its
+/// copy let run in a box, and nothing has ended that since). None if
 /// nothing was ever enforced. Unlike `state`, this reads unhold too.
 pub fn summary_state(acts: &[ActionRecord], earlier_boot: bool) -> Option<&'static str> {
     if !acts.iter().any(|a| a.ok || holding(a)) {
@@ -426,6 +476,7 @@ pub fn summary_state(acts: &[ActionRecord], earlier_boot: bool) -> Option<&'stat
         Some(("unhold", _)) => "released",
         Some(("expired", _)) => "expired",
         _ if earlier_boot => "expired",
+        _ if boxed::is_open(acts) => "boxed",
         _ if observing(acts) => "observing",
         Some((_, a)) if quarantine(a) => {
             let frozen = acts
@@ -469,7 +520,6 @@ pub struct Enforcer {
     store: Arc<IncidentStore>,
     holds: Holds,
     /// The box hooks' scopes; armed and disarmed by the migration.
-    #[allow(dead_code)] // the migration later
     boxes: Boxes,
     sys: Systemd,
     nft: Nft,
@@ -517,6 +567,31 @@ pub struct Enforcer {
     honeypot_down: Arc<AtomicU64>,
     /// The last tick found connections waiting on the honeypot.
     backlog_seen: bool,
+    /// The box's settings; None unless `quarantine.filesystem` is
+    /// "overlay". A reload changes it.
+    boxing: Arc<Mutex<Option<BoxSettings>>>,
+    helper: Box<dyn Helper>,
+    /// What a migration reads from /proc and the filesystems; tests pass
+    /// fakes.
+    reads: Reads,
+    /// Migrations the helper is working on, by incident id.
+    migrating: HashMap<String, Migration>,
+    /// Boxes armed whose original was sent its kill and hasn't gone yet:
+    /// the copies wait, stopped, and each tick looks again.
+    pending: HashMap<String, Armed>,
+    /// Boxes cut over: running, or stopped because opening them failed.
+    boxed: HashMap<String, Armed>,
+    /// Armed boxes an admin killed whose scopes haven't both emptied:
+    /// each tick sends the kill again, and records it once they have.
+    killing: HashMap<String, Armed>,
+    /// Shared with the pipeline: the criu of each armed dump, unscored.
+    dumpers: crate::pipeline::Dumpers,
+    /// Where a migration's watcher sends its jobs; None in tests, which
+    /// send them by hand.
+    jobs: Option<SyncSender<EnforceJob>>,
+    closing: Arc<AtomicBool>,
+    /// How long a cutover waits for the original's scope to empty.
+    cutover_wait: Duration,
 }
 
 impl Enforcer {
@@ -552,6 +627,8 @@ impl Enforcer {
                 self.reassert_pending.store(false, Ordering::Relaxed);
                 self.reassert();
             }
+            EnforceJob::DumpArm { id } => self.arm_dump(&id),
+            EnforceJob::BoxResult { id, timed_out } => self.box_result(&id, timed_out),
         }
     }
 
@@ -604,6 +681,11 @@ impl Enforcer {
     }
 
     fn throttle(&mut self, id: &str, pids: &[ProcKey]) {
+        let kept = self.not_boxed(pids);
+        let pids = &kept[..];
+        if pids.is_empty() {
+            return;
+        }
         let unit = t_unit(id);
         // A newcomer to a throttled tree joins its scope. Anything else
         // stands: a throttle scope must never pull a frozen tree out of
@@ -664,16 +746,22 @@ impl Enforcer {
     /// honeypot mode a new tree is observed instead of frozen, if every
     /// step to that succeeds (`observe`).
     fn quarantine(&mut self, id: &str, pids: &[ProcKey]) {
+        let kept = self.not_boxed(pids);
+        let pids = &kept[..];
         let prior = self.actions(id);
         // An admin released or killed it; that stands.
         if matches!(state(&prior), Some("thaw" | "kill" | "expired")) || pids.is_empty() {
             return;
         }
         let unit = q_unit(id);
+        // After a cutover the -q scope is gone with the original: a
+        // newcomer is held, and frozen and cut off in a fresh one.
+        let fresh = boxed::was_cut_over(&prior);
         let done = |kind: &str| {
-            prior
-                .iter()
-                .any(|a| a.ok && a.kind == kind && a.unit.as_deref() == Some(unit.as_str()))
+            !fresh
+                && prior
+                    .iter()
+                    .any(|a| a.ok && a.kind == kind && a.unit.as_deref() == Some(unit.as_str()))
         };
         let (scoped, frozen, ruled) = (
             done("scope") || done("attach"),
@@ -735,10 +823,37 @@ impl Enforcer {
         // tree's own move failed it is only held, like the tree: a scope
         // holding the newcomer alone would freeze it and call the
         // incident quarantined.
-        let tried = prior
-            .iter()
-            .any(|a| a.kind == "scope" && a.unit.as_deref() == Some(unit.as_str()));
-        let plan = if scoped || tried { None } else { self.plan(id) };
+        let tried = !fresh
+            && prior
+                .iter()
+                .any(|a| a.kind == "scope" && a.unit.as_deref() == Some(unit.as_str()));
+        // Step 3 of a box, once per incident, for a tree never moved. A
+        // tree tried for one is quarantined as in drop mode and never
+        // observed; one refused gets what v0.3 would do, and the reason.
+        let first = !(scoped || tried || fresh || prior.iter().any(|a| a.kind == "box"));
+        let boxing = if first {
+            self.box_plan(id, pids, all_held && !unheld)
+        } else {
+            None
+        };
+        let to_box = match boxing {
+            Some(Ok(p)) => {
+                let mut a = act("box", None, tgids(pids), Ok(None));
+                a.detail = Some(p.found.clone());
+                acts.push(a);
+                Some(p)
+            }
+            Some(Err(why)) => {
+                acts.push(act("box", None, vec![], Err(anyhow::anyhow!(why))));
+                None
+            }
+            None => None,
+        };
+        let plan = if scoped || tried || fresh || to_box.is_some() {
+            None
+        } else {
+            self.plan(id)
+        };
         // A tree that would be observed but has a process not held gets
         // drop, and the failed observe says why.
         let unobservable = plan.is_some() && (!all_held || unheld);
@@ -805,7 +920,17 @@ impl Enforcer {
             acts.push(self.add_drop(&unit));
         }
         let v = (moved && (now_frozen || observing)).then_some("quarantined");
+        let cut_off = acts.iter().any(|a| a.ok && a.kind == "nft_drop");
+        // The floor is on the record before the helper is asked.
         self.finish(id, acts, v);
+        if let Some(p) = to_box {
+            if moved && now_frozen && cut_off {
+                self.start_box(id, p);
+            } else {
+                let why = anyhow::anyhow!("the tree could not be moved, frozen and cut off");
+                self.finish(id, vec![act("box", None, vec![], Err(why))], None);
+            }
+        }
     }
 
     /// The drop rule for `unit`'s cgroup, creating the table if needed.
@@ -861,6 +986,9 @@ impl Enforcer {
         self.refuse_ended(id, &prior)?;
         if let Some(r) = self.expire(id) {
             return r;
+        }
+        if let Some(why) = self.box_refusal(id, &prior) {
+            return Err(why);
         }
         let quarantined = prior
             .iter()
@@ -950,6 +1078,21 @@ impl Enforcer {
         acts.push(a);
         let gone = self.remove_rules(found, &unit, &mut acts);
         acts.extend(self.unobserve(id, "killed", false));
+        if let Some((more, done)) = self.kill_armed(id) {
+            if !done {
+                // Not killed until both scopes are: the kill isn't recorded
+                // done, so it may be asked for again.
+                if let Some(k) = acts.iter_mut().rev().find(|a| a.kind == "kill") {
+                    k.ok = false;
+                    k.error = Some(format!(
+                        "kill sent to {unit} and {}; not both empty yet, aegisd sends it \
+                         again every 10 s",
+                        boxed::b_unit(id)
+                    ));
+                }
+            }
+            acts.extend(more);
+        }
         self.conclude(id, acts, format!("killed {id}{gone}"))
     }
 
@@ -1102,6 +1245,8 @@ impl Enforcer {
     /// any whose window has passed is closed first; then the honeypot's
     /// finished sessions are filed.
     fn reassert(&mut self) {
+        self.recheck_cutovers();
+        self.retry_kills();
         self.watch_honeypot();
         self.expire_observations();
         self.file_sessions();
@@ -1340,7 +1485,7 @@ mod tests {
     use crate::verify::Verification;
 
     thread_local! {
-        static CALLS: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+        pub(super) static CALLS: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
         /// The fake nft's `inet aegis out`: None while there is no table.
         static TABLE: RefCell<Option<FakeTable>> = const { RefCell::new(None) };
         /// Cgroups that no longer exist: nft lists their rules by id.
@@ -1351,7 +1496,7 @@ mod tests {
 
     /// Records `prog args…`. nft keeps its table in TABLE, where a new
     /// table's first rule gets handle 7.
-    fn ok(prog: &str, a: &[String]) -> Result<String> {
+    pub(super) fn ok(prog: &str, a: &[String]) -> Result<String> {
         CALLS.with(|c| c.borrow_mut().push([&[prog.to_string()], a].concat()));
         if prog != "/usr/sbin/nft" {
             return Ok(String::new());
@@ -1456,7 +1601,7 @@ mod tests {
         Ok(String::new())
     }
     /// What the fake nft table holds now: (handle, cgroup path).
-    fn rules() -> Option<Vec<(u64, String)>> {
+    pub(super) fn rules() -> Option<Vec<(u64, String)>> {
         TABLE.with(|t| t.borrow().as_ref().map(|t| t.1.clone()))
     }
     fn set_rules(r: Option<Vec<(u64, String)>>) {
@@ -1494,14 +1639,14 @@ mod tests {
     fn frozen(_: &str) -> Result<String> {
         Ok("populated 1\nfrozen 1\n".into())
     }
-    fn alive(_: u32, _: u64) -> bool {
+    pub(super) fn alive(_: u32, _: u64) -> bool {
         true
     }
-    fn take() -> Vec<Vec<String>> {
+    pub(super) fn take() -> Vec<Vec<String>> {
         CALLS.with(|c| c.take())
     }
 
-    fn k(tgid: u32) -> ProcKey {
+    pub(super) fn k(tgid: u32) -> ProcKey {
         ProcKey {
             tgid,
             start_time_ns: 100 + u64::from(tgid),
@@ -1526,10 +1671,10 @@ mod tests {
         }
     }
 
-    struct Fx {
-        e: Enforcer,
-        id: String,
-        dir: PathBuf,
+    pub(super) struct Fx {
+        pub(super) e: Enforcer,
+        pub(super) id: String,
+        pub(super) dir: PathBuf,
     }
     impl Drop for Fx {
         fn drop(&mut self) {
@@ -1540,7 +1685,7 @@ mod tests {
 
     /// An enforcer over a store holding one would_quarantine incident for
     /// tgid 10, telemetry going to `<dir>.jsonl`.
-    fn fx(name: &str, run: Run) -> Fx {
+    pub(super) fn fx(name: &str, run: Run) -> Fx {
         take();
         set_rules(None);
         GONE.with(|g| g.borrow_mut().clear());
@@ -1591,6 +1736,17 @@ mod tests {
             filing: Arc::default(),
             honeypot_down: Arc::default(),
             backlog_seen: false,
+            boxing: Arc::default(),
+            helper: Box::<boxed::tests::FakeHelper>::default(),
+            reads: boxed::tests::reads(),
+            migrating: HashMap::new(),
+            pending: HashMap::new(),
+            boxed: HashMap::new(),
+            killing: HashMap::new(),
+            dumpers: Arc::default(),
+            jobs: None,
+            closing: Arc::default(),
+            cutover_wait: Duration::from_millis(30),
         };
         Fx { e, id, dir }
     }
@@ -1618,13 +1774,13 @@ mod tests {
     }
 
     impl Fx {
-        fn incident(&self) -> crate::incident::Incident {
+        pub(super) fn incident(&self) -> crate::incident::Incident {
             self.e.store.get(&IncidentId(self.id.clone())).unwrap()
         }
-        fn log(&self) -> String {
+        pub(super) fn log(&self) -> String {
             std::fs::read_to_string(self.dir.with_extension("jsonl")).unwrap_or_default()
         }
-        fn kinds(&self) -> Vec<(String, bool)> {
+        pub(super) fn kinds(&self) -> Vec<(String, bool)> {
             self.incident()
                 .actions
                 .iter()
@@ -1669,6 +1825,11 @@ mod tests {
             HoneypotParts {
                 settings: Arc::default(),
                 guard: Box::<FakeGuard>::default(),
+            },
+            BoxParts {
+                settings: Arc::default(),
+                helper: Box::<boxed::tests::FakeHelper>::default(),
+                dumpers: Arc::default(),
             },
         )
     }
@@ -2053,7 +2214,7 @@ mod tests {
         assert!(take().is_empty());
     }
 
-    fn run_reply(
+    pub(super) fn run_reply(
         e: &mut Enforcer,
         job: impl FnOnce(Option<Reply>) -> EnforceJob,
     ) -> Result<String, String> {
@@ -2256,6 +2417,17 @@ mod tests {
             filing: Arc::default(),
             honeypot_down: Arc::default(),
             backlog_seen: false,
+            boxing: Arc::default(),
+            helper: Box::<boxed::tests::FakeHelper>::default(),
+            reads: boxed::tests::reads(),
+            migrating: HashMap::new(),
+            pending: HashMap::new(),
+            boxed: HashMap::new(),
+            killing: HashMap::new(),
+            dumpers: Arc::default(),
+            jobs: None,
+            closing: Arc::default(),
+            cutover_wait: Duration::from_millis(30),
         };
         let r = run_reply(&mut e2, |reply| EnforceJob::Release {
             id: id.clone(),
@@ -3388,7 +3560,7 @@ mod tests {
 
     /// An enforcer in honeypot mode with the default settings, whose
     /// quarantine scope reads as running and not frozen.
-    fn hp(name: &str, run: Run) -> Fx {
+    pub(super) fn hp(name: &str, run: Run) -> Fx {
         let mut f = fx(name, run);
         f.e.sys = Systemd::with(run, alive).with_events(unfrozen);
         f.e.honeypot = Arc::new(Mutex::new(Some(Honeypot {
@@ -3411,11 +3583,11 @@ mod tests {
         });
     }
 
-    fn summary(f: &Fx) -> Option<String> {
+    pub(super) fn summary(f: &Fx) -> Option<String> {
         f.e.store.list()[0].state.clone()
     }
 
-    fn heads(c: &[Vec<String>]) -> Vec<String> {
+    pub(super) fn heads(c: &[Vec<String>]) -> Vec<String> {
         c.iter()
             .map(|a| a.iter().take(3).cloned().collect::<Vec<_>>().join(" "))
             .collect()

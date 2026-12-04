@@ -34,8 +34,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Config, ConfigHandle};
 use crate::enforce::enforcer::{
-    freeze_marked, spawn_enforcer, Backends, EnforceJob, EnforcerHandle, Honeypot, HoneypotParts,
-    MARKS,
+    freeze_marked, spawn_enforcer, Backends, BoxParts, BoxSettings, EnforceJob, EnforcerHandle,
+    Honeypot, HoneypotParts, SystemdHelper, MARKS,
 };
 use crate::enforce::nft::Nft;
 use crate::enforce::systemd::{Limits, Systemd};
@@ -281,6 +281,7 @@ async fn run(cli: &Cli, cfg: ConfigHandle) -> Result<()> {
     // Runs in audit mode too, idle: the pipeline only queues jobs in
     // enforce mode, and a reload can switch modes.
     let honeypot = Arc::new(std::sync::Mutex::new(Honeypot::from_config(&c)));
+    let boxing = Arc::new(std::sync::Mutex::new(BoxSettings::from_config(&c)));
     let guard = handle.guard.take().context("no egress guard")?;
     let enforcer = spawn_enforcer(
         store.clone(),
@@ -299,6 +300,11 @@ async fn run(cli: &Cli, cfg: ConfigHandle) -> Result<()> {
         HoneypotParts {
             settings: honeypot.clone(),
             guard: Box::new(guard),
+        },
+        BoxParts {
+            settings: boxing.clone(),
+            helper: Box::new(SystemdHelper(Systemd::new())),
+            dumpers: pipe.dumpers.clone(),
         },
     );
     let (call_tx, mut calls) = mpsc::channel::<ipc::Call>(16);
@@ -393,6 +399,8 @@ async fn run(cli: &Cli, cfg: ConfigHandle) -> Result<()> {
                         pipe.set_config(&c);
                         *honeypot.lock().unwrap_or_else(|e| e.into_inner()) =
                             Honeypot::from_config(&c);
+                        *boxing.lock().unwrap_or_else(|e| e.into_inner()) =
+                            BoxSettings::from_config(&c);
                         // Pins may have changed, and the cache holds verdicts
                         // made with the old ones. A verification already in
                         // flight still lands with its old-pin verdict.

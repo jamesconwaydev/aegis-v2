@@ -559,6 +559,35 @@ impl IncidentStore {
         self.update(id, |_, ts| json!({"ts": ts, key: ev}))
     }
 
+    /// Makes `k` a member of incident `id`, recorded in its process tree
+    /// so a restart keeps it: a decision for `k`, or for anything below
+    /// it, lands in this incident. The box init is added this way, so
+    /// everything born in a box belongs to the incident it was made for.
+    pub fn add_member(&self, id: &IncidentId, k: ProcKey) -> Result<()> {
+        self.update(id, |inc, ts| {
+            if !inc.process_tree.iter().any(|m| m.key() == k) {
+                if inc.process_tree.len() < MAX_TREE {
+                    inc.process_tree.push(ProcSummary {
+                        tgid: k.tgid,
+                        start_time_ns: k.start_time_ns,
+                        exe: None,
+                        exe_b64: None,
+                        comm: "aegis-box".into(),
+                        uid: 0,
+                        selinux_domain: None,
+                        verification: "box init".into(),
+                    });
+                } else {
+                    inc.process_tree_truncated = true;
+                }
+            }
+            json!({"ts": ts, "member": {"tgid": k.tgid, "start_time_ns": k.start_time_ns}})
+        })?;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.index.insert(k, id.0.clone());
+        Ok(())
+    }
+
     /// The incident's directory, for files filed into it.
     pub fn dir_of(&self, id: &IncidentId) -> Option<PathBuf> {
         valid_id(&id.0).then(|| self.dir.join(&id.0))
@@ -929,6 +958,39 @@ mod tests {
             .unwrap();
         assert_eq!(c, a);
         assert_eq!(st.get(&b).unwrap().process_tree.len(), 1);
+    }
+
+    #[test]
+    fn a_member_added_by_key_takes_in_what_is_born_below_it() {
+        let dir = tmp("member");
+        let st = IncidentStore::open(&dir).unwrap();
+        let id = st
+            .record(
+                &dec(10, Tier::Quarantine, 90.0),
+                &[proc(10, None, b"/tmp/x")],
+                Mode::Enforce,
+            )
+            .unwrap();
+        st.add_member(&id, key(50)).unwrap();
+        st.add_member(&id, key(50)).unwrap();
+        let inc = st.get(&id).unwrap();
+        assert_eq!(inc.process_tree.len(), 2, "added once");
+        assert_eq!(inc.process_tree[1].tgid, 50);
+        // A child of the new member, with nothing else tying it to the tree.
+        let child = proc(51, Some(50), b"/usr/bin/sh");
+        let init = proc(50, None, b"/aegis-box");
+        let c = st
+            .record(&dec(51, Tier::Throttle, 6.0), &[child, init], Mode::Enforce)
+            .unwrap();
+        assert_eq!(c, id);
+        // And after a restart.
+        drop(st);
+        let st = IncidentStore::open(&dir).unwrap();
+        assert!(st.memberships().contains(&(key(50), id.0.clone())));
+        assert!(st
+            .add_member(&IncidentId("AEG-none".into()), key(52))
+            .is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

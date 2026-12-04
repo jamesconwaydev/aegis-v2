@@ -128,7 +128,7 @@ pub fn cgroup_id(dir: &str) -> std::io::Result<u64> {
     Ok(std::fs::metadata(dir)?.ino())
 }
 
-fn cgroup_dir(unit: &str) -> String {
+pub(super) fn cgroup_dir(unit: &str) -> String {
     format!(
         "/sys/fs/cgroup/{}",
         Nft::scope_cgroup(QUARANTINE_SLICE, unit)
@@ -233,6 +233,7 @@ impl Enforcer {
                     .filter(|(_, (_, t))| hp.in_grace(*t))
                     .map(|(a, _)| *a),
             )
+            .chain(self.box_addrs())
             .collect();
         let addr = pick_addr(&taken);
         if addr.is_none() {
@@ -794,7 +795,7 @@ impl Enforcer {
         }
     }
 
-    fn mark(&self, unit: &str) -> Result<()> {
+    pub(super) fn mark(&self, unit: &str) -> Result<()> {
         let Some(d) = &self.marks else {
             return Ok(());
         };

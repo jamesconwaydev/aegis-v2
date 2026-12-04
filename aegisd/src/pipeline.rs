@@ -166,6 +166,10 @@ struct Enforced {
     ended: bool,
 }
 
+/// tgid to start time (ns, as `proc_stat` gives it) of each criu a live
+/// migration has armed a dump for.
+pub type Dumpers = Arc<std::sync::Mutex<HashMap<u32, u64>>>;
+
 pub struct Pipeline {
     pub table: ProcTable,
     scorer: Scorer,
@@ -178,6 +182,11 @@ pub struct Pipeline {
     /// `mode` for the enforcer thread, so a job queued before a reload
     /// to audit is dropped rather than run.
     pub enforcing: Arc<std::sync::atomic::AtomicBool>,
+    /// The criu processes dumping a tree for a migration under way, by
+    /// tgid, with their start time from /proc: the enforcer adds one when
+    /// it arms a dump and removes it when the helper answers. Nothing
+    /// they do is scored.
+    pub dumpers: Dumpers,
     /// Verifications in flight, by what is being verified: who is
     /// waiting, and the exe each had when it asked.
     pending: HashMap<ExeKey, Vec<(ProcKey, PathBuf)>>,
@@ -252,6 +261,7 @@ impl Pipeline {
             sinks: Arc::new(sinks),
             mode: cfg.general.mode,
             enforcing: Arc::new((cfg.general.mode == Mode::Enforce).into()),
+            dumpers: Dumpers::default(),
             pending: HashMap::new(),
             deferred: HashMap::new(),
             next_id: 0,
@@ -759,6 +769,17 @@ impl Pipeline {
         }
     }
 
+    /// Whether `k` is the criu of a live migration. /proc gives its start
+    /// time to the clock tick, so two ticks at 100 Hz either way match.
+    fn dumping(&self, k: ProcKey) -> bool {
+        const SLACK_NS: u64 = 20_000_000;
+        self.dumpers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&k.tgid)
+            .is_some_and(|s| s.abs_diff(k.start_time_ns) <= SLACK_NS)
+    }
+
     fn score(
         &mut self,
         subject: &ProcInfo,
@@ -768,6 +789,12 @@ impl Pipeline {
         image: Option<&ProcInfo>,
         ts_ns: u64,
     ) {
+        // The criu a migration armed seizes the quarantined tree and
+        // makes memfds for its parasite: none of that is the tree's
+        // doing, nor an attack.
+        if self.dumping(subject.key) {
+            return;
+        }
         let refs: Vec<&ProcInfo> = ancestors.iter().collect();
         let mut d = self.scorer.observe(subject, &refs, sig, target, ts_ns);
         // pid 1 and 2 (kthreadd) are never incident subjects or members,
@@ -1379,6 +1406,26 @@ mod tests {
             after.exe.as_deref(),
             Some(Path::new("/memfd:runc_cloned (deleted)"))
         );
+    }
+
+    #[test]
+    fn the_criu_of_a_live_migration_is_not_scored_and_no_other_is() {
+        // tgid 60 plays criu: a memfd, then an exec of it, scores 85.
+        let (mut p, _d) = pipeline("dumper");
+        p.dumpers
+            .lock()
+            .unwrap()
+            .insert(60, key(60).start_time_ns + 3_000_000);
+        runc_self_clone(&mut p, None);
+        assert_eq!(p.store().open_count(), 0);
+        // The same tgid started at another time is another process.
+        let (mut p, _d) = pipeline("dumper-reused");
+        p.dumpers
+            .lock()
+            .unwrap()
+            .insert(60, key(60).start_time_ns + 500_000_000);
+        runc_self_clone(&mut p, None);
+        assert_eq!(p.store().open_count(), 1);
     }
 
     #[test]

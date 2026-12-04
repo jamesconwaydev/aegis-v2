@@ -310,7 +310,6 @@ impl Holds {
     /// Read, then written with `BPF_EXIST`: like `open` and `close`, a
     /// tgid that exits and is reused and held between the two would get
     /// the old start time back.
-    #[cfg_attr(not(test), allow(dead_code))] // tests; the migration later
     pub fn dumping(&mut self, k: ProcKey, tracer: Option<u32>) -> Result<()> {
         anyhow::ensure!(tracer != Some(0), "dumping {}: no dumper", k.tgid);
         let h = self
@@ -444,6 +443,14 @@ impl Holds {
         Ok(())
     }
 
+    /// The criu `tgid`'s hold names while in the dump state; None if it
+    /// is not in it, or not held.
+    #[cfg(test)]
+    pub fn dumper(&self, tgid: u32) -> Option<u64> {
+        let h = self.mem.get(&tgid)?;
+        (h.flags & HOLD_DUMPING != 0).then_some(h.tracer_tgid)
+    }
+
     #[cfg_attr(not(test), allow(dead_code))] // tests; metrics later
     pub fn held(&self) -> usize {
         match &self.map {
@@ -467,9 +474,11 @@ pub struct Boxes {
     /// Makes the double's insert fail.
     #[cfg(test)]
     fail_insert: bool,
+    /// Told of each change the double makes: (cgroup id, armed).
+    #[cfg(test)]
+    pub on_change: Option<fn(u64, bool)>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // tests; the migration later
 impl Boxes {
     /// Raises the count, puts a `-b` scope's cgroup id in `BOXED`, then
     /// counts again. The count goes first so that no failure leaves a
@@ -489,6 +498,10 @@ impl Boxes {
                 #[cfg(test)]
                 anyhow::ensure!(!self.fail_insert, "arming the box {cgroup_id}: test");
                 self.mem.insert(cgroup_id);
+                #[cfg(test)]
+                if let Some(f) = self.on_change {
+                    f(cgroup_id, true);
+                }
             }
         }
         self.recount()
@@ -505,6 +518,10 @@ impl Boxes {
             },
             None => {
                 self.mem.remove(&cgroup_id);
+                #[cfg(test)]
+                if let Some(f) = self.on_change {
+                    f(cgroup_id, false);
+                }
             }
         }
         self.recount()
@@ -512,6 +529,7 @@ impl Boxes {
 
     /// The armed scopes' cgroup ids, in order; ids that can't be read
     /// are left out.
+    #[cfg_attr(not(test), allow(dead_code))] // tests; start-up later
     pub fn armed(&self) -> Vec<u64> {
         self.ids().unwrap_or_default()
     }

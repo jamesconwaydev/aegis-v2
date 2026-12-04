@@ -304,6 +304,31 @@ impl Systemd {
         self.ctl(&["kill", "--signal=SIGKILL", unit])
     }
 
+    /// Starts `unit` without waiting for it to finish starting.
+    pub fn start_unit(&self, unit: &str) -> Result<()> {
+        self.ctl(&["start", "--no-block", unit])
+    }
+
+    /// Stops `unit`, waiting for systemd to say it has.
+    pub fn stop_unit(&self, unit: &str) -> Result<()> {
+        self.ctl(&["stop", unit])
+    }
+
+    /// Caps `unit` at `percent` of one CPU until the next boot.
+    pub fn set_cpu_quota(&self, unit: &str, percent: u32) -> Result<()> {
+        self.ctl(&[
+            "set-property",
+            "--runtime",
+            unit,
+            &format!("CPUQuota={percent}%"),
+        ])
+    }
+
+    /// Sends SIGCONT to every process in `unit`.
+    pub fn cont(&self, unit: &str) -> Result<()> {
+        self.ctl(&["kill", "--signal=SIGCONT", unit])
+    }
+
     pub fn lift_limits(&self, unit: &str) -> Result<()> {
         self.ctl(&[
             "set-property",
@@ -578,5 +603,25 @@ mod tests {
         assert!(!s.attach("u.scope", &[k(11), k(12)]).unwrap());
         // One still alive: its failure is a failure.
         assert!(s.attach("u.scope", &[k(10), k(11)]).is_err());
+    }
+
+    #[test]
+    fn the_box_calls_are_what_systemctl_expects() {
+        take();
+        let s = Systemd::with(ok, |_, _| true);
+        s.start_unit("aegis-box@AEG-1.service").unwrap();
+        s.stop_unit("aegis-box@AEG-1.service").unwrap();
+        s.set_cpu_quota("b.scope", 25).unwrap();
+        s.cont("b.scope").unwrap();
+        let c: Vec<String> = take().iter().map(|a| a.join(" ")).collect();
+        assert_eq!(
+            c,
+            [
+                "start --no-block aegis-box@AEG-1.service",
+                "stop aegis-box@AEG-1.service",
+                "set-property --runtime b.scope CPUQuota=25%",
+                "kill --signal=SIGCONT b.scope",
+            ]
+        );
     }
 }

@@ -682,6 +682,32 @@ mod tests {
         assert_eq!(d.score, 20.0);
     }
 
+    /// The shipped allowlist, as the package installs it.
+    fn shipped() -> Config {
+        #[derive(serde::Deserialize)]
+        struct Shipped {
+            allowlist: crate::config::Allowlist,
+        }
+        let s: Shipped =
+            toml::from_str(include_str!("../../packaging/allowlist.d/00-default.toml")).unwrap();
+        Config {
+            allowlist: s.allowlist,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn criu_is_scored_as_any_other_binary() {
+        // The shipped allowlist doesn't trust criu: only the criu of a
+        // migration under way goes unscored, and the pipeline decides that.
+        let mut criu = proc(4321, "/usr/sbin/criu", "criu", rpm("criu"));
+        criu.uid = 0;
+        let d = Scorer::new(&shipped()).observe(&criu, &[&bash()], ptrace_daemon(), None, S);
+        assert_eq!(d.score, 45.0, "{d:?}");
+        let d = Scorer::new(&shipped()).observe(&criu, &[&bash()], Signal::MemfdCreate, None, S);
+        assert_eq!(d.score, 20.0, "{d:?}");
+    }
+
     #[test]
     fn verified_gdb_ptrace_of_daemon_scores_0() {
         let gdb = proc(80, "/usr/bin/gdb", "gdb", rpm("gdb"));
