@@ -12,9 +12,10 @@ cargo xtask build --release                 # your machine's architecture
 cargo xtask build --arch x86_64 --release   # the other one
 ```
 
-The binaries land in `dist/<arch>/aegisd`, `dist/<arch>/aegisctl` and
-`dist/<arch>/aegis-honeypot`. The honeypot builds in a cargo run of its
-own, so a dependency feature it needs can't hide behind one of aegisd's.
+The binaries land in `dist/<arch>/aegisd`, `dist/<arch>/aegisctl`,
+`dist/<arch>/aegis-honeypot` and `dist/<arch>/aegis-box`. The honeypot and
+the box helper each build in a cargo run of their own, so a dependency
+feature one needs can't hide behind one of aegisd's.
 Drop `--release` for a debug build.
 
 The first run builds the image, which takes a few minutes. After that a clean
@@ -347,6 +348,9 @@ whatever bytes it's handed:
 | `smtp_command` | honeypot SMTP lines and AUTH answers; the end of a message |
 | `spool_session` | a `session.json` from the honeypot's spool into `parse` |
 | `pcap_index` | a filed `stream.pcap` into `index`, as `incidents pcap` does |
+| `box_result` | `box/result.json`, `box/job.json` into `BoxResult`, `Job` |
+| `box_mounts` | `box/mounts.json`, `box/seeded.json` into `Mounts`, `Seeded` |
+| `box_mountinfo` | a tree's mountinfo into `parse`, `plan` and `record` |
 
 The fuzz crate sits outside the workspace, because cargo-fuzz needs
 nightly. Its `rust-toolchain.toml` pins the same nightly the image

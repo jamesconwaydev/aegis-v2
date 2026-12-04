@@ -13,6 +13,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aegis-box"
+version = "0.3.0"
+dependencies = [
+ "aegis-common",
+ "aegis-proto",
+ "libc",
+]
+
+[[package]]
 name = "aegis-common"
 version = "0.3.0"
 dependencies = [
@@ -50,6 +59,7 @@ dependencies = [
 name = "aegis-proto"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]

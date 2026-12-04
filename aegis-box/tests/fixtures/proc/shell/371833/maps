@@ -1,0 +1,35 @@
+aaaadfbe0000-aaaadfd26000 r-xp 00000000 fc:03 25170180                   /usr/bin/bash
+aaaadfd3c000-aaaadfd40000 r--p 0014c000 fc:03 25170180                   /usr/bin/bash
+aaaadfd40000-aaaadfd49000 rw-p 00150000 fc:03 25170180                   /usr/bin/bash
+aaaadfd49000-aaaadfd54000 rw-p 00000000 00:00 0 
+aaaae5cf9000-aaaae5d1a000 rw-p 00000000 00:00 0                          [heap]
+ffffb7600000-ffffb7878000 r--p 00000000 fc:03 8407802                    /usr/lib/locale/en_US.utf8/LC_COLLATE
+ffffb79d7000-ffffb7a30000 r--p 00000000 fc:03 44560                      /usr/lib/locale/C.utf8/LC_CTYPE
+ffffb7a30000-ffffb7bcd000 r-xp 00000000 fc:03 25568995                   /usr/lib64/libc.so.6
+ffffb7bcd000-ffffb7bdd000 ---p 0019d000 fc:03 25568995                   /usr/lib64/libc.so.6
+ffffb7bdd000-ffffb7be0000 r--p 0019d000 fc:03 25568995                   /usr/lib64/libc.so.6
+ffffb7be0000-ffffb7be2000 rw-p 001a0000 fc:03 25568995                   /usr/lib64/libc.so.6
+ffffb7be2000-ffffb7be9000 rw-p 00000000 00:00 0 
+ffffb7bf0000-ffffb7c17000 r-xp 00000000 fc:03 25912020                   /usr/lib64/libtinfo.so.6.4
+ffffb7c17000-ffffb7c2c000 ---p 00027000 fc:03 25912020                   /usr/lib64/libtinfo.so.6.4
+ffffb7c2c000-ffffb7c30000 r--p 0002c000 fc:03 25912020                   /usr/lib64/libtinfo.so.6.4
+ffffb7c30000-ffffb7c31000 rw-p 00030000 fc:03 25912020                   /usr/lib64/libtinfo.so.6.4
+ffffb7c34000-ffffb7c3b000 r--s 00000000 fc:03 26008066                   /usr/lib64/gconv/gconv-modules.cache
+ffffb7c3b000-ffffb7c64000 r-xp 00000000 fc:03 16986089                   /usr/lib/ld-linux-aarch64.so.1
+ffffb7c65000-ffffb7c66000 r--p 00000000 fc:03 8407807                    /usr/lib/locale/en_US.utf8/LC_NUMERIC
+ffffb7c66000-ffffb7c67000 r--p 00000000 fc:03 8416425                    /usr/lib/locale/en_US.utf8/LC_TIME
+ffffb7c67000-ffffb7c68000 r--p 00000000 fc:03 8416423                    /usr/lib/locale/en_US.utf8/LC_MONETARY
+ffffb7c68000-ffffb7c69000 r--p 00000000 fc:03 8416387                    /usr/lib/locale/en_US.utf8/LC_MESSAGES/SYS_LC_MESSAGES
+ffffb7c69000-ffffb7c6a000 r--p 00000000 fc:03 17014733                   /usr/lib/locale/en_US.utf8/LC_PAPER
+ffffb7c6a000-ffffb7c6c000 rw-p 00000000 00:00 0 
+ffffb7c6c000-ffffb7c6d000 r--p 00000000 fc:03 8407806                    /usr/lib/locale/en_US.utf8/LC_NAME
+ffffb7c6d000-ffffb7c6e000 r--p 00000000 fc:03 8416420                    /usr/lib/locale/en_US.utf8/LC_ADDRESS
+ffffb7c6e000-ffffb7c6f000 r--p 00000000 fc:03 8416424                    /usr/lib/locale/en_US.utf8/LC_TELEPHONE
+ffffb7c6f000-ffffb7c70000 r--p 00000000 fc:03 8416422                    /usr/lib/locale/en_US.utf8/LC_MEASUREMENT
+ffffb7c70000-ffffb7c71000 r--p 00000000 fc:03 8416421                    /usr/lib/locale/en_US.utf8/LC_IDENTIFICATION
+ffffb7c71000-ffffb7c73000 rw-p 00000000 00:00 0 
+ffffb7c73000-ffffb7c77000 r--p 00000000 00:00 0                          [vvar]
+ffffb7c77000-ffffb7c79000 r-xp 00000000 00:00 0                          [vdso]
+ffffb7c79000-ffffb7c7b000 r--p 0002e000 fc:03 16986089                   /usr/lib/ld-linux-aarch64.so.1
+ffffb7c7b000-ffffb7c7d000 rw-p 00030000 fc:03 16986089                   /usr/lib/ld-linux-aarch64.so.1
+ffffecd56000-ffffecd77000 rw-p 00000000 00:00 0                          [stack]

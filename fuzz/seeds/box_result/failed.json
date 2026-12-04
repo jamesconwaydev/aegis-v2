@@ -1,0 +1,1 @@
+{"ok":false,"stage":"dump","error":"criu dump exited 1: Can't lookup mount=38 for fd=0 path=/dev/null","init_pid":0,"init_start_time_ns":0,"cgroup_id":0,"root_exe_sha256":null,"ms":{"dump":40}}

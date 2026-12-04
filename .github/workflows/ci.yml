@@ -147,7 +147,7 @@ jobs:
       - run: |
           # shellcheck disable=SC2016
           .github/in-image.sh '
-            cargo build --locked -p aegisd -p aegisctl &&
+            cargo build --locked -p aegisd -p aegisctl -p aegis-box &&
             for f in target/debug/build/aegisd-*/out/aegis; do
               echo "$f" && llvm-readelf -h "$f" | grep -q "Machine: *EM_BPF" || exit 1
             done'

@@ -1,0 +1,12 @@
+612 480 0:72 / / rw,relatime - overlay overlay rw,context="system_u:object_r:container_file_t:s0:c214,c839",lowerdir=/var/lib/containers/storage/overlay/l/5QZ2ODNJ3W7PLRXK,upperdir=/var/lib/containers/storage/overlay/9b1e04c2/diff,workdir=/var/lib/containers/storage/overlay/9b1e04c2/work
+613 612 0:74 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+614 612 0:75 / /dev rw,nosuid - tmpfs tmpfs rw,context="system_u:object_r:container_file_t:s0:c214,c839",size=65536k,mode=755,inode64
+615 612 0:76 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro,seclabel
+616 614 0:77 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,context="system_u:object_r:container_file_t:s0:c214,c839",gid=5,mode=620,ptmxmode=666
+617 614 0:73 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw,seclabel
+618 612 0:29 /containers/storage/overlay-containers/9b1e04c2/userdata/.containerenv /run/.containerenv rw,nosuid,nodev - tmpfs tmpfs rw,seclabel,size=746464k,nr_inodes=819200,mode=755,inode64
+619 612 0:29 /containers/storage/overlay-containers/9b1e04c2/userdata/resolv.conf /etc/resolv.conf rw,nosuid,nodev - tmpfs tmpfs rw,seclabel,size=746464k,nr_inodes=819200,mode=755,inode64
+620 612 0:29 /containers/storage/overlay-containers/9b1e04c2/userdata/hostname /etc/hostname rw,nosuid,nodev - tmpfs tmpfs rw,seclabel,size=746464k,nr_inodes=819200,mode=755,inode64
+621 614 0:71 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,context="system_u:object_r:container_file_t:s0:c214,c839",size=64000k,inode64
+622 615 0:30 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw,seclabel
+623 612 252:3 /srv/data /data rw,relatime - xfs /dev/vda3 rw,seclabel,attr2,inode64,logbufs=8,logbsize=32k,noquota

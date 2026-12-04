@@ -17,6 +17,7 @@ members = ["."]
 libfuzzer-sys = "0.4.13"
 aegisd = { path = "../aegisd" }
 aegis-proto = { path = "../aegis-proto" }
+aegis-box = { path = "../aegis-box" }
 aegis-honeypot = { path = "../aegis-honeypot" }
 serde_json = "1"
 
@@ -121,6 +122,27 @@ bench = false
 [[bin]]
 name = "pcap_index"
 path = "fuzz_targets/pcap_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "box_result"
+path = "fuzz_targets/box_result.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "box_mounts"
+path = "fuzz_targets/box_mounts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "box_mountinfo"
+path = "fuzz_targets/box_mountinfo.rs"
 test = false
 doc = false
 bench = false

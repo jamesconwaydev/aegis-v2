@@ -1,0 +1,30 @@
+aaaadac50000-aaaadac56000 r-xp 00000000 fc:03 25272649                   /usr/bin/sleep
+aaaadac6f000-aaaadac70000 r--p 0000f000 fc:03 25272649                   /usr/bin/sleep
+aaaadac70000-aaaadac71000 rw-p 00010000 fc:03 25272649                   /usr/bin/sleep
+aaaae4124000-aaaae4145000 rw-p 00000000 00:00 0                          [heap]
+ffff95600000-ffff95878000 r--p 00000000 fc:03 8407802                    /usr/lib/locale/en_US.utf8/LC_COLLATE
+ffff958e0000-ffff95939000 r--p 00000000 fc:03 44560                      /usr/lib/locale/C.utf8/LC_CTYPE
+ffff95939000-ffff95940000 r--s 00000000 fc:03 26008066                   /usr/lib64/gconv/gconv-modules.cache
+ffff95940000-ffff95add000 r-xp 00000000 fc:03 25568995                   /usr/lib64/libc.so.6
+ffff95add000-ffff95aed000 ---p 0019d000 fc:03 25568995                   /usr/lib64/libc.so.6
+ffff95aed000-ffff95af0000 r--p 0019d000 fc:03 25568995                   /usr/lib64/libc.so.6
+ffff95af0000-ffff95af2000 rw-p 001a0000 fc:03 25568995                   /usr/lib64/libc.so.6
+ffff95af2000-ffff95af9000 rw-p 00000000 00:00 0 
+ffff95afe000-ffff95b27000 r-xp 00000000 fc:03 16986089                   /usr/lib/ld-linux-aarch64.so.1
+ffff95b28000-ffff95b29000 r--p 00000000 fc:03 8407807                    /usr/lib/locale/en_US.utf8/LC_NUMERIC
+ffff95b29000-ffff95b2a000 r--p 00000000 fc:03 8416425                    /usr/lib/locale/en_US.utf8/LC_TIME
+ffff95b2a000-ffff95b2b000 r--p 00000000 fc:03 8416423                    /usr/lib/locale/en_US.utf8/LC_MONETARY
+ffff95b2b000-ffff95b2c000 r--p 00000000 fc:03 8416387                    /usr/lib/locale/en_US.utf8/LC_MESSAGES/SYS_LC_MESSAGES
+ffff95b2c000-ffff95b2d000 r--p 00000000 fc:03 17014733                   /usr/lib/locale/en_US.utf8/LC_PAPER
+ffff95b2d000-ffff95b2f000 rw-p 00000000 00:00 0 
+ffff95b2f000-ffff95b30000 r--p 00000000 fc:03 8407806                    /usr/lib/locale/en_US.utf8/LC_NAME
+ffff95b30000-ffff95b31000 r--p 00000000 fc:03 8416420                    /usr/lib/locale/en_US.utf8/LC_ADDRESS
+ffff95b31000-ffff95b32000 r--p 00000000 fc:03 8416424                    /usr/lib/locale/en_US.utf8/LC_TELEPHONE
+ffff95b32000-ffff95b33000 r--p 00000000 fc:03 8416422                    /usr/lib/locale/en_US.utf8/LC_MEASUREMENT
+ffff95b33000-ffff95b34000 r--p 00000000 fc:03 8416421                    /usr/lib/locale/en_US.utf8/LC_IDENTIFICATION
+ffff95b34000-ffff95b36000 rw-p 00000000 00:00 0 
+ffff95b36000-ffff95b3a000 r--p 00000000 00:00 0                          [vvar]
+ffff95b3a000-ffff95b3c000 r-xp 00000000 00:00 0                          [vdso]
+ffff95b3c000-ffff95b3e000 r--p 0002e000 fc:03 16986089                   /usr/lib/ld-linux-aarch64.so.1
+ffff95b3e000-ffff95b40000 rw-p 00030000 fc:03 16986089                   /usr/lib/ld-linux-aarch64.so.1
+fffffbd79000-fffffbd9a000 rw-p 00000000 00:00 0                          [stack]
