@@ -28,6 +28,7 @@ use anyhow::{anyhow, Context, Result};
 use super::honeypot::{cgroup_dir, pick_addr};
 use super::{act, q_unit, state, tgids, EnforceJob, Enforcer, QUARANTINE_SLICE};
 use crate::config::{Config, FilesystemMode};
+use crate::enforce::nft::Nft;
 use crate::enforce::systemd::{in_unit, Systemd};
 use crate::incident::{ActionRecord, IncidentId};
 use crate::proctable::ProcKey;
@@ -58,6 +59,9 @@ const CHANGED: &str = "tree changed during migration";
 /// The detail on a cutover refused because the original's scope wasn't
 /// frozen just before its kill.
 const THAWED: &str = "original not frozen at cutover";
+/// The detail when a pending cutover's kill waits because -k holds a
+/// process that isn't the original.
+const HELD_BACK: &str = "kill held back: a process in -k isn't the original";
 /// The detail on a cutover whose kill hasn't landed yet.
 const PENDING: &str = "kill sent, original not yet gone";
 
@@ -166,6 +170,9 @@ pub struct Reads {
     pub cgroup: fn(u32) -> Option<String>,
     /// A process's parent tgid.
     pub ppid: fn(u32) -> Option<u32>,
+    /// Whether a dumped original is provably gone, given its tgid and
+    /// start time. Anything /proc can't say counts as alive.
+    pub gone: fn(u32, u64) -> bool,
     /// A process's start time, in the probe's clock as /proc gives it.
     pub start: fn(u32) -> Option<u64>,
     /// Every tgid with a process or thread in a cgroup directory or
@@ -182,6 +189,7 @@ impl Default for Reads {
             cgroup: |t| std::fs::read_to_string(format!("/proc/{t}/cgroup")).ok(),
             ppid: |t| crate::pipeline::proc_stat(t).map(|s| s.0),
             members: cgroup_members,
+            gone: original_gone,
             start: |t| crate::pipeline::proc_stat(t).map(|s| s.1),
         }
     }
@@ -227,6 +235,64 @@ fn cgroup_members(dir: &str) -> Option<Vec<u32>> {
     out.sort_unstable();
     out.dedup();
     Some(out)
+}
+
+fn original_gone(tgid: u32, start: u64) -> bool {
+    gone_in(
+        Path::new("/proc"),
+        tgid,
+        start,
+        crate::pipeline::stat_matches,
+    )
+}
+
+/// Whether /proc (at `proc`) proves the process `tgid` that started at
+/// `start` gone: no such pid, the pid now someone else's, or a zombie
+/// whose every thread is dead. Any other error, or text that doesn't
+/// parse, counts as alive: the box must never open over a live original.
+pub(super) fn gone_in(
+    proc: &Path,
+    tgid: u32,
+    start: u64,
+    matches: fn(&str, u64) -> Option<bool>,
+) -> bool {
+    let absent = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+    };
+    let dir = proc.join(tgid.to_string());
+    let stat = match std::fs::read_to_string(dir.join("stat")) {
+        Ok(s) => s,
+        Err(e) => return absent(&e),
+    };
+    match matches(&stat, start) {
+        Some(true) => {}
+        Some(false) => return true,
+        None => return false,
+    }
+    if !dead_state(&stat) {
+        return false;
+    }
+    // A zombie leader can still have live threads.
+    let tasks = match std::fs::read_dir(dir.join("task")) {
+        Ok(t) => t,
+        Err(e) => return absent(&e),
+    };
+    for t in tasks {
+        let Ok(t) = t else { return false };
+        match std::fs::read_to_string(t.path().join("stat")) {
+            Ok(s) if dead_state(&s) => {}
+            Err(e) if absent(&e) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether stat text's state is zombie (Z) or dead (X).
+fn dead_state(stat: &str) -> bool {
+    stat.rfind(')')
+        .and_then(|i| stat[i + 1..].split_whitespace().next())
+        .is_some_and(|s| matches!(s, "Z" | "X"))
 }
 
 fn avail_mb() -> Option<u64> {
@@ -942,7 +1008,7 @@ impl Enforcer {
     fn alive_originals(&self, job: &Job) -> Vec<ProcKey> {
         keys(job)
             .into_iter()
-            .filter(|k| (self.reads.alive)(k.tgid, k.start_time_ns))
+            .filter(|k| !(self.reads.gone)(k.tgid, k.start_time_ns))
             .collect()
     }
 
@@ -960,21 +1026,95 @@ impl Enforcer {
         }
     }
 
-    /// Kills `alive` by pid and start time, not by -q, which may hold a
-    /// newcomer: they go into their own scope (systemd checks each start
-    /// time) and that is killed. One already sent SIGKILL dies as it
-    /// lands; one that left -q has the hold on it until then.
-    fn kill_originals(&mut self, id: &str, alive: &[ProcKey]) {
+    /// Kills `alive` by pid and start time, never by -q, which may hold
+    /// a newcomer: they're moved into a scope of their own (systemd moves
+    /// only a pid whose start time still matches), which is frozen and
+    /// cut off before anything else, and then killed. A failed kill leaves
+    /// them frozen there. Everyone in it is checked once more just before
+    /// the kill: a stranger (a pid reused since) holds the kill back this
+    /// tick, recorded once. A record to add, if any.
+    fn kill_originals(&mut self, id: &str, alive: &[ProcKey]) -> Option<ActionRecord> {
         let k = k_unit(id);
-        let moved = match self.sys.is_populated(QUARANTINE_SLICE, &k) {
-            Ok(true) => self.sys.attach(&k, alive).map(drop),
-            _ => self.sys.start_scope(&k, QUARANTINE_SLICE, alive, None),
+        let exists = (self.cgroup_id)(&cgroup_dir(&k)).is_ok();
+        let moved = if exists {
+            self.sys.attach(&k, alive).map(drop)
+        } else {
+            self.sys.start_scope(&k, QUARANTINE_SLICE, alive, None)
         };
         if let Err(e) = moved {
             eprintln!("aegisd: {id}: moving the original into {k} to kill it: {e:#}");
         }
+        let frozen =
+            self.freeze(&k).ok && matches!(self.sys.is_frozen(QUARANTINE_SLICE, &k), Ok(true));
+        if !frozen {
+            eprintln!("aegisd: {id}: {k} isn't frozen; its kill waits for the next tick");
+            return None;
+        }
+        if !self.k_rules.contains_key(id) {
+            let a = self.add_drop(&k);
+            match a.nft_handle {
+                Some(h) if a.ok => {
+                    self.k_rules.insert(id.into(), h);
+                }
+                _ => {
+                    eprintln!(
+                        "aegisd: {id}: {k}'s drop rule: {}",
+                        a.error.unwrap_or_default()
+                    );
+                    return None;
+                }
+            }
+        }
+        let ours: std::collections::HashMap<u32, u64> =
+            alive.iter().map(|p| (p.tgid, p.start_time_ns)).collect();
+        let strangers: Vec<String> = match (self.reads.members)(&cgroup_dir(&k)) {
+            None => vec!["unreadable".into()],
+            Some(m) => m
+                .into_iter()
+                .filter(|t| ours.get(t).is_none_or(|s| (self.reads.gone)(*t, *s)))
+                .map(|t| t.to_string())
+                .collect(),
+        };
+        if !strangers.is_empty() {
+            let why = format!("{k} holds {}, not the original", strangers.join(", "));
+            eprintln!("aegisd: {id}: kill held back: {why}");
+            let said = self
+                .actions(id)
+                .iter()
+                .any(|a| a.detail.as_deref() == Some(HELD_BACK));
+            if said {
+                return None;
+            }
+            let mut a = act("box_cutover", Some(&k), vec![], Err(anyhow!("{why}")));
+            a.detail = Some(HELD_BACK.into());
+            return Some(a);
+        }
         if let Err(e) = self.sys.kill(&k) {
             eprintln!("aegisd: {id}: killing {k}: {e:#}");
+        }
+        None
+    }
+
+    /// Once no original is left: the -k scope stopped and its drop rule
+    /// removed, by the handle it was added with, only if nft still shows
+    /// that handle for it.
+    fn clear_k(&mut self, id: &str) {
+        let k = k_unit(id);
+        if let Some(h) = self.k_rules.remove(id) {
+            let cg = Nft::scope_cgroup(QUARANTINE_SLICE, &k);
+            if let Ok(Some(l)) = self.nft.list() {
+                if Nft::handles(&l, &cg).contains(&h) || Nft::unresolved(&l).contains(&h) {
+                    let chain = Nft::chain_of(&l, h).to_string();
+                    if let Err(e) = self.nft.remove(&chain, h) {
+                        eprintln!("aegisd: {id}: removing {k}'s drop rule: {e:#}");
+                    }
+                }
+            }
+        }
+        if (self.cgroup_id)(&cgroup_dir(&k)).is_ok() {
+            if let Err(e) = self.sys.stop_unit(&k) {
+                eprintln!("aegisd: {id}: stopping {k}: {e:#}");
+            }
         }
     }
 
@@ -1109,6 +1249,7 @@ impl Enforcer {
     /// copies are let run.
     fn cut_over(&mut self, id: &str, armed: Armed, mut acts: Vec<ActionRecord>) {
         let (q, b) = (q_unit(id), b_unit(id));
+        self.clear_k(id);
         // A newcomer that joined while the cutover waited is no original:
         // it stays in -q, held and frozen, behind -q's drop rule.
         let empty = matches!(self.sys.is_populated(QUARANTINE_SLICE, &q), Ok(false));
@@ -1192,8 +1333,8 @@ impl Enforcer {
                 if let Some(a) = self.pending.remove(&id) {
                     self.cut_over(&id, a, Vec::new());
                 }
-            } else {
-                self.kill_originals(&id, &alive);
+            } else if let Some(a) = self.kill_originals(&id, &alive) {
+                self.finish(&id, vec![a], None);
             }
         }
     }
@@ -1237,14 +1378,26 @@ impl Enforcer {
                     }
                 }
             }
+            let job = self.killing.get(&id).map(|a| a.job.clone());
+            let alive = job
+                .as_ref()
+                .map(|j| self.alive_originals(j))
+                .unwrap_or_default();
+            if !alive.is_empty() {
+                empty = false;
+                if let Some(a) = self.kill_originals(&id, &alive) {
+                    self.finish(&id, vec![a], None);
+                }
+            }
             if !empty {
                 continue;
             }
             let Some(a) = self.killing.remove(&id) else {
                 continue;
             };
+            self.clear_k(&id);
             let mut k = act("kill", Some(&q), vec![], Ok(None));
-            k.detail = Some("both scopes empty".into());
+            k.detail = Some("both scopes empty, every original dead".into());
             let mut acts = vec![k];
             acts.extend(self.take_down(&id, &a.job, Some(a.cgroup_id), a.job.keep_images));
             self.finish(&id, acts, None);
@@ -1264,9 +1417,24 @@ impl Enforcer {
                 .iter()
                 .any(|a| a.kind == "box_cutover" && (a.ok || a.detail.as_deref() == Some(PENDING)));
         if kill_sent {
+            let q = q_unit(id);
+            let left = if matches!(self.sys.is_populated(QUARANTINE_SLICE, &q), Ok(true)) {
+                (self.reads.members)(&cgroup_dir(&q)).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if left.is_empty() {
+                return Some(format!(
+                    "{id}: its original was sent its kill at cutover, so there is nothing on \
+                     the host to release; kill it instead"
+                ));
+            }
+            let n: Vec<String> = left.iter().map(u32::to_string).collect();
             return Some(format!(
-                "{id}: its original was sent its kill at cutover, so there is nothing on \
-                 the host to release; kill it instead"
+                "{id}: its original was sent its kill at cutover; {q} still holds {}, which \
+                 joined later and is frozen there. aegisctl incidents kill ends those and the \
+                 box too; to end only them, run systemctl kill --signal=SIGKILL {q}",
+                n.join(", ")
             ));
         }
         let parasite = prior
@@ -1299,8 +1467,9 @@ impl Enforcer {
             k.detail = Some("killed".into());
             acts.push(k);
         }
-        let done = self.wait_empty(&q) && self.wait_empty(&b);
+        let done = self.wait_empty(&q) && self.wait_empty(&b) && self.wait_dead(&a.job);
         if done {
+            self.clear_k(id);
             acts.extend(self.take_down(id, &a.job, Some(a.cgroup_id), a.job.keep_images));
         } else {
             self.killing.insert(id.into(), a);
@@ -1391,6 +1560,12 @@ pub(crate) mod tests {
         q_lingers: bool,
         /// Processes in a child cgroup of the box's scope.
         boxed_sub: Vec<u32>,
+        /// Moved into the -k scope.
+        in_k: Vec<u32>,
+        k_present: bool,
+        k_frozen: bool,
+        /// Processes in -k that are no original (a reused pid).
+        k_stranger: Vec<u32>,
         /// criu's start time reads differently each time.
         start_moves: bool,
         reads_of_start: u64,
@@ -1418,6 +1593,10 @@ pub(crate) mod tests {
                 lookalike: Vec::new(),
                 start_moves: false,
                 orig_alive: vec![10, 11],
+                in_k: Vec::new(),
+                k_present: false,
+                k_frozen: false,
+                k_stranger: Vec::new(),
                 leavers: Vec::new(),
                 q_lingers: false,
                 boxed_sub: Vec::new(),
@@ -1469,8 +1648,19 @@ pub(crate) mod tests {
                 Some(format!("0::/aegis.slice/aegis-quarantine.slice/{unit}\n"))
             },
             ppid: |t| Some(if t == 10 { 1 } else { 10 }),
+            gone: |t, _| match t {
+                10 | 11 => !w().orig_alive.contains(&t),
+                _ => false,
+            },
             // Once -q is empty systemd removes its cgroup: nothing to read.
-            members: |_| {
+            members: |d| {
+                if d.ends_with("-k.scope") {
+                    let w = w();
+                    let live = w.in_k.iter().filter(|t| w.orig_alive.contains(t));
+                    return w
+                        .k_present
+                        .then(|| live.chain(&w.k_stranger).copied().collect());
+                }
                 let w = w();
                 let gone = !w.q_pop && !w.q_lingers;
                 let left = |t: &u32| w.orig_alive.contains(t) && !w.leavers.contains(t);
@@ -1498,6 +1688,36 @@ pub(crate) mod tests {
     /// alive, and the original thawed once the helper started.
     fn world(prog: &str, a: &[String]) -> Result<String> {
         let w = w();
+        if prog.ends_with("busctl") {
+            let kk = k_unit(&w.id);
+            let pids = |from: usize| -> Vec<u32> {
+                a[from + 1..]
+                    .iter()
+                    .filter_map(|x| x.parse().ok())
+                    .collect()
+            };
+            if a.iter().any(|x| x == "StartTransientUnit") && a.contains(&kk) {
+                if w.k_present {
+                    bail!("busctl: Unit {kk} already exists.");
+                }
+                let at = a.iter().position(|x| x == "au").unwrap();
+                let n: usize = a[at + 1].parse().unwrap();
+                let moved: Vec<u32> = a[at + 2..at + 2 + n]
+                    .iter()
+                    .map(|x| x.parse().unwrap())
+                    .collect();
+                set(|w| {
+                    w.k_present = true;
+                    // A new scope starts thawed.
+                    w.k_frozen = false;
+                    w.in_k = moved;
+                });
+            } else if a.iter().any(|x| x == "AttachProcessesToUnit") && a.contains(&kk) {
+                let at = a.iter().position(|x| x == "ssau").unwrap() + 3;
+                let moved = pids(at);
+                set(|w| w.in_k.extend(moved));
+            }
+        }
         let (q, b) = (q_unit(&w.id), b_unit(&w.id));
         let a2: Vec<&str> = a.iter().map(String::as_str).collect();
         match a2[..] {
@@ -1524,9 +1744,22 @@ pub(crate) mod tests {
                 Kill::Slow => {}
                 Kill::Errs => bail!("systemctl kill: exit Some(1): Access denied"),
             },
-            ["kill", "--signal=SIGKILL", u] if u == k_unit(&w.id) && w.kill == Kill::Lands => {
-                set(|w| w.orig_alive.clear())
+            ["kill", "--signal=SIGKILL", u] if u == k_unit(&w.id) => {
+                assert!(w.k_frozen, "an original in {u} was killed unfrozen");
+                match w.kill {
+                    Kill::Lands => set(|w| {
+                        let k = w.in_k.clone();
+                        w.orig_alive.retain(|p| !k.contains(p));
+                    }),
+                    Kill::Slow => {}
+                    Kill::Errs => bail!("systemctl kill: exit Some(1): Access denied"),
+                }
             }
+            ["freeze", u] if u == k_unit(&w.id) => set(|w| w.k_frozen = true),
+            ["stop", u] if u == k_unit(&w.id) => set(|w| {
+                w.k_present = false;
+                w.in_k.clear();
+            }),
             ["kill", "--signal=SIGKILL", u] if u == b && !w.b_kill_slow => set(|w| w.b_pop = false),
             ["kill", "--signal=SIGCONT", u] if u == b && w.fail_cont => {
                 bail!("systemctl kill: exit Some(1): Access denied")
@@ -1549,7 +1782,15 @@ pub(crate) mod tests {
             (w.q_pop, w.q_pop && w.q_frozen)
         };
         if path.contains("-k.scope") {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+            let live = w.in_k.iter().any(|t| w.orig_alive.contains(t)) || !w.k_stranger.is_empty();
+            if !w.k_present {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+            }
+            return Ok(format!(
+                "populated {}\nfrozen {}\n",
+                u8::from(live),
+                u8::from(w.k_frozen)
+            ));
         }
         let lingers = !path.contains("-b.scope") && w.q_lingers;
         if !pop && !lingers {
@@ -1600,6 +1841,9 @@ pub(crate) mod tests {
         f.e.marks = Some(f.dir.join("observing"));
         // Only a box's own scope has the box's cgroup id.
         f.e.cgroup_id = |d| {
+            if d.ends_with("-k.scope") && !w().k_present {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
             let b = d.contains("/aegis-quarantine.slice/") && d.ends_with("-b.scope");
             Ok(if b { 99 } else { 7 })
         };
@@ -1805,6 +2049,7 @@ pub(crate) mod tests {
             cgroup: |_| None,
             ppid: |_| panic!("stat read"),
             members: |_| panic!("cgroup.procs read"),
+            gone: |_, _| panic!("liveness read"),
             start: |_| panic!("stat read"),
         }
     }
@@ -2271,10 +2516,10 @@ pub(crate) mod tests {
         let c = calls(&take());
         let kill = format!("systemctl kill {}", k_unit(&f.id));
         assert_eq!(c.iter().filter(|c| **c == kill).count(), 3, "{c:?}");
+        let q = q_unit(&f.id);
         assert!(
-            c.iter()
-                .all(|c| *c == kill || c == "nft -a list" || c.starts_with("busctl call")),
-            "the originals' kill again and the check, nothing else: {c:?}"
+            !c.iter().any(|c| c.contains(&q) || c.contains("SIGCONT")),
+            "nothing to -q, nothing to the box: {c:?}"
         );
         assert_eq!(names(&f).len(), n, "no second record");
         land();
@@ -2954,7 +3199,11 @@ pub(crate) mod tests {
         f.e.run(EnforceJob::Reassert);
         let c = calls(&take());
         assert!(!c.iter().any(|c| c.contains("-b.scope")), "{c:?}");
-        assert_eq!(names(&f).len(), n);
+        // Nothing but, at most, the kill held back once.
+        let more: Vec<String> = names(&f)[n..].to_vec();
+        assert!(more.iter().all(|m| m == "!box_cutover"), "{more:?}");
+        assert!(more.len() <= 1);
+        assert_ne!(act_of(&f, "box_cutover").detail.as_deref(), Some(CHANGED));
         assert!(f.e.pending.contains_key(&f.id));
         assert!(w().b_pop);
     }
@@ -3062,5 +3311,187 @@ pub(crate) mod tests {
         arm(&mut f);
         assert!(!dir(&f).join("dump-armed").exists());
         assert!(plain(&f.e.holds));
+    }
+
+    fn proc_fixture(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("aegis-gone-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A /proc/<pid> with `state` and start tick 500, and threads.
+    fn fake_pid(proc: &Path, pid: u32, state: &str, threads: &[&str]) {
+        let stat = |s: &str| format!("{pid} (x) {s} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 500 0 0");
+        let p = proc.join(pid.to_string());
+        std::fs::create_dir_all(p.join("task")).unwrap();
+        std::fs::write(p.join("stat"), stat(state)).unwrap();
+        for (i, t) in threads.iter().enumerate() {
+            let td = p
+                .join("task")
+                .join((u32::try_from(i).unwrap() + pid).to_string());
+            std::fs::create_dir_all(&td).unwrap();
+            std::fs::write(td.join("stat"), stat(t)).unwrap();
+        }
+    }
+
+    fn at_500(stat: &str, start: u64) -> Option<bool> {
+        crate::pipeline::parse_stat(stat, 100).map(|(_, ns)| ns == start)
+    }
+
+    #[test]
+    fn an_original_is_gone_only_when_proc_says_so() {
+        let p = proc_fixture("cases");
+        let start = 5_000_000_000; // 500 ticks at 100 Hz
+        let gone = |pid| gone_in(&p, pid, start, at_500);
+        // Absent.
+        assert!(gone(100));
+        // Running, or sleeping with a zombie thread.
+        fake_pid(&p, 101, "S", &["S"]);
+        assert!(!gone(101));
+        // Its pid reused by a later process.
+        fake_pid(&p, 102, "S", &["S"]);
+        assert!(gone_in(&p, 102, start + 1_000_000_000, at_500));
+        // A zombie with every thread dead.
+        fake_pid(&p, 103, "Z", &["Z", "X"]);
+        assert!(gone(103));
+        // A zombie leader with a thread still running is alive.
+        fake_pid(&p, 104, "Z", &["Z", "R"]);
+        assert!(!gone(104));
+        // Unreadable or unparseable: alive.
+        std::fs::create_dir_all(p.join("105/stat")).unwrap();
+        assert!(!gone(105));
+        std::fs::create_dir_all(p.join("106")).unwrap();
+        std::fs::write(p.join("106/stat"), "garbage").unwrap();
+        assert!(!gone(106));
+        // A zombie whose threads can't be listed: alive.
+        std::fs::create_dir_all(p.join("107")).unwrap();
+        std::fs::write(
+            p.join("107/stat"),
+            "107 (x) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 500 0 0",
+        )
+        .unwrap();
+        std::fs::write(p.join("107/task"), "").unwrap();
+        assert!(!gone(107));
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn the_k_scope_is_frozen_and_cut_off_before_its_kill_and_stays_so_if_it_fails() {
+        let mut f = bx("box-k-frozen");
+        let kk = k_unit(&f.id);
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        take();
+        f.e.run(EnforceJob::Reassert);
+        let c = take();
+        let at = |p: &dyn Fn(&Vec<String>) -> bool| c.iter().position(p).unwrap();
+        let start = at(&|a| a.iter().any(|x| x == "StartTransientUnit") && a.contains(&kk));
+        let freeze = at(&|a| a.len() > 2 && a[1] == "freeze" && a[2] == kk);
+        let rule = at(&|a| a[0].ends_with("nft") && a.iter().any(|x| x.ends_with(&kk)));
+        let kill = at(&|a| a.len() > 3 && a[1] == "kill" && a[3] == kk);
+        assert!(start < freeze && freeze < rule && rule < kill, "{c:?}");
+        // The next tick finds -k there and moves into it; its kill fails.
+        set(|w| w.kill = Kill::Errs);
+        f.e.run(EnforceJob::Reassert);
+        let c = take();
+        assert!(
+            c.iter()
+                .any(|a| a.iter().any(|x| x == "AttachProcessesToUnit") && a.contains(&kk)),
+            "{c:?}"
+        );
+        let w = w();
+        assert!(w.k_frozen && !w.orig_alive.is_empty());
+        let cg = format!("aegis.slice/aegis-quarantine.slice/{kk}");
+        assert!(rules().unwrap().iter().any(|r| r.1 == cg), "-k is cut off");
+        assert!(f.e.pending.contains_key(&f.id));
+    }
+
+    #[test]
+    fn a_stranger_in_k_is_never_killed() {
+        let mut f = bx("box-k-stranger");
+        let kk = k_unit(&f.id);
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        f.e.run(EnforceJob::Reassert);
+        set(|w| w.k_stranger = vec![777]);
+        take();
+        f.e.run(EnforceJob::Reassert);
+        f.e.run(EnforceJob::Reassert);
+        let c = calls(&take());
+        assert!(!c.contains(&format!("systemctl kill {kk}")), "{c:?}");
+        let held: Vec<_> = f
+            .incident()
+            .actions
+            .into_iter()
+            .filter(|a| a.detail.as_deref().is_some_and(|d| d.contains("held back")))
+            .collect();
+        assert_eq!(held.len(), 1, "recorded once");
+        set(|w| w.k_stranger.clear());
+        f.e.run(EnforceJob::Reassert);
+        assert!(calls(&take()).contains(&format!("systemctl kill {kk}")));
+    }
+
+    #[test]
+    fn killed_counts_only_once_every_original_is_dead_and_k_is_cleaned_up() {
+        let mut f = bx("box-kill-leaver");
+        let kk = k_unit(&f.id);
+        set(|w| {
+            w.kill = Kill::Slow;
+            w.leavers = vec![11];
+        });
+        migrate(&mut f);
+        set(|w| w.kill = Kill::Lands);
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        assert!(r.is_err(), "11 still lives");
+        assert_ne!(summary(&f).as_deref(), Some("killed"));
+        take();
+        f.e.run(EnforceJob::Reassert);
+        f.e.run(EnforceJob::Reassert);
+        assert!(w().orig_alive.is_empty());
+        assert_eq!(summary(&f).as_deref(), Some("killed"));
+        let c = calls(&take());
+        assert!(c.contains(&format!("systemctl stop {kk}")), "{c:?}");
+        let cg = format!("aegis.slice/aegis-quarantine.slice/{kk}");
+        assert!(
+            !rules().unwrap().iter().any(|r| r.1 == cg),
+            "-k's rule gone"
+        );
+    }
+
+    #[test]
+    fn the_k_scope_goes_once_the_box_opens() {
+        let mut f = bx("box-k-cleanup");
+        let kk = k_unit(&f.id);
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        set(|w| w.kill = Kill::Lands);
+        f.e.run(EnforceJob::Reassert);
+        take();
+        f.e.run(EnforceJob::Reassert);
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
+        let c = calls(&take());
+        assert!(c.contains(&format!("systemctl stop {kk}")), "{c:?}");
+        let cg = format!("aegis.slice/aegis-quarantine.slice/{kk}");
+        assert!(!rules().unwrap().iter().any(|r| r.1 == cg));
+    }
+
+    #[test]
+    fn release_says_what_a_newcomer_left_in_q_is_and_how_to_end_it() {
+        let mut f = bx("box-newcomer-release");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        f.e.run(EnforceJob::Quarantine {
+            id: f.id.clone(),
+            pids: vec![k(12)],
+        });
+        set(|w| w.extra = vec![12]);
+        land();
+        f.e.run(EnforceJob::Reassert);
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
+        let id = f.id.clone();
+        let e = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply }).unwrap_err();
+        assert!(e.contains("12") && e.contains("systemctl kill"), "{e}");
     }
 }

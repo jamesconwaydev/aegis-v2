@@ -1203,6 +1203,15 @@ fn read_stat(tgid: u32) -> Option<(u32, u64)> {
     )
 }
 
+/// Whether `/proc/<tgid>/stat` text is the process that started at
+/// `start_time_ns` (the probe's clock), as `proc_start_matches` judges;
+/// None if the text doesn't parse.
+pub fn stat_matches(stat: &str, start_time_ns: u64) -> Option<bool> {
+    let (_, got) = parse_stat(stat, clk_tck())?;
+    let want = start_time_ns.saturating_add(boottime_offset_ns());
+    Some(got.abs_diff(want) <= 1_000_000_000 / clk_tck())
+}
+
 /// `read_stat` on the file's text, with `hz` clock ticks a second.
 pub fn parse_stat(stat: &str, hz: u64) -> Option<(u32, u64)> {
     // comm (field 2) is parenthesised and may hold spaces or ')': the

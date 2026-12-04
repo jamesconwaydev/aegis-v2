@@ -309,6 +309,7 @@ pub fn spawn_enforcer(
         boxed: HashMap::new(),
         killing: HashMap::new(),
         draining: HashMap::new(),
+        k_rules: HashMap::new(),
         dumpers: bx.dumpers,
         jobs: Some(tx),
         closing: h.closing.clone(),
@@ -588,6 +589,8 @@ pub struct Enforcer {
     /// Boxes taken down that haven't emptied: never disarmed while
     /// populated, killed again each tick, torn down once empty.
     draining: HashMap<String, Armed>,
+    /// The drop rule handle of each incident's -k scope.
+    k_rules: HashMap<String, u64>,
     /// Shared with the pipeline: the criu of each armed dump, unscored.
     dumpers: crate::pipeline::Dumpers,
     /// Where a migration's watcher sends its jobs; None in tests, which
@@ -1749,6 +1752,7 @@ mod tests {
             boxed: HashMap::new(),
             killing: HashMap::new(),
             draining: HashMap::new(),
+            k_rules: HashMap::new(),
             dumpers: Arc::default(),
             jobs: None,
             closing: Arc::default(),
@@ -2431,6 +2435,7 @@ mod tests {
             boxed: HashMap::new(),
             killing: HashMap::new(),
             draining: HashMap::new(),
+            k_rules: HashMap::new(),
             dumpers: Arc::default(),
             jobs: None,
             closing: Arc::default(),

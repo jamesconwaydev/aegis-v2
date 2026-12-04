@@ -314,10 +314,17 @@ can a kill that fails after signalling part of the tree. aegisd never
 kills the box over that. The copies stay stopped, the original stays
 frozen with its drop rule, and one failed `box_cutover` with `detail`
 "kill sent, original not yet gone" goes on the record. Every 10 seconds
-aegisd sends the kill again, to the original's processes alone: it
-moves any still alive into `aegis-incident-<id>-k.scope` and kills
-that. The moment the last of them is dead, it finishes the cutover and
-opens the box. Until then STATE says `quarantined`.
+aegisd sends the kill again, to the original's processes alone. It
+moves any still alive into `aegis-incident-<id>-k.scope`, freezes that
+scope and gives it a drop rule before anything else, checks that
+everything in it is still one of the original's processes, and only
+then kills it. If something else turns up there (a pid reused since),
+the kill waits for the next tick and a failed `box_cutover` with
+`detail` "kill held back" says so, once. A process counts as dead only
+when `/proc` says it's gone, or it's a zombie with no live thread. A
+read that fails any other way counts as alive. The moment the last of
+them is dead, aegisd stops the `-k` scope, removes its rule, finishes
+the cutover and opens the box. Until then STATE says `quarantined`.
 
 It's every process of the original that counts, not the scope: one
 moved out of `-q` before the kill still holds the cutover back. And a
@@ -325,13 +332,20 @@ newcomer that joins `-q` while the cutover waits doesn't stop it. The
 original is already dying and the copy is all that will be left, so
 the box opens anyway. The newcomer stays in `-q`, held and frozen,
 with `-q`'s drop rule kept, and the `box_cutover` entry names it in
-its `detail`.
+its `detail`. Release is refused, and the reply names what's in `-q`.
+`aegisctl incidents kill` ends the newcomer and the box together. To
+end only the newcomer and keep the box running, kill its scope
+yourself:
+
+```sh
+systemctl kill --signal=SIGKILL aegis-incident-<id>-q.scope
+```
 
 The original has had its kill by now, so you can't release it. You can
 kill the incident, which kills both scopes. The kill only counts once
-both are empty: until then the reply says so, STATE doesn't say
-`killed`, aegisd sends the kill again every 10 seconds, and you can ask
-for it again yourself.
+both are empty and every process of the original is dead: until then
+the reply says so, STATE doesn't say `killed`, aegisd sends the kill
+again every 10 seconds, and you can ask for it again yourself.
 
 `systemctl show` on a `scope` or `attach` unit reports `Delegate=yes`.
 That's deliberate: systemd only lets processes join a running scope
