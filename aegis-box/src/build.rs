@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! One job, start to end (design §4.1, §4.2 step 6, §4.5). A migrate
-//! checks everything before it creates anything. Then it builds: the
-//! image, in the host's mount namespace; then the box init, started in
-//! the -b scope, which makes the box's mount tree from the tree's own
-//! and becomes PID 1 of the box. A failed build takes down what it built
-//! and leaves the tree as it was, frozen in its -q scope.
+//! One job, start to end (design §4.1, §4.2 steps 6 to 9, §4.5). A
+//! migrate checks everything before it creates anything. Then it builds:
+//! the image, in the host's mount namespace; then the box init, started
+//! in the -b scope, which makes the box's mount tree from the tree's own
+//! and becomes PID 1 of the box. Then criu dumps the tree, restores it in
+//! the box, stopped, and the helper checks the copies. Any failure takes
+//! down what was built and leaves the tree as it was, frozen in its -q
+//! scope.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -19,7 +21,8 @@ use aegis_proto::boxed::{read_job, BoxResult, Job, JobOp, Stage};
 
 use crate::check::Tree;
 use crate::mounts::{self, Mount, Planned};
-use crate::{image, run_prog, scope, teardown, Refusal, BOX_TMPFS_MB};
+use crate::BOX_TMPFS_MB;
+use crate::{criu, ends, image, run_prog, scope, teardown, verify, ExternalEnd, Refusal};
 
 /// Overlay mount flags: `nodev` only. Not `nosuid`: setuid programs in
 /// the box behave as they did on the host.
@@ -52,13 +55,28 @@ pub const READ_ONLY: [&str; 5] = [
     "/proc/sys",
     "/proc/sysrq-trigger",
 ];
+/// Hidden in the box under an empty read-only tmpfs: Aegis's own state,
+/// where every incident's dump images and evidence live.
+pub const HIDDEN: [&str; 1] = ["/var/lib/aegis-v2"];
 /// What the box's `/dev` holds. `ptmx` is a link to the box's own
 /// devpts, never the host's node.
 pub const DEV_SET: [&str; 7] = ["null", "zero", "full", "random", "urandom", "tty", "ptmx"];
 
 /// Present from the end of the check until the result is in place:
-/// the one sign a build of this run's is in progress.
+/// the one sign a build of this run's is in progress. It holds the stage
+/// the run is in.
 pub const BUILDING: &str = "building";
+/// The dump handshake with aegisd (design §4.3): the helper writes
+/// criu's PID here before criu runs, and starts criu only once aegisd
+/// has put the tree's holds in the dump state naming that PID and says
+/// so with `DUMP_ARMED`.
+pub const CRIU_PID: &str = "criu.pid";
+pub const DUMP_ARMED: &str = "dump-armed";
+/// How long aegisd has to arm the dump.
+pub const ARM_LIMIT: Duration = Duration::from_secs(10);
+/// How long criu has for the dump, and for the restore.
+const DUMP_LIMIT: Duration = Duration::from_secs(40);
+const RESTORE_LIMIT: Duration = Duration::from_secs(40);
 /// Owner and mode of every node in the box's `/dev`.
 pub const DEV_UID: u32 = 0;
 pub const DEV_GID: u32 = 0;
@@ -97,6 +115,19 @@ pub trait Host {
         tree: &Tree,
         plan: &[(Mount, Planned)],
     ) -> Result<Started, String>;
+    /// The sha256 of process `tgid`'s executable, in hex.
+    fn exe_sha256(&mut self, tgid: u32) -> Result<String, String>;
+    /// Dumps the frozen tree into `box/criu/`; on any outcome its scope is
+    /// frozen again first.
+    fn dump(&mut self, dir: &Path, job: &Job, tree: &Tree) -> Result<(), String>;
+    /// Restores it in the box, stopped.
+    fn restore(&mut self, dir: &Path) -> Result<(), String>;
+    /// Checks the copies, and the originals again.
+    fn verify(&mut self, id: &str, tree: &Tree, s: &Started) -> Result<(), String>;
+    /// Freezes the tree's -q scope again.
+    fn refreeze(&mut self, id: &str) -> Result<(), String>;
+    /// Whether every original is as it was before criu was let near it.
+    fn resumable(&mut self) -> bool;
     fn teardown(&mut self, dir: &Path, id: &str, keep_images: bool) -> Vec<String>;
 }
 
@@ -131,6 +162,9 @@ pub fn run_job(incidents: &Path, id: &str, host: &mut dyn Host) -> i32 {
     }
     match job.op {
         JobOp::Migrate => {
+            // Before criu can exist: the unit's stop reaches this process
+            // alone (KillMode=mixed), and is taken at the next safe point.
+            block_term();
             let (r, marked) = migrate(&dir, id, &job, host);
             let code = finish(&dir, &r);
             // Only once the result is in place: until then a stop cleans up.
@@ -187,11 +221,20 @@ pub fn stop_job(incidents: &Path, id: &str, service_result: &str, host: &mut dyn
     if dir.join("result.json").exists() {
         return i32::from(std::fs::remove_file(&marker).is_err());
     }
-    let left = cleanup(&dir, id, host);
-    let r = BoxResult::failure(
-        Stage::Build,
-        &format!("the helper stopped while building ({service_result})"),
-    );
+    // criu may have been stopped mid-dump, with the tree's scope thawed.
+    let frozen = host.refreeze(id);
+    let stage = match std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .as_str()
+    {
+        "dump" => Stage::Dump,
+        "restore" => Stage::Restore,
+        "verify" => Stage::Verify,
+        _ => Stage::Build,
+    };
+    let mut left = cleanup(&dir, id, host, false);
+    left.extend(frozen.err());
+    let r = BoxResult::failure(stage, &format!("the helper stopped ({service_result})"));
     match write_json(&dir, "result.json", serde_json::to_vec(&r)) {
         Ok(()) => {
             let _ = std::fs::remove_file(&marker);
@@ -228,7 +271,7 @@ fn ms_since(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-type Checked = (Tree, Vec<(Mount, Planned)>, Vec<Mount>);
+type Checked = (Tree, Vec<(Mount, Planned)>, Vec<Mount>, String);
 
 /// Every check, before anything is created.
 fn check(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> Result<Checked, String> {
@@ -236,18 +279,28 @@ fn check(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> Result<Checked
         return Err(format!("{what} is left from an earlier attempt"));
     }
     let tree = host.qualify(job).map_err(|r| r.to_string())?;
+    // Its stand-in would be the file opened in the box, which has no such
+    // mount; only a sandboxed unit's tree has one, and those aren't boxed.
+    if tree
+        .external
+        .iter()
+        .any(|e| matches!(e, ExternalEnd::File { .. }))
+    {
+        return Err("the tree has a file open on a mount its namespace doesn't have".into());
+    }
+    let sha = host.exe_sha256(tree.root.tgid)?;
     let plan = mounts::plan(&tree.mounts, &tree.used_mounts).map_err(|r| r.to_string())?;
     if !host.free_space_ok(dir, tree.rss_bytes, job.overlay_mb) {
         return Err("there isn't room for the image, the dump and 1 GiB to spare".into());
     }
     host.criu_ok()?;
     let host_mounts = host.host_mounts()?;
-    Ok((tree, plan, host_mounts))
+    Ok((tree, plan, host_mounts, sha))
 }
 
 fn migrate(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> (BoxResult, bool) {
     let t0 = Instant::now();
-    let (tree, plan, host_mounts) = match check(dir, id, job, host) {
+    let (tree, plan, host_mounts, sha) = match check(dir, id, job, host) {
         Ok(c) => c,
         Err(e) => return (BoxResult::failure(Stage::Check, &e), false),
     };
@@ -265,7 +318,7 @@ fn migrate(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> (BoxResult, 
         );
     }
     (
-        build_and_answer(dir, id, job, &tree, &plan, &host_mounts, host, t0),
+        build_and_answer(dir, id, job, &tree, &plan, &host_mounts, &sha, host, t0),
         true,
     )
 }
@@ -278,35 +331,92 @@ fn build_and_answer(
     tree: &Tree,
     plan: &[(Mount, Planned)],
     host_mounts: &[Mount],
+    sha: &str,
     host: &mut dyn Host,
     t0: Instant,
 ) -> BoxResult {
     let mut ms = BTreeMap::from([("check".to_string(), ms_since(t0))]);
-    let t1 = Instant::now();
-    match build(dir, id, job, tree, plan, host_mounts, host) {
-        // The box is built and its init runs, holding nothing yet.
-        Ok(s) => {
-            ms.insert("build".into(), ms_since(t1));
-            BoxResult {
-                ok: true,
-                stage: None,
-                error: None,
-                init_pid: s.init_pid,
-                init_start_time_ns: s.init_start_time_ns,
-                cgroup_id: s.cgroup_id,
-                root_exe_sha256: None,
-                ms,
+    match steps(dir, id, job, tree, plan, host_mounts, host, &mut ms) {
+        // The copies are stopped in the box, and the originals frozen.
+        Ok(s) => BoxResult {
+            ok: true,
+            stage: None,
+            error: None,
+            init_pid: s.init_pid,
+            init_start_time_ns: s.init_start_time_ns,
+            cgroup_id: s.cgroup_id,
+            root_exe_sha256: Some(sha.to_string()),
+            ms,
+            not_resumable: !host.resumable(),
+        },
+        Err((stage, e)) => {
+            let mut left = Vec::new();
+            let mut not_resumable = false;
+            if stage != Stage::Build {
+                left.extend(host.refreeze(id).err());
+                not_resumable = !host.resumable();
             }
-        }
-        Err(e) => {
-            let left = cleanup(dir, id, host);
+            // The box init dies with its scope, and every copy with it.
+            left.extend(cleanup(dir, id, host, stage == Stage::Dump));
             let e = if left.is_empty() {
                 e
             } else {
                 format!("{e}; left behind: {}", left.join("; "))
             };
-            BoxResult::failure(Stage::Build, &e)
+            BoxResult {
+                not_resumable,
+                ..BoxResult::failure(stage, &e)
+            }
         }
+    }
+}
+
+/// Build, dump, restore and verify, each timed into `ms`; the stage
+/// that failed and why.
+#[allow(clippy::too_many_arguments)]
+fn steps(
+    dir: &Path,
+    id: &str,
+    job: &Job,
+    tree: &Tree,
+    plan: &[(Mount, Planned)],
+    host_mounts: &[Mount],
+    host: &mut dyn Host,
+    ms: &mut BTreeMap<String, u64>,
+) -> Result<Started, (Stage, String)> {
+    let t = Instant::now();
+    let s = build(dir, id, job, tree, plan, host_mounts, host).map_err(|e| (Stage::Build, e))?;
+    ms.insert("build".into(), ms_since(t));
+    for (stage, name) in [
+        (Stage::Dump, "dump"),
+        (Stage::Restore, "restore"),
+        (Stage::Verify, "verify"),
+    ] {
+        mark(dir, name);
+        if term_pending() {
+            return Err((stage, "the helper was stopped".into()));
+        }
+        let t = Instant::now();
+        match stage {
+            Stage::Dump => host.dump(dir, job, tree),
+            Stage::Restore => host.restore(dir),
+            _ => host.verify(id, tree, &s),
+        }
+        .map_err(|e| (stage, e))?;
+        ms.insert(name.into(), ms_since(t));
+    }
+    Ok(s)
+}
+
+/// Records the stage in the marker, for the stop backstop's result.
+fn mark(dir: &Path, stage: &str) {
+    let f = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(BUILDING));
+    if let Err(e) = f.and_then(|mut f| f.write_all(stage.as_bytes())) {
+        eprintln!("aegis-box: {BUILDING}: {e}");
     }
 }
 
@@ -332,16 +442,32 @@ fn build(
     host.start_box(dir, id, job, tree, plan)
 }
 
-/// After a failed build: the teardown, and the image and records too,
-/// since they hold nothing anyone asked for. `job.json` and the result
-/// stay.
-fn cleanup(dir: &Path, id: &str, host: &mut dyn Host) -> Vec<String> {
-    let mut failed = host.teardown(dir, id, false);
+/// After a failure: the teardown, and the image and records too, since
+/// they hold nothing anyone asked for. `job.json` and the result stay,
+/// and with `keep_log` criu's dump log.
+fn cleanup(dir: &Path, id: &str, host: &mut dyn Host, keep_log: bool) -> Vec<String> {
+    let mut failed = host.teardown(dir, id, keep_log);
     let gone = |r: std::io::Result<()>| match r {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(e),
         _ => None,
     };
-    for f in ["upper.img", "mounts.json", "seeded.json"] {
+    if keep_log {
+        let images = std::fs::read_dir(dir.join("criu")).into_iter().flatten();
+        for e in images.filter_map(Result::ok) {
+            if e.file_name() != "dump.log" {
+                if let Some(err) = gone(std::fs::remove_file(e.path())) {
+                    failed.push(format!("criu/{}: {err}", e.file_name().to_string_lossy()));
+                }
+            }
+        }
+    }
+    for f in [
+        "upper.img",
+        "mounts.json",
+        "seeded.json",
+        CRIU_PID,
+        DUMP_ARMED,
+    ] {
         if let Some(e) = gone(std::fs::remove_file(dir.join(f))) {
             failed.push(format!("{f}: {e}"));
         }
@@ -384,7 +510,20 @@ pub(crate) fn leftover_in(dir: &Path, id: &str, sys: &Path, mountinfo: &str) -> 
 }
 
 /// The host as it is.
-pub struct System;
+#[derive(Default)]
+pub struct System {
+    /// The box's restore, waiting to be told to start.
+    ctl: Option<BoxCtl>,
+    /// Each original's start time in ticks, read before the dump.
+    before: Option<verify::Snapshot>,
+}
+
+/// The helper's ends of the pipes to the restore waiting in the box.
+struct BoxCtl {
+    go: File,
+    log: File,
+    status: File,
+}
 
 impl Host for System {
     fn leftover(&mut self, dir: &Path, id: &str) -> Option<String> {
@@ -430,11 +569,530 @@ impl Host for System {
         tree: &Tree,
         plan: &[(Mount, Planned)],
     ) -> Result<Started, String> {
-        start_box(dir, id, job, tree, plan)
+        let (s, ctl) = start_box(dir, id, job, tree, plan)?;
+        self.ctl = Some(ctl);
+        Ok(s)
+    }
+
+    fn exe_sha256(&mut self, tgid: u32) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let what = |e: std::io::Error| format!("process {tgid}'s executable: {e}");
+        let mut f = File::open(format!("/proc/{tgid}/exe")).map_err(what)?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => h.update(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(what(e)),
+            }
+        }
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    fn dump(&mut self, dir: &Path, job: &Job, tree: &Tree) -> Result<(), String> {
+        let q = q_cgroup(&job.incident);
+        if !frozen(&q) {
+            return Err("the tree's scope isn't frozen; criu wasn't started".into());
+        }
+        let tgids: Vec<u32> = tree.procs.iter().map(|p| p.tgid).collect();
+        let before = verify::snapshot(Path::new("/proc"), &tgids)?;
+        let before = self.before.insert(before);
+        let (log, r) = run_dump(dir, tree, &q);
+        for f in [CRIU_PID, DUMP_ARMED] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        write_log(dir, "dump.log", &log)?;
+        r?;
+        criu::seal_images(&dir.join("criu"))?;
+        let events = std::fs::read_to_string(q.join("cgroup.events")).unwrap_or_default();
+        verify::originals(Path::new("/proc"), before, &events)
+    }
+
+    fn restore(&mut self, dir: &Path) -> Result<(), String> {
+        let BoxCtl {
+            mut go,
+            log,
+            mut status,
+        } = self
+            .ctl
+            .take()
+            .ok_or("there is no restore waiting in the box")?;
+        go.write_all(&[1])
+            .map_err(|e| format!("the restore in the box: {e}"))?;
+        drop(go);
+        let mut out = Vec::new();
+        let done = pump(&log, status.as_raw_fd(), &mut out, RESTORE_LIMIT, || {
+            ready(&status)
+        });
+        let code = read_until(&mut status, Duration::from_secs(5));
+        rest(&log, &mut out);
+        write_log(dir, "restore.log", &out)?;
+        // criu writes its restore statistics there too.
+        criu::seal_images(&dir.join("criu"))?;
+        match done {
+            Pumped::Done => {}
+            // The box, criu with it, goes in the cleanup.
+            Pumped::Stopped => return Err("the helper was stopped".into()),
+            Pumped::Late => {
+                return Err(format!(
+                    "criu restore didn't finish within {} s",
+                    RESTORE_LIMIT.as_secs()
+                ))
+            }
+        }
+        match code.as_deref().map(str::trim) {
+            Ok("0") => Ok(()),
+            Ok(c) => Err(format!("criu restore exited {c}: {}", errors(&out))),
+            Err(e) => Err(format!("the restore in the box: {e}")),
+        }
+    }
+
+    fn verify(&mut self, id: &str, tree: &Tree, s: &Started) -> Result<(), String> {
+        let cg = scope::cgroup(id);
+        let t0 = Instant::now();
+        // criu's last processes take a moment to leave once it has answered.
+        let criu = verify::file_id(Path::new(criu::CRIU));
+        while let Err(e) = verify::check(Path::new("/proc"), tree, s.init_pid, &cg, criu) {
+            if t0.elapsed() > Duration::from_secs(3) {
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let q = q_cgroup(id);
+        let events = std::fs::read_to_string(q.join("cgroup.events")).unwrap_or_default();
+        let before = self.before.as_ref().ok_or("nothing was dumped")?;
+        verify::originals(Path::new("/proc"), before, &events)
+    }
+
+    fn refreeze(&mut self, id: &str) -> Result<(), String> {
+        refreeze(&q_cgroup(id))
+    }
+
+    fn resumable(&mut self) -> bool {
+        // Before the snapshot, criu hadn't been let near the tree.
+        self.before
+            .as_ref()
+            .is_none_or(|b| verify::intact(Path::new("/proc"), b).is_ok())
     }
 
     fn teardown(&mut self, dir: &Path, id: &str, keep_images: bool) -> Vec<String> {
         teardown::run(dir, id, keep_images)
+    }
+}
+
+/// The tree's -q scope's cgroup.
+fn q_cgroup(id: &str) -> PathBuf {
+    Path::new(scope::SLICE_CGROUP).join(format!("aegis-incident-{id}-q.scope"))
+}
+
+fn frozen(cg: &Path) -> bool {
+    std::fs::read_to_string(cg.join("cgroup.events"))
+        .is_ok_and(|e| e.lines().any(|l| l == "frozen 1"))
+}
+
+/// Freezes the cgroup `cg` again, whatever criu left it as, and waits
+/// until the kernel says it is. A scope that has gone holds nothing.
+fn refreeze(cg: &Path) -> Result<(), String> {
+    if !cg.exists() {
+        return Ok(());
+    }
+    std::fs::write(cg.join("cgroup.freeze"), "1")
+        .map_err(|e| format!("freeze {}: {e}", cg.display()))?;
+    let t0 = Instant::now();
+    while !frozen(cg) {
+        if t0.elapsed() > Duration::from_secs(5) {
+            return Err(format!("{} isn't frozen again", cg.display()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Writes one of criu's logs into `box/criu/`, root's and 0600.
+fn write_log(dir: &Path, name: &str, log: &[u8]) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("criu").join(name))
+        .and_then(|mut f| f.write_all(log))
+        .map_err(|e| format!("criu/{name}: {e}"))
+}
+
+/// criu's first few error lines, for the result, or its last line.
+fn errors(log: &[u8]) -> String {
+    let log = String::from_utf8_lossy(log);
+    let e: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("Error"))
+        .take(3)
+        .collect();
+    if e.is_empty() {
+        // An option criu refused, say: its last line.
+        let last = log.lines().rev().find(|l| !l.trim().is_empty());
+        last.unwrap_or("nothing in its log").into()
+    } else {
+        e.join("; ")
+    }
+}
+
+/// Whether `f` has something to read, or its writer has gone.
+fn ready(f: &File) -> bool {
+    let mut p = libc::pollfd {
+        fd: f.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one pollfd we own.
+    unsafe { libc::poll(&mut p, 1, 0) > 0 }
+}
+
+/// Reads what is waiting in `log` into `out`; false at its end.
+fn take(log: &File, out: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 65536];
+    loop {
+        // SAFETY: a read into a buffer we own, from a descriptor we own.
+        let n = unsafe { libc::read(log.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        match n {
+            0 => return false,
+            n if n > 0 => out.extend_from_slice(&buf[..n as usize]),
+            _ => return std::io::Error::last_os_error().raw_os_error() != Some(libc::EBADF),
+        }
+        if !ready(log) {
+            return true;
+        }
+    }
+}
+
+/// How a wait on criu ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pumped {
+    Done,
+    /// The limit passed first.
+    Late,
+    /// The unit is being stopped.
+    Stopped,
+}
+
+/// Collects `log` into `out` until `done` says so, woken by `log` or by
+/// `wake` (criu's pidfd, or the restore's status pipe). criu writes more
+/// than a pipe holds, so it is read as it comes or criu would stall.
+fn pump(
+    log: &File,
+    wake: RawFd,
+    out: &mut Vec<u8>,
+    limit: Duration,
+    mut done: impl FnMut() -> bool,
+) -> Pumped {
+    let t0 = Instant::now();
+    loop {
+        let mut p = [log.as_raw_fd(), wake].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: pollfds we own, with their count.
+        if unsafe { libc::poll(p.as_mut_ptr(), 2, 100) } > 0 && p[0].revents != 0 {
+            take(log, out);
+        }
+        if done() {
+            return Pumped::Done;
+        }
+        if term_pending() {
+            return Pumped::Stopped;
+        }
+        if t0.elapsed() > limit {
+            return Pumped::Late;
+        }
+    }
+}
+
+fn term_set() -> libc::sigset_t {
+    // SAFETY: sigemptyset and sigaddset fill a set we own.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        set
+    }
+}
+
+/// Holds SIGTERM pending instead of dying of it, so a stop is answered by
+/// freezing the tree first.
+pub(crate) fn block_term() {
+    let set = term_set();
+    // SAFETY: changes this thread's mask; the helper has only one.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+}
+
+/// Whether a SIGTERM is waiting.
+pub(crate) fn term_pending() -> bool {
+    // SAFETY: sigpending fills a set we own; sigismember reads it.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigpending(&mut set) == 0 && libc::sigismember(&set, libc::SIGTERM) == 1
+    }
+}
+
+/// Before an exec: nothing the helper blocked stays blocked.
+fn unblock_all() {
+    // SAFETY: an empty set we own, for this thread's mask.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+    }
+}
+
+/// criu hung or the helper is being stopped: freeze the tree's scope and
+/// wait for the kernel to say so, and only then kill criu, so the tree
+/// never runs on its own, parasite and all, when criu lets go of it.
+/// criu is killed even if the freeze can't be confirmed.
+fn halt(
+    freeze: &mut dyn FnMut() -> Result<(), String>,
+    kill: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let r = freeze();
+    kill();
+    r
+}
+
+/// The rest of `log`, until its end or a second has passed: once criu
+/// has gone, a moment more for anything still writing.
+fn rest(log: &File, out: &mut Vec<u8>) {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(1) {
+        if ready(log) {
+            if !take(log, out) {
+                return;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Our child `pid`'s exit code if it has exited.
+fn try_reap(pid: libc::pid_t) -> Option<i32> {
+    let mut st = 0;
+    // SAFETY: waits for our own child without blocking; st is ours.
+    if unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) } != pid {
+        return None;
+    }
+    Some(if libc::WIFEXITED(st) {
+        libc::WEXITSTATUS(st)
+    } else {
+        128 + libc::WTERMSIG(st)
+    })
+}
+
+/// The handshake and `criu dump`: criu's log, and how it went. The -q
+/// scope `q` is frozen again the moment criu has exited, before anything
+/// else; criu thaws it for the dump and leaves it thawed when it fails.
+fn run_dump(dir: &Path, tree: &Tree, q: &Path) -> (Vec<u8>, Result<(), String>) {
+    let mut log = Vec::new();
+    let prep = || -> Result<_, String> {
+        let open = |p: &Path| File::open(p).map_err(|e| format!("{}: {e}", p.display()));
+        let root = tree.root.tgid;
+        let mut ns = Vec::new();
+        for (kind, flag) in [
+            ("cgroup", libc::CLONE_NEWCGROUP),
+            ("ipc", libc::CLONE_NEWIPC),
+            ("uts", libc::CLONE_NEWUTS),
+            ("net", libc::CLONE_NEWNET),
+            ("mnt", libc::CLONE_NEWNS),
+        ] {
+            ns.push((open(Path::new(&format!("/proc/{root}/ns/{kind}")))?, flag));
+        }
+        let mnt = ns
+            .last()
+            .and_then(|(f, _)| f.metadata().ok())
+            .map(|m| m.ino());
+        if mnt != Some(tree.mnt_ns) {
+            return Err("the tree's mount namespace isn't the one checked".into());
+        }
+        let exe = open(Path::new(criu::CRIU))?;
+        let images = open(&dir.join("criu"))?;
+        let cg = open(q)?;
+        let null = open(Path::new("/dev/null"))?;
+        let argv = criu::dump_argv(root, &fdpath_of(&images), &fdpath_of(&cg), &tree.external);
+        let argv: Vec<CString> = argv.iter().map(|a| cstr(a)).collect::<Result<_, _>>()?;
+        Ok((ns, exe, images, cg, null, argv))
+    };
+    let (ns, exe, images, cg, null, argv) = match prep() {
+        Ok(p) => p,
+        Err(e) => return (log, Err(e)),
+    };
+    let (go_r, mut go_w) = match pipe() {
+        Ok(p) => p,
+        Err(e) => return (log, Err(e)),
+    };
+    let (log_r, log_w) = match pipe() {
+        Ok(p) => p,
+        Err(e) => return (log, Err(e)),
+    };
+    // SAFETY: aegis-box runs a single thread, so the child may allocate.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return (log, Err(errno("fork")));
+    }
+    if pid == 0 {
+        drop((go_w, log_r));
+        let keep = [images.as_raw_fd(), cg.as_raw_fd()];
+        dump_child(go_r, &ns, &exe, &keep, &null, &log_w, &argv);
+    }
+    drop((go_r, log_w, ns, exe, images, cg, null));
+    let stop = |pid| {
+        // SAFETY: our own child, blocked before criu ever ran.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        reap(pid);
+    };
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(CRIU_PID))
+        .and_then(|mut f| f.write_all(format!("{pid}\n").as_bytes()));
+    if let Err(e) = written {
+        stop(pid);
+        return (log, Err(format!("{CRIU_PID}: {e}; criu wasn't started")));
+    }
+    let t0 = Instant::now();
+    while !armed(dir, pid) {
+        if t0.elapsed() > ARM_LIMIT {
+            stop(pid);
+            return (
+                log,
+                Err(format!(
+                    "aegisd didn't arm the dump within {} s; criu wasn't started",
+                    ARM_LIMIT.as_secs()
+                )),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: a pidfd for our own unreaped child; the result is ours or -1.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
+    if pidfd < 0 {
+        stop(pid);
+        return (log, Err(errno("pidfd_open")));
+    }
+    // SAFETY: a fresh descriptor nothing else owns.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    if let Err(e) = go_w.write_all(&[1]) {
+        stop(pid);
+        return (log, Err(format!("start criu: {e}")));
+    }
+    drop(go_w);
+    let mut code = None;
+    let done = pump(&log_r, pidfd.as_raw_fd(), &mut log, DUMP_LIMIT, || {
+        code = try_reap(pid);
+        code.is_some()
+    });
+    let refrozen = if done == Pumped::Done {
+        refreeze(q)
+    } else {
+        halt(&mut || refreeze(q), &mut || {
+            // SAFETY: our own unreaped child, criu.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reap(pid);
+        })
+    };
+    rest(&log_r, &mut log);
+    let r = match (done, code) {
+        (Pumped::Stopped, _) => Err("the helper was stopped during the dump".into()),
+        (Pumped::Late, _) | (_, None) => Err(format!(
+            "criu dump didn't finish within {} s",
+            DUMP_LIMIT.as_secs()
+        )),
+        (_, Some(0)) => Ok(()),
+        (_, Some(c)) => Err(format!("criu dump exited {c}: {}", errors(&log))),
+    };
+    (log, r.and(refrozen))
+}
+
+fn fdpath_of(f: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()))
+}
+
+/// Whether aegisd has said the tree's holds are in the dump state for
+/// criu `pid`: `DUMP_ARMED` is root's and names that PID.
+fn armed(dir: &Path, pid: libc::pid_t) -> bool {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(DUMP_ARMED));
+    let Ok(f) = f else { return false };
+    if !f.metadata().is_ok_and(|m| m.is_file() && m.uid() == 0) {
+        return false;
+    }
+    let mut s = String::new();
+    f.take(32).read_to_string(&mut s).is_ok() && s.trim() == pid.to_string()
+}
+
+/// Clears close-on-exec on `fd`, so criu inherits it.
+fn inherit(fd: RawFd) {
+    // SAFETY: fcntl on a descriptor we own.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+}
+
+/// The child that becomes criu dump: it waits for the go, enters the
+/// tree's namespaces and execs criu by descriptor, keeping its PID, which
+/// is the one the tree's holds name. Never returns.
+fn dump_child(
+    go: File,
+    ns: &[(File, libc::c_int)],
+    exe: &File,
+    keep: &[RawFd],
+    null: &File,
+    log: &File,
+    argv: &[CString],
+) -> ! {
+    let mut b = [0u8; 1];
+    if (&go).read(&mut b).ok() != Some(1) {
+        // SAFETY: ends the child; criu was never started.
+        unsafe { libc::_exit(1) }
+    }
+    for (f, flag) in ns {
+        // SAFETY: a namespace descriptor we own.
+        if unsafe { libc::setns(f.as_raw_fd(), *flag) } != 0 {
+            let _ = (&*log).write_all(errno("Error: setns into the tree's namespaces").as_bytes());
+            // SAFETY: as above.
+            unsafe { libc::_exit(126) }
+        }
+    }
+    exec_criu(exe, keep, null, log, argv)
+}
+
+/// Runs criu from `exe` with `argv`, stdin `/dev/null` and its log
+/// (stdout and stderr) on `log`, inheriting `keep`. Never returns.
+fn exec_criu(exe: &File, keep: &[RawFd], null: &File, log: &File, argv: &[CString]) -> ! {
+    // SAFETY: dup2 and fcntl on descriptors we own; then an exec with
+    // null-terminated argv and envp that outlive it.
+    unblock_all();
+    unsafe {
+        libc::dup2(null.as_raw_fd(), 0);
+        libc::dup2(log.as_raw_fd(), 1);
+        libc::dup2(log.as_raw_fd(), 2);
+        for &f in keep {
+            inherit(f);
+        }
+        let mut a: Vec<*const libc::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
+        a.push(std::ptr::null());
+        let envp = [c"PATH=/usr/sbin:/usr/bin".as_ptr(), std::ptr::null()];
+        libc::execveat(
+            exe.as_raw_fd(),
+            c"".as_ptr(),
+            a.as_ptr().cast(),
+            envp.as_ptr().cast(),
+            libc::AT_EMPTY_PATH,
+        );
+        libc::_exit(127)
     }
 }
 
@@ -865,7 +1523,7 @@ fn start_box(
     job: &Job,
     tree: &Tree,
     plan: &[(Mount, Planned)],
-) -> Result<Started, String> {
+) -> Result<(Started, BoxCtl), String> {
     let img = open_tree(libc::AT_FDCWD, &cpath(&dir.join("upper"))?, false)?;
     let ns = File::open(format!("/proc/{}/ns/mnt", tree.root.tgid))
         .map_err(|e| format!("the tree's mount namespace: {e}"))?;
@@ -878,19 +1536,37 @@ fn start_box(
     let dev = host_dev()?;
     let (go_r, mut go_w) = pipe()?;
     let (mut st_r, st_w) = pipe()?;
+    // What the restore waiting in the box needs, and the helper's ends.
+    let (rgo_r, rgo_w) = pipe()?;
+    let (rlog_r, rlog_w) = pipe()?;
+    let (rst_r, rst_w) = pipe()?;
+    let open = |p: &Path| File::open(p).map_err(|e| format!("{}: {e}", p.display()));
+    let restore = Restore {
+        go: rgo_r,
+        log: rlog_w,
+        status: rst_w,
+        criu: open(Path::new(criu::CRIU))?,
+        images: open(&dir.join("criu"))?,
+        built: st_w.as_raw_fd(),
+    };
     // SAFETY: aegis-box runs a single thread, so the child may allocate.
     let a = unsafe { libc::fork() };
     if a < 0 {
         return Err(errno("fork"));
     }
     if a == 0 {
-        drop((go_w, st_r));
-        let e = first_child(go_r, ns, &img, &exe, &dev, plan);
+        drop((go_w, st_r, rgo_w, rlog_r, rst_r));
+        let e = first_child(go_r, ns, &img, &exe, &dev, plan, &tree.external, restore);
         let _ = (&st_w).write_all(e.as_bytes());
         // SAFETY: ends the child without running the parent's destructors.
         unsafe { libc::_exit(1) }
     }
-    drop((go_r, st_w, ns, img, exe));
+    drop((go_r, st_w, ns, img, exe, restore));
+    let ctl = BoxCtl {
+        go: rgo_w,
+        log: rlog_r,
+        status: rst_r,
+    };
     let high = u64::from(job.memory_high_mb) << 20;
     let pid = a as u32;
     let placed = run_prog("busctl", &scope::argv(id, pid, high, job.max_tasks))
@@ -921,28 +1597,51 @@ fn start_box(
     let procs = std::fs::read_to_string(cg.join("cgroup.procs"))
         .map_err(|e| format!("{}: {e}", scope::name(id)))?;
     let pids: Vec<u32> = procs.lines().filter_map(|l| l.parse().ok()).collect();
-    let [init] = pids[..] else {
+    let status = |p: u32| std::fs::read_to_string(format!("/proc/{p}/status")).unwrap_or_default();
+    let field = |st: &str, k: &str| -> Option<String> {
+        st.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(':'))
+            .and_then(|l| l.split_whitespace().last())
+            .map(String::from)
+    };
+    // The init, PID 1 of the box, and its one child, the waiting restore.
+    let init = pids
+        .iter()
+        .copied()
+        .find(|&p| field(&status(p), "NSpid").as_deref() == Some("1"));
+    let alone = |init: u32| {
+        pids.len() == 2
+            && pids
+                .iter()
+                .all(|&p| p == init || field(&status(p), "PPid") == Some(init.to_string()))
+    };
+    let Some(init) = init.filter(|&i| alone(i)) else {
         return Err(format!(
-            "{} holds {} processes, not the box init alone",
+            "{} holds {} processes, not the box init and its restore",
             scope::name(id),
             pids.len()
         ));
     };
-    let status = std::fs::read_to_string(format!("/proc/{init}/status")).unwrap_or_default();
-    let nspid = status
-        .lines()
-        .find_map(|l| l.strip_prefix("NSpid:"))
-        .and_then(|l| l.split_whitespace().last());
-    if nspid != Some("1") {
-        return Err(format!("process {init} isn't PID 1 of the box"));
-    }
-    Ok(Started {
+    let s = Started {
         init_pid: init,
         init_start_time_ns: start_time_ns(init)?,
         cgroup_id: std::fs::metadata(&cg)
             .map_err(|e| format!("{}: {e}", scope::name(id)))?
             .ino(),
-    })
+    };
+    Ok((s, ctl))
+}
+
+/// What the restore in the box is handed: the go from the helper, its
+/// log and exit code back to it, criu and the images directory, both
+/// opened on the host, and the build's status pipe, to close.
+struct Restore {
+    go: File,
+    log: File,
+    status: File,
+    criu: File,
+    images: File,
+    built: RawFd,
 }
 
 /// How long the box init has to build the box and exec.
@@ -953,6 +1652,7 @@ const BUILD_LIMIT: Duration = Duration::from_secs(60);
 /// Returns only on failure, with the reason. Every setns() is here,
 /// before the result names the scope, so the box is never joined after
 /// aegisd arms it.
+#[allow(clippy::too_many_arguments)]
 fn first_child(
     go: File,
     ns: File,
@@ -960,6 +1660,8 @@ fn first_child(
     exe: &File,
     dev: &[HostNode],
     plan: &[(Mount, Planned)],
+    ends: &[ExternalEnd],
+    restore: Restore,
 ) -> String {
     let mut b = [0u8; 1];
     if (&go).read(&mut b).ok() != Some(1) {
@@ -984,18 +1686,37 @@ fn first_child(
     // SAFETY: still a single thread.
     match unsafe { libc::fork() } {
         -1 => errno("fork the box init"),
-        0 => box_init(img, exe, dev, plan),
+        0 => box_init(img, exe, dev, plan, ends, restore),
         // SAFETY: ends the first child; the box init is reparented.
         _ => unsafe { libc::_exit(0) },
     }
 }
 
 /// PID 1 of the box, before it is `aegis-box init`: builds the mount
-/// tree, pivots into it and execs the sealed copy. Returns only on
-/// failure.
-fn box_init(img: &OwnedFd, exe: &File, dev: &[HostNode], plan: &[(Mount, Planned)]) -> String {
-    if let Err(e) = make_root(img, dev, plan) {
+/// tree, pivots into it, makes the stand-ins for the tree's external
+/// ends, leaves the restore waiting in a child and execs the sealed copy,
+/// keeping the far ends. Returns only on failure.
+fn box_init(
+    img: &OwnedFd,
+    exe: &File,
+    dev: &[HostNode],
+    plan: &[(Mount, Planned)],
+    ends: &[ExternalEnd],
+    restore: Restore,
+) -> String {
+    if let Err(e) = make_root(img, dev, plan).and_then(|()| lo_up()) {
         return e;
+    }
+    let mut tree_ends = Vec::new();
+    let mut kept = Vec::new();
+    for e in ends {
+        match ends::silent(e) {
+            Ok((t, k)) => {
+                tree_ends.push((t, *e));
+                kept.push(k);
+            }
+            Err(err) => return format!("a stand-in for {e:?}: {err}"),
+        }
     }
     // The box's own /dev/null for stdio, never the helper's journal stream.
     // SAFETY: plain open and dup2 on descriptors we own.
@@ -1008,19 +1729,99 @@ fn box_init(img: &OwnedFd, exe: &File, dev: &[HostNode], plan: &[(Mount, Planned
             libc::dup2(null, fd);
         }
     }
-    let argv = [c"aegis-box".as_ptr(), c"init".as_ptr(), std::ptr::null()];
+    let mut argv: Vec<CString> = vec![c"aegis-box".into(), c"init".into()];
+    for k in &kept {
+        argv.push(CString::new(k.as_raw_fd().to_string()).unwrap_or_default());
+    }
+    // SAFETY: still a single thread.
+    match unsafe { libc::fork() } {
+        -1 => return errno("fork the restore"),
+        0 => {
+            drop(kept);
+            restore_child(restore, tree_ends)
+        }
+        _ => {}
+    }
+    drop((tree_ends, restore));
+    for k in &kept {
+        inherit(k.as_raw_fd());
+    }
+    let mut a: Vec<*const libc::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
+    a.push(std::ptr::null());
     let envp = [c"PATH=/usr/sbin:/usr/bin".as_ptr(), std::ptr::null()];
-    // SAFETY: null-terminated argv and envp of static strings.
+    unblock_all();
+    // SAFETY: null-terminated argv and envp that outlive the call.
     unsafe {
         libc::execveat(
             exe.as_raw_fd(),
             c"".as_ptr(),
-            argv.as_ptr().cast(),
+            a.as_ptr().cast(),
             envp.as_ptr().cast(),
             libc::AT_EMPTY_PATH,
         )
     };
     errno("exec aegis-box init")
+}
+
+/// The box's loopback up, as a network namespace's own would be.
+fn lo_up() -> Result<(), String> {
+    // SAFETY: a socket we own, and ioctls on it with an ifreq we own.
+    unsafe {
+        let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if s < 0 {
+            return Err(errno("socket"));
+        }
+        let s = OwnedFd::from_raw_fd(s);
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        for (d, b) in ifr.ifr_name.iter_mut().zip(b"lo") {
+            *d = *b as libc::c_char;
+        }
+        if libc::ioctl(s.as_raw_fd(), libc::SIOCGIFFLAGS, &mut ifr) != 0 {
+            return Err(errno("lo"));
+        }
+        ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+        if libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS, &ifr) != 0 {
+            return Err(errno("lo up"));
+        }
+    }
+    Ok(())
+}
+
+/// A child of the box init, in the box: waits for the helper's go, runs
+/// `criu restore` as its own child, so the copies land in the box's PID
+/// namespace with their PIDs and in its scope, and reports criu's exit
+/// code. Never returns.
+fn restore_child(r: Restore, ends: Vec<(OwnedFd, ExternalEnd)>) -> ! {
+    // SAFETY: the build's status pipe: the helper reads it to its end.
+    unsafe { libc::close(r.built) };
+    let mut b = [0u8; 1];
+    if (&r.go).read(&mut b).ok() != Some(1) {
+        // SAFETY: ends the child; the helper gave up before the restore.
+        unsafe { libc::_exit(1) }
+    }
+    let inherit: Vec<(RawFd, ExternalEnd)> =
+        ends.iter().map(|(f, e)| (f.as_raw_fd(), *e)).collect();
+    let argv = criu::restore_argv(&fdpath_of(&r.images), &inherit);
+    let argv: Vec<CString> = argv.iter().filter_map(|a| cstr(a).ok()).collect();
+    let null = File::open("/dev/null");
+    // SAFETY: still a single thread.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let mut keep: Vec<RawFd> = inherit.iter().map(|(f, _)| *f).collect();
+        keep.push(r.images.as_raw_fd());
+        match &null {
+            Ok(n) => exec_criu(&r.criu, &keep, n, &r.log, &argv),
+            // SAFETY: ends the child.
+            Err(_) => unsafe { libc::_exit(127) },
+        }
+    }
+    drop((ends, null));
+    let Restore { log, status, .. } = r;
+    drop(log);
+    let code = if pid < 0 { -1 } else { reap(pid) };
+    let _ = (&status).write_all(code.to_string().as_bytes());
+    // SAFETY: ends the child without running the parent's destructors.
+    unsafe { libc::_exit(0) }
 }
 
 fn open_dir(p: &Path) -> Result<OwnedFd, String> {
@@ -1118,6 +1919,12 @@ fn make_root(img: &OwnedFd, dev: &[HostNode], plan: &[(Mount, Planned)]) -> Resu
     }
     drop(src);
     let root = root.ok_or("the tree has no root mount")?;
+    // So a socket bound to a host address restores; before /proc/sys is
+    // made read-only. The box's own network namespace's, as this is.
+    let nlb = "proc/sys/net/ipv4/ip_nonlocal_bind";
+    openat2(&root, nlb, libc::O_WRONLY)
+        .and_then(|f| File::from(f).write_all(b"1"))
+        .map_err(|e| format!("/{nlb}: {e}"))?;
     mask(&root)?;
     // SAFETY: fchdir, pivot_root and umount2 on what we built.
     unsafe {
@@ -1283,8 +2090,8 @@ fn dev(t: &OwnedFd, root: &OwnedFd, mp: &str, host: &[HostNode]) -> Result<(), S
     Ok(())
 }
 
-/// runc's masked and read-only paths, where the box has them, each found
-/// from the box's root.
+/// runc's masked and read-only paths, and `HIDDEN`, where the box has
+/// them, each found from the box's root.
 fn mask(root: &OwnedFd) -> Result<(), String> {
     let missing = |e: &std::io::Error| e.raw_os_error() == Some(libc::ENOENT);
     for p in READ_ONLY {
@@ -1298,7 +2105,7 @@ fn mask(root: &OwnedFd) -> Result<(), String> {
         move_mount(&clone, Ok(&t))?;
     }
     let null = openat2(root, "dev/null", libc::O_PATH).map_err(|e| format!("/dev/null: {e}"))?;
-    for p in MASKED {
+    for p in MASKED.iter().chain(&HIDDEN) {
         let t = match openat2(root, p.trim_start_matches('/'), libc::O_PATH) {
             Ok(t) => t,
             Err(e) if missing(&e) => continue,
@@ -1401,8 +2208,9 @@ mod tests {
             .collect()
     }
 
-    /// A host whose build steps each make what the real one would, and
-    /// fail at step `fail_at` (0: the image, 1: the box).
+    /// A host whose steps each make what the real one would, and fail at
+    /// step `fail_at` (0: the image, 1: the box, 2: the dump, 3: the
+    /// restore, 4: the verify).
     #[derive(Default)]
     struct Fake {
         leftover: Option<String>,
@@ -1410,14 +2218,22 @@ mod tests {
         created: bool,
         sys: PathBuf,
         teardowns: u32,
+        refreezes: u32,
+        external: Vec<ExternalEnd>,
+        not_resumable: bool,
     }
+
+    const SHA: &str = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
 
     impl Host for Fake {
         fn leftover(&mut self, _: &Path, _: &str) -> Option<String> {
             self.leftover.clone()
         }
         fn qualify(&mut self, _: &Job) -> Result<Tree, Refusal> {
-            Ok(tree())
+            Ok(Tree {
+                external: self.external.clone(),
+                ..tree()
+            })
         }
         fn free_space_ok(&mut self, _: &Path, _: u64, _: u32) -> bool {
             true
@@ -1454,6 +2270,37 @@ mod tests {
                 init_start_time_ns: 12,
                 cgroup_id: 8812,
             })
+        }
+        fn exe_sha256(&mut self, _: u32) -> Result<String, String> {
+            Ok(SHA.into())
+        }
+        fn dump(&mut self, dir: &Path, _: &Job, _: &Tree) -> Result<(), String> {
+            std::fs::write(dir.join("criu/dump.log"), "Error (criu/cr-dump.c): x").unwrap();
+            std::fs::write(dir.join("criu/pages-1.img"), "secret").unwrap();
+            if self.fail_at == Some(2) {
+                return Err("criu dump exited 1".into());
+            }
+            Ok(())
+        }
+        fn restore(&mut self, dir: &Path) -> Result<(), String> {
+            std::fs::write(dir.join("criu/restore.log"), "x").unwrap();
+            if self.fail_at == Some(3) {
+                return Err("criu restore exited 1".into());
+            }
+            Ok(())
+        }
+        fn verify(&mut self, _: &str, _: &Tree, _: &Started) -> Result<(), String> {
+            if self.fail_at == Some(4) {
+                return Err("the copy of 4242 isn't stopped".into());
+            }
+            Ok(())
+        }
+        fn refreeze(&mut self, _: &str) -> Result<(), String> {
+            self.refreezes += 1;
+            Ok(())
+        }
+        fn resumable(&mut self) -> bool {
+            !self.not_resumable
         }
         fn teardown(&mut self, dir: &Path, id: &str, keep: bool) -> Vec<String> {
             self.teardowns += 1;
@@ -1573,6 +2420,209 @@ mod tests {
             assert_eq!(result(&b).stage, Some(Stage::Build));
             std::fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    #[test]
+    fn any_failure_in_dump_restore_or_verify_kills_init_and_removes_the_build() {
+        for (at, stage) in [(2, Stage::Dump), (3, Stage::Restore), (4, Stage::Verify)] {
+            let d = incidents(&format!("stage{at}"), ID, &job(ID, JobOp::Migrate));
+            let b = d.join(ID).join("box");
+            let sys = d.join("sys");
+            // A live box scope, for the teardown to kill.
+            let cg = crate::teardown::scope_cgroup(&sys, ID);
+            std::fs::create_dir_all(&cg).unwrap();
+            std::fs::write(cg.join("cgroup.events"), "populated 0\n").unwrap();
+            let mut h = Fake {
+                fail_at: Some(at),
+                sys,
+                ..Fake::default()
+            };
+            assert_eq!(run_job(&d, ID, &mut h), 0, "a written result is an answer");
+            let r = result(&b);
+            assert!(!r.ok);
+            assert_eq!(r.stage, Some(stage));
+            assert!(h.teardowns >= 1, "{stage:?}: the box wasn't taken down");
+            assert!(
+                h.refreezes >= 1,
+                "{stage:?}: the tree's scope wasn't frozen again"
+            );
+            let mut want = BTreeSet::from(["job.json".to_string(), "result.json".to_string()]);
+            if stage == Stage::Dump {
+                want.insert("criu".into());
+                assert_eq!(
+                    names(&b.join("criu")),
+                    BTreeSet::from(["dump.log".to_string()])
+                );
+            }
+            assert_eq!(names(&b), want, "{stage:?}");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_ok_result_names_the_box_the_hash_and_each_stage() {
+        let d = incidents("ok", ID, &job(ID, JobOp::Migrate));
+        let mut h = Fake::default();
+        assert_eq!(run_job(&d, ID, &mut h), 0);
+        let r = result(&d.join(ID).join("box"));
+        assert!(r.ok);
+        assert_eq!(r.root_exe_sha256.as_deref(), Some(SHA));
+        let stages: Vec<&str> = r.ms.keys().map(String::as_str).collect();
+        assert_eq!(stages, ["build", "check", "dump", "restore", "verify"]);
+        assert_eq!(h.teardowns, 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_tree_with_a_file_on_a_foreign_mount_is_refused_at_check() {
+        let d = incidents("file", ID, &job(ID, JobOp::Migrate));
+        let mut h = Fake {
+            external: vec![ExternalEnd::File { mnt_id: 38, ino: 3 }],
+            ..Fake::default()
+        };
+        assert_eq!(run_job(&d, ID, &mut h), 0);
+        assert_eq!(result(&d.join(ID).join("box")).stage, Some(Stage::Check));
+        assert!(!h.created);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_helper_stopped_mid_dump_freezes_the_tree_again_and_names_the_stage() {
+        let d = incidents("middump", ID, &job(ID, JobOp::Migrate));
+        let b = d.join(ID).join("box");
+        std::fs::write(b.join(BUILDING), "dump").unwrap();
+        std::fs::create_dir_all(b.join("criu")).unwrap();
+        std::fs::write(b.join(CRIU_PID), "4321\n").unwrap();
+        std::fs::write(b.join(DUMP_ARMED), "").unwrap();
+        let sys = d.join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        let mut h = Fake {
+            sys,
+            ..Fake::default()
+        };
+        assert_eq!(stop_job(&d, ID, "timeout", &mut h), 0);
+        assert_eq!(h.refreezes, 1);
+        assert_eq!(result(&b).stage, Some(Stage::Dump));
+        assert_eq!(
+            names(&b),
+            BTreeSet::from(["job.json".to_string(), "result.json".to_string()])
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_failure_after_the_dump_says_whether_the_original_can_run_again() {
+        for (at, broken) in [(2, true), (2, false), (3, true), (4, false)] {
+            let d = incidents(&format!("resum{at}{broken}"), ID, &job(ID, JobOp::Migrate));
+            let sys = d.join("sys");
+            std::fs::create_dir_all(&sys).unwrap();
+            let mut h = Fake {
+                fail_at: Some(at),
+                not_resumable: broken,
+                sys,
+                ..Fake::default()
+            };
+            run_job(&d, ID, &mut h);
+            let r = result(&d.join(ID).join("box"));
+            assert!(!r.ok);
+            assert_eq!(r.not_resumable, broken, "failed at {at}");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        // Before the dump criu was never near it.
+        let d = incidents("resum1", ID, &job(ID, JobOp::Migrate));
+        let sys = d.join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        let mut h = Fake {
+            fail_at: Some(1),
+            not_resumable: true,
+            sys,
+            ..Fake::default()
+        };
+        run_job(&d, ID, &mut h);
+        assert!(!result(&d.join(ID).join("box")).not_resumable);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_stop_is_held_until_a_safe_point_and_answered_with_a_result() {
+        let d = incidents("term", ID, &job(ID, JobOp::Migrate));
+        let sys = d.join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        let mut h = Fake {
+            sys,
+            ..Fake::default()
+        };
+        block_term();
+        // SAFETY: SIGTERM to this thread, which holds it blocked.
+        unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTERM) };
+        assert!(term_pending(), "a stop must wait, not kill the helper");
+        assert_eq!(run_job(&d, ID, &mut h), 0);
+        let r = result(&d.join(ID).join("box"));
+        assert_eq!(r.stage, Some(Stage::Dump));
+        assert!(r.error.unwrap().contains("stopped"));
+        assert!(h.teardowns >= 1);
+        // Take the signal and let this test thread go back as it was.
+        let set = term_set();
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a set and timespec we own.
+        unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &ts) };
+        unblock_all();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_hung_criu_is_killed_only_after_the_freeze() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let r = halt(
+            &mut || {
+                order.borrow_mut().push("freeze");
+                Ok(())
+            },
+            &mut || order.borrow_mut().push("kill"),
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(*order.borrow(), ["freeze", "kill"]);
+        // A freeze that can't be confirmed still ends criu, and says so.
+        order.borrow_mut().clear();
+        let r = halt(
+            &mut || {
+                order.borrow_mut().push("freeze");
+                Err("not frozen".into())
+            },
+            &mut || order.borrow_mut().push("kill"),
+        );
+        assert!(r.is_err());
+        assert_eq!(*order.borrow(), ["freeze", "kill"]);
+    }
+
+    #[test]
+    fn the_unit_stops_the_helper_alone() {
+        let unit = include_str!("../../packaging/aegis-box@.service");
+        assert!(unit.lines().any(|l| l == "KillMode=mixed"), "{unit}");
+    }
+
+    #[test]
+    fn dump_armed_must_be_roots_and_name_criu() {
+        let d = std::env::temp_dir().join(format!("aegis-box-armed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(!armed(&d, 4321));
+        std::fs::write(d.join(DUMP_ARMED), "").unwrap();
+        assert!(!armed(&d, 4321), "an empty file names no criu");
+        std::fs::write(d.join(DUMP_ARMED), "1234\n").unwrap();
+        assert!(!armed(&d, 4321), "another process's PID");
+        std::fs::remove_file(d.join(DUMP_ARMED)).unwrap();
+        std::fs::write(d.join("elsewhere"), "4321\n").unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join(DUMP_ARMED)).unwrap();
+        assert!(!armed(&d, 4321), "a link");
+        std::fs::remove_file(d.join(DUMP_ARMED)).unwrap();
+        std::fs::write(d.join(DUMP_ARMED), "4321\n").unwrap();
+        let root = std::fs::metadata(&d).unwrap().uid() == 0;
+        assert_eq!(armed(&d, 4321), root);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

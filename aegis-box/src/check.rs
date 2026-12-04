@@ -37,8 +37,8 @@ pub struct Tree {
 /// a silent stand-in for each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalEnd {
-    /// A pipe the tree only writes to, or only reads from.
-    Pipe { ino: u64 },
+    /// A pipe the tree only writes to (`write`), or only reads from.
+    Pipe { ino: u64, write: bool },
     /// A unix socket whose peer no member holds (a unit's journald stream).
     Unix { ino: u64 },
     /// A pty slave: the terminal of the shell that started the tree.
@@ -399,6 +399,8 @@ pub fn qualify_in(
     let mut external: Vec<ExternalEnd> = Vec::new();
     let mut sockets = BTreeSet::new();
     let mut pipes: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
+    // Unix sockets that aren't streams (datagram or seqpacket), by owner.
+    let mut datagram: BTreeMap<u64, u32> = BTreeMap::new();
     let mut rss_pages = 0u64;
     for &t in procs.keys() {
         let d = base(t);
@@ -584,6 +586,9 @@ pub fn qualify_in(
                             return Err(Refusal::UnknownSocket { tgid: t });
                         }
                         sockets.insert(ino);
+                        if proto != "UNIX-STREAM" {
+                            datagram.insert(ino, t);
+                        }
                         push(&mut external, ExternalEnd::Unix { ino });
                     }
                     continue;
@@ -593,7 +598,7 @@ pub fn qualify_in(
                         .and_then(|v| u32::from_str_radix(v, 8).ok())
                         .ok_or_else(what)?;
                     pipes.entry(ino).or_default().insert(flags & 3);
-                    push(&mut external, ExternalEnd::Pipe { ino });
+                    push(&mut external, ExternalEnd::Pipe { ino, write: false });
                     continue;
                 }
                 if ANON_OK.contains(&target.as_str()) {
@@ -647,7 +652,7 @@ pub fn qualify_in(
     // A pipe is external when the tree holds only one end of it; a unix
     // socket, when its peer is a socket no member holds.
     external.retain(|e| match e {
-        ExternalEnd::Pipe { ino } => pipes
+        ExternalEnd::Pipe { ino, .. } => pipes
             .get(ino)
             .is_some_and(|m| m.len() == 1 && !m.contains(&2)),
         ExternalEnd::Unix { ino } => env
@@ -656,6 +661,24 @@ pub fn qualify_in(
             .is_some_and(|peer| *peer != 0 && !sockets.contains(peer)),
         _ => true,
     });
+    // The stand-in for an external unix socket is a stream; one of another
+    // type would change under the tree.
+    for e in &external {
+        if let ExternalEnd::Unix { ino } = e {
+            if let Some(&tgid) = datagram.get(ino) {
+                return Err(Refusal::UnsupportedFd {
+                    tgid,
+                    kind: "unix datagram or seqpacket socket to a peer outside the tree".into(),
+                });
+            }
+        }
+    }
+    // Its direction: restore hands the tree the same end of a new pipe.
+    for e in &mut external {
+        if let ExternalEnd::Pipe { ino, write } = e {
+            *write = pipes.get(ino).is_some_and(|m| m.contains(&1));
+        }
+    }
     Ok(Tree {
         root: job.root,
         procs: procs.into_values().collect(),
@@ -1148,7 +1171,10 @@ mod tests {
                     rdev: 0x8800,
                     dev: 0x1c
                 },
-                ExternalEnd::Pipe { ino: 1599814 },
+                ExternalEnd::Pipe {
+                    ino: 1599814,
+                    write: true
+                },
                 ExternalEnd::Unix { ino: 1599242 },
             ]
         );
@@ -1164,6 +1190,12 @@ mod tests {
         // A memfd's hidden mount isn't one.
         fx.fd(371836, 3, "/memfd:x (deleted)", "0100002", 1, 6);
         assert_eq!(fx.check().unwrap().external.len(), 3);
+        // A pipe the tree only reads from is the read end of one.
+        fx.fd(371836, 9, "pipe:[777]", "0100000", 0, 777);
+        assert!(fx.check().unwrap().external.contains(&ExternalEnd::Pipe {
+            ino: 777,
+            write: false
+        }));
     }
 
     #[test]
@@ -1485,7 +1517,7 @@ mod tests {
 
     #[test]
     fn only_known_socket_protocols_pass() {
-        for ok in ["UNIX", "UNIX-STREAM", "TCP", "UDP", "TCPv6", "UDPv6"] {
+        for ok in ["UNIX-STREAM", "TCP", "UDP", "TCPv6", "UDPv6"] {
             let fx = Fx::new(&format!("proto-{ok}"));
             fx.write("sock_proto", &format!("1599242 {ok}\n"));
             assert!(fx.check().is_ok(), "{ok}");
@@ -1504,6 +1536,18 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn an_external_unix_socket_that_isnt_a_stream_is_refused() {
+        // 1599242 is the journald end; as a datagram socket it can't be
+        // stood in for by a stream.
+        let fx = Fx::new("dgram");
+        fx.write("sock_proto", "1599242 UNIX\n");
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::UnsupportedFd { tgid: 371835, ref kind } if kind.contains("datagram")
+        ));
     }
 
     #[test]

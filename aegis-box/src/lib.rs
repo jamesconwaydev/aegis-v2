@@ -7,12 +7,15 @@ use std::fmt;
 
 pub mod build;
 pub mod check;
+pub mod criu;
 mod diag;
+pub mod ends;
 pub mod image;
 pub mod init;
 pub mod mounts;
 pub mod scope;
 pub mod teardown;
+pub mod verify;
 
 /// Where aegisd keeps incidents (its default `[incident] dir`).
 pub const INCIDENTS: &str = "/var/lib/aegis-v2/incidents";
@@ -24,8 +27,8 @@ pub const BOX_TMPFS_MB: u32 = 16;
 pub enum Cmd {
     /// `run <incident>`: the unit's `ExecStart`, the id from `%i`.
     Run(String),
-    /// `init`: PID 1 of a box.
-    Init,
+    /// `init [fd...]`: PID 1 of a box, keeping the stand-ins' far ends.
+    Init(Vec<std::os::fd::RawFd>),
     /// `stop <incident>`: the unit's `ExecStopPost`.
     Stop(String),
 }
@@ -35,7 +38,11 @@ pub enum Cmd {
 pub fn cmd(args: &[String]) -> Option<Cmd> {
     match args {
         [c, id] if c == "run" && aegis_proto::is_incident_id(id) => Some(Cmd::Run(id.clone())),
-        [c] if c == "init" => Some(Cmd::Init),
+        [c, fds @ ..] if c == "init" => fds
+            .iter()
+            .map(|f| f.parse().ok().filter(|&n| n > 2))
+            .collect::<Option<_>>()
+            .map(Cmd::Init),
         [c, id] if c == "stop" && aegis_proto::is_incident_id(id) => Some(Cmd::Stop(id.clone())),
         _ => None,
     }
@@ -181,7 +188,8 @@ mod tests {
     fn the_command_line_takes_an_incident_id_or_init_and_nothing_else() {
         let id = "AEG-20261203-101500-0123456789abcdef";
         assert_eq!(cmd(&a(&["run", id])), Some(Cmd::Run(id.into())));
-        assert_eq!(cmd(&a(&["init"])), Some(Cmd::Init));
+        assert_eq!(cmd(&a(&["init"])), Some(Cmd::Init(vec![])));
+        assert_eq!(cmd(&a(&["init", "3", "7"])), Some(Cmd::Init(vec![3, 7])));
         assert_eq!(cmd(&a(&["stop", id])), Some(Cmd::Stop(id.into())));
         assert_eq!(cmd(&a(&["stop", "../x"])), None);
         for bad in [
@@ -190,6 +198,8 @@ mod tests {
             &["run"],
             &["run", id, "x"],
             &["init", "x"],
+            &["init", "2"],
+            &["init", "-1"],
             &[],
             &["teardown", id],
         ] {

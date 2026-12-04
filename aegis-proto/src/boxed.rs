@@ -197,6 +197,10 @@ pub struct BoxResult {
     pub root_exe_sha256: Option<String>,
     /// Milliseconds spent in each stage.
     pub ms: BTreeMap<String, u64>,
+    /// The original isn't as it was before criu touched it (a parasite may
+    /// be left in it): it must never be let run again, only killed.
+    #[serde(default)]
+    pub not_resumable: bool,
 }
 
 impl BoxResult {
@@ -299,7 +303,7 @@ mod tests {
 
     const JOB: &str = r#"{"op":"migrate","incident":"AEG-20261203-101500-0123456789abcdef","root":{"tgid":4242,"start_time_ns":9000000},"procs":[{"tgid":4242,"start_time_ns":9000000},{"tgid":4243,"start_time_ns":9100000}],"scope":"aegis-incident-AEG-20261203-101500-0123456789abcdef-q.scope","network":"honeypot","addr":"10.99.99.1","tcp_port":2580,"dns_port":2553,"overlay_mb":512,"memory_high_mb":384,"max_tasks":256,"keep_images":false,"baseline_unix_ns":1796300000000000000}"#;
 
-    const RESULT: &str = r#"{"ok":true,"stage":null,"error":null,"init_pid":5001,"init_start_time_ns":12000000,"cgroup_id":8812,"root_exe_sha256":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","ms":{"dump":310,"restore":220}}"#;
+    const RESULT: &str = r#"{"ok":true,"stage":null,"error":null,"init_pid":5001,"init_start_time_ns":12000000,"cgroup_id":8812,"root_exe_sha256":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","ms":{"dump":310,"restore":220},"not_resumable":false}"#;
 
     #[test]
     fn job_and_result_wire_format() {
