@@ -275,14 +275,6 @@ pub(super) fn is_open(acts: &[ActionRecord]) -> bool {
         .is_some_and(|a| a.kind == "box_open")
 }
 
-/// Whether `/proc/<pid>/cgroup` text puts it in a box's scope.
-fn in_a_box(cg: &str) -> bool {
-    cg.lines().any(|l| {
-        l.split('/')
-            .any(|c| c.starts_with("aegis-incident-") && c.ends_with("-b.scope"))
-    })
-}
-
 fn keys(job: &Job) -> Vec<ProcKey> {
     job.procs
         .iter()
@@ -386,18 +378,53 @@ impl Enforcer {
     /// copy is never moved into a fresh -q or throttle scope. Looked up
     /// only while boxes may exist.
     pub(super) fn not_boxed(&self, pids: &[ProcKey]) -> Vec<ProcKey> {
+        let armed = self.boxes.armed();
         let none = self.box_settings().is_none()
+            && armed.is_empty()
             && self.migrating.is_empty()
             && self.pending.is_empty()
             && self.boxed.is_empty()
-            && self.killing.is_empty();
+            && self.killing.is_empty()
+            && self.draining.is_empty();
         if none {
             return pids.to_vec();
         }
         pids.iter()
-            .filter(|k| !(self.reads.cgroup)(k.tgid).is_some_and(|c| in_a_box(&c)))
+            .filter(|k| !self.in_box(k.tgid, &armed))
             .copied()
             .collect()
+    }
+
+    /// Whether `tgid` runs in a box: in the -b scope (or below it) of an
+    /// incident this aegisd is boxing, or in a cgroup whose id is armed.
+    /// A name alone proves nothing: any root process can make a scope
+    /// called aegis-incident-...-b.scope.
+    fn in_box(&self, tgid: u32, armed: &[u64]) -> bool {
+        let Some(cg) = (self.reads.cgroup)(tgid) else {
+            return false;
+        };
+        let Some(path) = cg
+            .lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .map(str::trim)
+        else {
+            return false;
+        };
+        let mut ids = self
+            .migrating
+            .keys()
+            .chain(self.pending.keys())
+            .chain(self.boxed.keys())
+            .chain(self.killing.keys())
+            .chain(self.draining.keys());
+        let known = ids.any(|id| {
+            let p = format!("/aegis.slice/{QUARANTINE_SLICE}/{}", b_unit(id));
+            path == p || path.starts_with(&format!("{p}/"))
+        });
+        known
+            || (!armed.is_empty()
+                && (self.cgroup_id)(&format!("/sys/fs/cgroup{path}"))
+                    .is_ok_and(|c| armed.contains(&c)))
     }
 
     fn box_settings(&self) -> Option<BoxSettings> {
@@ -419,7 +446,8 @@ impl Enforcer {
             .pending
             .values()
             .chain(self.boxed.values())
-            .chain(self.killing.values());
+            .chain(self.killing.values())
+            .chain(self.draining.values());
         self.migrating
             .values()
             .map(|m| &m.job)
@@ -448,8 +476,11 @@ impl Enforcer {
         all: &[ProcKey],
         every_held: bool,
     ) -> Result<Plan, String> {
-        let busy =
-            self.migrating.len() + self.pending.len() + self.boxed.len() + self.killing.len();
+        let busy = self.migrating.len()
+            + self.pending.len()
+            + self.boxed.len()
+            + self.killing.len()
+            + self.draining.len();
         if busy >= s.max_incidents as usize {
             return Err(format!("{busy} boxes in use already ([box] max_incidents)"));
         }
@@ -609,11 +640,17 @@ impl Enforcer {
             "not armed: the helper has answered already"
         );
         let unit = format!("aegis-box@{id}.service");
+        // The same process before and after the look at its cgroup: a pid
+        // reused in between would name a stranger.
+        let start = (self.reads.start)(pid).context("not armed: criu's start time")?;
         anyhow::ensure!(
             (self.reads.cgroup)(pid).is_some_and(|c| in_unit(&c, &unit)),
             "not armed: {CRIU_PID} names {pid}, which isn't in {unit}"
         );
-        let start = (self.reads.start)(pid).context("not armed: criu's start time")?;
+        anyhow::ensure!(
+            (self.reads.start)(pid) == Some(start),
+            "not armed: {pid} isn't the process {CRIU_PID} named"
+        );
         anyhow::ensure!(
             self.enforcing.load(Ordering::Relaxed) && self.box_settings().is_some(),
             "not armed: the box was switched off since the helper started"
@@ -747,7 +784,8 @@ impl Enforcer {
             floor.extend(self.stop_helper(id));
             let late = self.read_answer(id).ok();
             BoxResult {
-                resumable: late.map_or(untouched, |r| r.resumable),
+                // A late ok was never checked: it vouches for nothing.
+                resumable: late.map_or(untouched, |r| r.resumable && (untouched || !r.ok)),
                 ..BoxResult::failure(
                     Stage::Timeout,
                     &format!(
@@ -846,20 +884,36 @@ impl Enforcer {
             a.detail = Some("killed".into());
             acts.push(a);
         }
-        if empty {
-            if let Some(cg) = armed {
-                if let Err(e) = self.boxes.disarm(cg) {
-                    acts.push(act("box_close", Some(&b), vec![], Err(e)));
-                }
-            }
-            self.unmark(&b);
-        } else {
-            let why = anyhow!("{b} still has processes; left armed");
+        let job = Job {
+            keep_images,
+            ..job.clone()
+        };
+        if !empty {
+            // Never disarmed, nor torn down, while it's populated: each
+            // tick kills it again, and finishes the job once it's empty.
+            let why = anyhow!("{b} still has processes; left armed, killed again each tick");
             acts.push(act("box_close", Some(&b), vec![], Err(why)));
+            let cgroup_id = armed.unwrap_or(0);
+            self.draining.insert(id.into(), Armed { job, cgroup_id });
+            return acts;
         }
+        acts.extend(self.box_emptied(id, &job, armed.unwrap_or(0)));
+        acts
+    }
+
+    /// An empty box: disarmed (a `cgroup_id` of 0 was never armed),
+    /// unmarked, and the helper asked to tear it down.
+    fn box_emptied(&mut self, id: &str, job: &Job, cgroup_id: u64) -> Vec<ActionRecord> {
+        let b = b_unit(id);
+        let mut acts = Vec::new();
+        if cgroup_id != 0 {
+            if let Err(e) = self.boxes.disarm(cgroup_id) {
+                acts.push(act("box_close", Some(&b), vec![], Err(e)));
+            }
+        }
+        self.unmark(&b);
         let teardown = Job {
             op: JobOp::Teardown,
-            keep_images,
             ..job.clone()
         };
         let r = self
@@ -915,7 +969,8 @@ impl Enforcer {
         };
         // Something in the scope the dump never saw (a late newcomer)
         // would die with the original and have no copy: no cutover.
-        if let Some(why) = self.tree_changed(id, &armed.job) {
+        // Unreadable counts as changed: the original is still at the floor.
+        if let Ok(Some(why)) | Err(why) = self.tree_changed(id, &armed.job) {
             return self.abort_cutover(id, armed, why, CHANGED, acts);
         }
         // Nor if the original isn't frozen: it may have moved on since.
@@ -963,10 +1018,11 @@ impl Enforcer {
 
     /// Why the original's scope no longer matches what was dumped: a
     /// process in it the job doesn't name, or membership unreadable.
-    fn tree_changed(&self, id: &str, job: &Job) -> Option<String> {
+    /// Err when the scope's members can't be read (or it has gone).
+    fn tree_changed(&self, id: &str, job: &Job) -> Result<Option<String>, String> {
         let q = q_unit(id);
         let Some(now) = (self.reads.members)(&cgroup_dir(&q)) else {
-            return Some(format!("{q}'s processes could not be read"));
+            return Err(format!("{q}'s processes could not be read"));
         };
         let dumped: HashSet<u32> = job.procs.iter().map(|p| p.tgid).collect();
         let new: Vec<String> = now
@@ -974,7 +1030,10 @@ impl Enforcer {
             .filter(|t| !dumped.contains(t))
             .map(u32::to_string)
             .collect();
-        (!new.is_empty()).then(|| format!("{q} holds {} that the dump doesn't", new.join(", ")))
+        Ok(
+            (!new.is_empty())
+                .then(|| format!("{q} holds {} that the dump doesn't", new.join(", "))),
+        )
     }
 
     /// Step 10: the scope in the box policy map, its stop marker, the box
@@ -1037,10 +1096,10 @@ impl Enforcer {
         self.finish(id, acts, None);
     }
 
-    /// On each tick, for each pending cutover: a process in the -q scope
-    /// the dump never saw (a newcomer) stops it, before any kill could
-    /// reach the newcomer; a scope that has emptied goes on to open; any
-    /// other gets its kill again, and nothing is recorded.
+    /// On each tick, for each pending cutover: a scope that has emptied
+    /// goes on to open; a process in it the dump never saw (a newcomer)
+    /// stops it, before any kill could reach the newcomer; any other gets
+    /// its kill again, and nothing is recorded.
     pub(super) fn recheck_cutovers(&mut self) {
         let ids: Vec<String> = self.pending.keys().cloned().collect();
         for id in ids {
@@ -1048,17 +1107,51 @@ impl Enforcer {
             let Some(job) = self.pending.get(&id).map(|a| a.job.clone()) else {
                 continue;
             };
-            if let Some(why) = self.tree_changed(&id, &job) {
-                if let Some(a) = self.pending.remove(&id) {
-                    self.abort_cutover(&id, a, why, CHANGED, Vec::new());
-                }
-            } else if matches!(self.sys.is_populated(QUARANTINE_SLICE, &q), Ok(false)) {
+            // Empty first: an emptied scope's cgroup is gone, and its
+            // members can't be read. The kill has landed; the copy opens.
+            if matches!(self.sys.is_populated(QUARANTINE_SLICE, &q), Ok(false)) {
                 if let Some(a) = self.pending.remove(&id) {
                     self.cut_over(&id, a, Vec::new());
                 }
-            } else if let Err(e) = self.sys.kill(&q) {
-                eprintln!("aegisd: {id}: sending the original its kill again: {e:#}");
+                continue;
             }
+            match self.tree_changed(&id, &job) {
+                Ok(Some(why)) => {
+                    if let Some(a) = self.pending.remove(&id) {
+                        self.abort_cutover(&id, a, why, CHANGED, Vec::new());
+                    }
+                }
+                // Can't tell: no abort and no kill, try next tick.
+                Err(e) => eprintln!("aegisd: {id}: pending cutover: {e}"),
+                Ok(None) => {
+                    if let Err(e) = self.sys.kill(&q) {
+                        eprintln!("aegisd: {id}: sending the original its kill again: {e:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// On each tick, for each box taken down that wouldn't empty: kill it
+    /// again, and once it's empty disarm it and have it torn down.
+    pub(super) fn retry_drains(&mut self) {
+        let ids: Vec<String> = self.draining.keys().cloned().collect();
+        for id in ids {
+            let b = b_unit(&id);
+            if !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false)) {
+                if let Err(e) = self.sys.kill(&b) {
+                    eprintln!("aegisd: {id}: killing {b} again: {e:#}");
+                }
+                continue;
+            }
+            let Some(a) = self.draining.remove(&id) else {
+                continue;
+            };
+            let mut done = act("box_close", Some(&b), vec![], Ok(None));
+            done.detail = Some("emptied".into());
+            let mut acts = vec![done];
+            acts.extend(self.box_emptied(&id, &a.job, a.cgroup_id));
+            self.finish(&id, acts, None);
         }
     }
 
@@ -1130,7 +1223,8 @@ impl Enforcer {
             .pending
             .remove(id)
             .or_else(|| self.boxed.remove(id))
-            .or_else(|| self.killing.remove(id))?;
+            .or_else(|| self.killing.remove(id))
+            .or_else(|| self.draining.remove(id))?;
         let (q, b) = (q_unit(id), b_unit(id));
         let mut acts = Vec::new();
         if !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false)) {
@@ -1219,6 +1313,13 @@ pub(crate) mod tests {
         boxed: Vec<u32>,
         /// criu.pid's process isn't in the helper's unit.
         criu_elsewhere: bool,
+        /// The box's kill doesn't empty it.
+        b_kill_slow: bool,
+        /// Processes in a user scope named like a box's.
+        lookalike: Vec<u32>,
+        /// criu's start time reads differently each time.
+        start_moves: bool,
+        reads_of_start: u64,
         /// Per process, MiB.
         rss: u64,
         avail: u64,
@@ -1239,6 +1340,10 @@ pub(crate) mod tests {
                 extra: Vec::new(),
                 boxed: Vec::new(),
                 criu_elsewhere: false,
+                b_kill_slow: false,
+                lookalike: Vec::new(),
+                start_moves: false,
+                reads_of_start: 0,
                 rss: 50,
                 avail: 4096,
             }
@@ -1268,14 +1373,27 @@ pub(crate) mod tests {
                         return Some(format!("0::/system.slice/system-aegis\\x2dbox.slice/{s}\n"));
                     }
                     4321 => "other.scope".into(),
+                    t if w.lookalike.contains(&t) => {
+                        let s = b_unit("AEG-20261204-000000-0000000000000000");
+                        return Some(format!("0::/user.slice/{s}\n"));
+                    }
                     t if t == 5001 || w.boxed.contains(&t) => b_unit(&w.id),
                     _ => q_unit(&w.id),
                 };
                 Some(format!("0::/aegis.slice/aegis-quarantine.slice/{unit}\n"))
             },
             ppid: |t| Some(if t == 10 { 1 } else { 10 }),
-            members: |_| Some([10, 11].into_iter().chain(w().extra).collect()),
-            start: |t| Some(u64::from(t) * 1000),
+            // Once -q is empty systemd removes its cgroup: nothing to read.
+            members: |_| {
+                let w = w();
+                w.q_pop
+                    .then(|| [10, 11].into_iter().chain(w.extra).collect())
+            },
+            start: |t| {
+                set(|w| w.reads_of_start += 1);
+                let w = w();
+                Some(u64::from(t) * 1000 + if w.start_moves { w.reads_of_start } else { 0 })
+            },
         }
     }
 
@@ -1304,7 +1422,7 @@ pub(crate) mod tests {
                 Kill::Slow => {}
                 Kill::Errs => bail!("systemctl kill: exit Some(1): Access denied"),
             },
-            ["kill", "--signal=SIGKILL", u] if u == b => set(|w| w.b_pop = false),
+            ["kill", "--signal=SIGKILL", u] if u == b && !w.b_kill_slow => set(|w| w.b_pop = false),
             ["kill", "--signal=SIGCONT", u] if u == b && w.fail_cont => {
                 bail!("systemctl kill: exit Some(1): Access denied")
             }
@@ -1359,6 +1477,11 @@ pub(crate) mod tests {
         f.e.sys = Systemd::with(world, alive).with_events(events);
         f.e.boxing = Arc::new(Mutex::new(Some(settings())));
         f.e.marks = Some(f.dir.join("observing"));
+        // Only a box's own scope has the box's cgroup id.
+        f.e.cgroup_id = |d| {
+            let b = d.contains("/aegis-quarantine.slice/") && d.ends_with("-b.scope");
+            Ok(if b { 99 } else { 7 })
+        };
         f.e.boxes.on_change = Some(|cg, on| {
             let c = ["boxes", if on { "arm" } else { "disarm" }, &cg.to_string()];
             CALLS.with(|x| x.borrow_mut().push(c.map(String::from).into()));
@@ -2595,5 +2718,142 @@ pub(crate) mod tests {
         assert!(!a.ok);
         assert_eq!(a.detail.as_deref(), Some(THAWED));
         at_the_floor(&f);
+    }
+
+    #[test]
+    fn a_pending_cutover_whose_scope_vanished_opens_the_box() {
+        let mut f = bx("box-pending-vanished");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        // The kill lands between ticks; systemd removes the empty scope.
+        set(|w| w.q_pop = false);
+        take();
+        f.e.run(EnforceJob::Reassert);
+        assert_eq!(names(&f).last().map(String::as_str), Some("box_open"));
+        assert!(calls(&take()).contains(&"systemctl kill --signal=SIGCONT".to_string()));
+        assert!(w().b_pop, "the copy is alive");
+        assert_eq!(f.e.boxes.armed(), [99]);
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
+    }
+
+    #[test]
+    fn unreadable_members_while_pending_wait_for_the_next_tick() {
+        let mut f = bx("box-pending-unread");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        f.e.reads.members = |_| None;
+        let n = names(&f).len();
+        take();
+        f.e.run(EnforceJob::Reassert);
+        let c = calls(&take());
+        assert!(!c.iter().any(|c| c.contains("-b.scope")), "{c:?}");
+        assert_eq!(names(&f).len(), n);
+        assert!(f.e.pending.contains_key(&f.id));
+        assert!(w().b_pop);
+    }
+
+    #[test]
+    fn a_scope_that_only_looks_like_a_box_is_still_quarantined() {
+        let mut f = bx("box-lookalike");
+        migrate(&mut f);
+        set(|w| w.lookalike = vec![5003]);
+        f.e.run(EnforceJob::Quarantine {
+            id: f.id.clone(),
+            pids: vec![k(5003)],
+        });
+        assert!(f.e.holds.start_time(5003).unwrap().is_some());
+        assert!(names(&f).ends_with(&[
+            "hold".to_string(),
+            "scope".into(),
+            "freeze".into(),
+            "nft_drop".into()
+        ]));
+    }
+
+    #[test]
+    fn a_box_that_wont_empty_is_never_disarmed_and_is_killed_again_each_tick() {
+        let mut f = bx("box-drain");
+        let b = b_unit(&f.id);
+        set(|w| {
+            w.fail_quota = true;
+            w.b_kill_slow = true;
+        });
+        quarantine(&mut f);
+        arm(&mut f);
+        take();
+        answer(&mut f, &ok_result());
+        let c = calls(&take());
+        assert!(c.contains(&format!("systemctl kill {b}")), "{c:?}");
+        assert!(!c.iter().any(|c| c.contains("disarm")), "{c:?}");
+        assert!(
+            !c.iter().any(|c| c.starts_with("helper start")),
+            "no teardown yet: {c:?}"
+        );
+        assert_eq!(f.e.boxes.armed(), [99]);
+        f.e.run(EnforceJob::Reassert);
+        let c = calls(&take());
+        assert!(c.contains(&format!("systemctl kill {b}")), "{c:?}");
+        assert!(!c.iter().any(|c| c.contains("disarm")), "{c:?}");
+        assert_eq!(f.e.boxes.armed(), [99]);
+        // An admin's kill finds it too, and once it empties it's gone.
+        set(|w| w.b_kill_slow = false);
+        let id = f.id.clone();
+        let _ = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        let c = calls(&take());
+        assert!(c.contains(&format!("systemctl kill {b}")), "{c:?}");
+        assert!(c.contains(&"boxes disarm 99".to_string()), "{c:?}");
+        assert!(c.contains(&format!("helper start {}", f.id)), "{c:?}");
+        assert!(f.e.boxes.armed().is_empty());
+        assert_eq!(summary(&f).as_deref(), Some("killed"));
+    }
+
+    #[test]
+    fn a_drained_box_is_taken_down_on_the_tick_it_empties() {
+        let mut f = bx("box-drain-tick");
+        set(|w| {
+            w.fail_quota = true;
+            w.b_kill_slow = true;
+        });
+        quarantine(&mut f);
+        arm(&mut f);
+        answer(&mut f, &ok_result());
+        set(|w| w.b_pop = false);
+        take();
+        f.e.run(EnforceJob::Reassert);
+        let c = calls(&take());
+        assert!(c.contains(&"boxes disarm 99".to_string()), "{c:?}");
+        assert!(c.contains(&format!("helper start {}", f.id)), "{c:?}");
+        assert!(f.e.boxes.armed().is_empty());
+        assert_eq!(job(&f).op, JobOp::Teardown);
+    }
+
+    #[test]
+    fn a_late_ok_after_a_timeout_is_not_trusted_as_resumable() {
+        let mut f = bx("box-late-ok");
+        quarantine(&mut f);
+        arm(&mut f);
+        write_ok(
+            &f,
+            BoxResult {
+                resumable: true,
+                ..ok_result()
+            },
+        );
+        f.e.run(EnforceJob::BoxResult {
+            id: f.id.clone(),
+            timed_out: true,
+        });
+        let a = act_of(&f, "box_timeout");
+        assert_eq!(a.detail.as_deref(), Some(NOT_RESUMABLE), "{a:?}");
+    }
+
+    #[test]
+    fn criu_must_be_the_same_process_before_and_after_its_unit_is_checked() {
+        let mut f = bx("box-criu-moves");
+        quarantine(&mut f);
+        set(|w| w.start_moves = true);
+        arm(&mut f);
+        assert!(!dir(&f).join("dump-armed").exists());
+        assert!(plain(&f.e.holds));
     }
 }

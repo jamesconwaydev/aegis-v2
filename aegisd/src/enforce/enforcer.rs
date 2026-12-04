@@ -308,6 +308,7 @@ pub fn spawn_enforcer(
         pending: HashMap::new(),
         boxed: HashMap::new(),
         killing: HashMap::new(),
+        draining: HashMap::new(),
         dumpers: bx.dumpers,
         jobs: Some(tx),
         closing: h.closing.clone(),
@@ -584,6 +585,9 @@ pub struct Enforcer {
     /// Armed boxes an admin killed whose scopes haven't both emptied:
     /// each tick sends the kill again, and records it once they have.
     killing: HashMap<String, Armed>,
+    /// Boxes taken down that haven't emptied: never disarmed while
+    /// populated, killed again each tick, torn down once empty.
+    draining: HashMap<String, Armed>,
     /// Shared with the pipeline: the criu of each armed dump, unscored.
     dumpers: crate::pipeline::Dumpers,
     /// Where a migration's watcher sends its jobs; None in tests, which
@@ -1247,6 +1251,7 @@ impl Enforcer {
     fn reassert(&mut self) {
         self.recheck_cutovers();
         self.retry_kills();
+        self.retry_drains();
         self.watch_honeypot();
         self.expire_observations();
         self.file_sessions();
@@ -1743,6 +1748,7 @@ mod tests {
             pending: HashMap::new(),
             boxed: HashMap::new(),
             killing: HashMap::new(),
+            draining: HashMap::new(),
             dumpers: Arc::default(),
             jobs: None,
             closing: Arc::default(),
@@ -2424,6 +2430,7 @@ mod tests {
             pending: HashMap::new(),
             boxed: HashMap::new(),
             killing: HashMap::new(),
+            draining: HashMap::new(),
             dumpers: Arc::default(),
             jobs: None,
             closing: Arc::default(),

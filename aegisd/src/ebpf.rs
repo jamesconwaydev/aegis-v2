@@ -529,7 +529,6 @@ impl Boxes {
 
     /// The armed scopes' cgroup ids, in order; ids that can't be read
     /// are left out.
-    #[cfg_attr(not(test), allow(dead_code))] // tests; start-up later
     pub fn armed(&self) -> Vec<u64> {
         self.ids().unwrap_or_default()
     }

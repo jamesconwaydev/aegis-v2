@@ -270,7 +270,10 @@ back at the floor, held, frozen in its `-q` scope with its network
 dropped. The stage that failed is in `actions` with the helper's
 reason, and like any enforcement failure it goes out to telemetry.
 aegisd stops the helper, kills anything left in the `-b` scope, and
-asks the helper to take down what it built. Rename criu away and you'd
+asks the helper to take down what it built. A box that won't empty
+stays contained: aegisd kills it again every 10 seconds, and only once
+it's empty takes it out of the kernel's box map and asks for the
+teardown. Rename criu away and you'd
 find this in `actions`:
 
 ```json
