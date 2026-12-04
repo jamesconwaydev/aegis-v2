@@ -314,17 +314,15 @@ can a kill that fails after signalling part of the tree. aegisd never
 kills the box over that. The copies stay stopped, the original stays
 frozen with its drop rule, and one failed `box_cutover` with `detail`
 "kill sent, original not yet gone" goes on the record. Every 10 seconds
-aegisd sends the kill again, to the original's processes alone. It
-moves any still alive into `aegis-incident-<id>-k.scope`, freezes that
-scope and gives it a drop rule before anything else, checks that
-everything in it is still one of the original's processes, and only
-then kills it. If something else turns up there (a pid reused since),
-the kill waits for the next tick and a failed `box_cutover` with
-`detail` "kill held back" says so, once. A process counts as dead only
-when `/proc` says it's gone, or it's a zombie with no live thread. A
-read that fails any other way counts as alive. The moment the last of
-them is dead, aegisd stops the `-k` scope, removes its rule, finishes
-the cutover and opens the box. Until then STATE says `quarantined`.
+aegisd sends the kill again, to the original's processes alone and
+never to `-q`. Each one still alive gets SIGKILL directly, and only
+after aegisd has checked, holding a handle on the process, that it
+started when the original did. A pid that has since gone to someone
+else is never signalled. A process counts as dead only when `/proc`
+says it's gone or is someone else's now, or it's a zombie with no live
+thread. A read that fails any other way counts as alive. The moment
+the last of them is dead, aegisd finishes the cutover and opens the
+box. Until then STATE says `quarantined`.
 
 It's every process of the original that counts, not the scope: one
 moved out of `-q` before the kill still holds the cutover back. And a
@@ -342,7 +340,8 @@ systemctl kill --signal=SIGKILL aegis-incident-<id>-q.scope
 ```
 
 The original has had its kill by now, so you can't release it. You can
-kill the incident, which kills both scopes. The kill only counts once
+kill the incident, which kills both scopes, and by pid any process of
+the original that has left them. The kill only counts once
 both are empty and every process of the original is dead: until then
 the reply says so, STATE doesn't say `killed`, aegisd sends the kill
 again every 10 seconds, and you can ask for it again yourself.
