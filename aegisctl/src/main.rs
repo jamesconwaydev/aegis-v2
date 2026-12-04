@@ -225,6 +225,7 @@ fn run(cli: &Cli) -> Result<(String, u8), String> {
                 &path,
                 &cli.socket,
                 &preflight::systemd_active,
+                &preflight::run_criu,
             );
             let out = if cli.json {
                 pretty(&Value::Array(c.iter().map(|c| c.to_json()).collect()))

@@ -34,7 +34,7 @@ reload applies:
 | `[general]`, `mode` and thresholds                 | applied      |
 | `[scoring]`, `[scoring.weights]`, `[scoring.scan]` | applied      |
 | `[allowlist]` and every drop-in, pins included     | applied      |
-| `[quarantine]` and `[honeypot]`                    | applied      |
+| `[quarantine]`, `[box]` and `[honeypot]`           | applied      |
 | `[throttle]`, `[telemetry]`, `[incidents]`         | next restart |
 
 Scores already built up carry over a reload, and decay at the new
@@ -231,11 +231,12 @@ every unit start.
 
 ## `[quarantine]`
 
-| Key                   | Type    | Default  | Rule                     |
-| --------------------- | ------- | -------- | ------------------------ |
-| `network`             | string  | `"drop"` | `"drop"` or `"honeypot"` |
-| `auto_expire_seconds` | integer | `3600`   | ≥ 1                      |
-| `overlay_max_size_mb` | integer | `512`    | ≥ 1                      |
+| Key                   | Type    | Default    | Rule                         |
+| --------------------- | ------- | ---------- | ---------------------------- |
+| `network`             | string  | `"drop"`   | `"drop"` or `"honeypot"`     |
+| `filesystem`          | string  | `"refuse"` | `"refuse"` or `"overlay"`    |
+| `auto_expire_seconds` | integer | `3600`     | ≥ 1                          |
+| `overlay_max_size_mb` | integer | `512`      | ≥ 1; ≥ 300 with `"overlay"`  |
 
 - `network`: What a quarantined tree can reach, in enforce mode.
   `"drop"` holds it, freezes it and cuts it off, as v0.2 did.
@@ -245,16 +246,66 @@ every unit start.
   running; while nothing listens there, quarantines fall back to drop.
   Audit mode ignores it. See [honeypot mode](honeypot.md).
 
+- `filesystem`: Where a quarantined tree's writes go, in enforce mode.
+  With `"overlay"` (from v0.4.0) and `network = "drop"`, the tree still
+  runs: I move it into a box with no network, and it carries on there.
+  `"refuse"` freezes it instead, exactly as v0.3 did. In a box, its
+  writes go to a scratch layer and never reach your files. Only trees
+  in the host's mount namespace are boxed; a sandboxed service, such as
+  most packaged daemons, is frozen as with `"refuse"`. The two keys are
+  independent, so `"overlay"` with `"honeypot"` boxes the tree and
+  points its network at the honeypot. It needs criu and
+  `aegis-box@.service`; if either is missing, aegisd warns at start and
+  quarantines get v0.3 behaviour. Audit mode accepts it and does
+  nothing with it.
+
 - `auto_expire_seconds`: With `network = "honeypot"`, how long a
   quarantined tree is observed before it's frozen, counted from the
-  moment its network opens. Drop mode doesn't use it.
+  moment its network opens. With `filesystem = "overlay"`, how long a
+  box runs. `"drop"` with `"refuse"` doesn't use it.
 
-- `overlay_max_size_mb`: Validated and otherwise unused. It's reserved
-  for the quarantine box planned for v0.4.0 (see the
-  [roadmap](roadmap.md)).
+- `overlay_max_size_mb`: MiB a box may write. With `"overlay"` it must
+  be at least 300; `"refuse"` doesn't use it.
 
 A reload that sets `network` back to `"drop"` freezes every tree being
 observed, as if its window had ended.
+
+## `[box]`
+
+Enforce mode with `filesystem = "overlay"` only: the limits of a box.
+
+| Key             | Type    | Default | Rule  |
+| --------------- | ------- | ------- | ----- |
+| `max_incidents` | integer | `4`     | ≥ 1   |
+| `max_memory_mb` | integer | `1024`  | ≥ 256 |
+| `max_tasks`     | integer | `256`   | ≥ 1   |
+| `keep_images`   | bool    | `false` |       |
+
+- `max_incidents`: Boxes running at once. Past it, a new quarantine
+  gets v0.3 behaviour.
+
+- `max_memory_mb`: MiB, the most `memory.high` a box gets. A tree whose
+  resident size plus 128 MiB is over it isn't boxed, so below 256
+  hardly any tree would be. It's a soft limit: a box that hits it is
+  slowed and then frozen, never killed by
+  Aegis.
+
+- `max_tasks`: `pids.max` in a box.
+
+- `keep_images`: Keep criu's memory images after the tree has moved.
+  They hold everything the tree had in memory, secrets included, so
+  leave it off unless you need them.
+
+```toml
+[general]
+mode = "enforce"
+
+[quarantine]
+filesystem = "overlay"
+
+[box]
+max_incidents = 2
+```
 
 ## `[honeypot]`
 

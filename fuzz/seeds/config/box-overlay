@@ -1,0 +1,14 @@
+[general]
+mode = "enforce"
+
+[quarantine]
+filesystem = "overlay"
+network = "honeypot"
+overlay_max_size_mb = 300
+auto_expire_seconds = 1800
+
+[box]
+max_incidents = 1
+max_memory_mb = 256
+max_tasks = 64
+keep_images = true

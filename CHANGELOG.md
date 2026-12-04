@@ -6,6 +6,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The first settings for the quarantine box: `[quarantine] filesystem`
+  (`"refuse"`, the default and v0.3's behaviour, or `"overlay"`) and a
+  `[box]` table with `max_incidents`, `max_memory_mb`, `max_tasks` and
+  `keep_images`. With `"overlay"`, `overlay_max_size_mb` must be at
+  least 300, and in enforce mode aegisd warns at start if criu or
+  `aegis-box@.service` is missing. `aegisctl preflight` runs
+  `criu check` and gains a `box` line, both a pass under `"refuse"`;
+  `aegisctl status` shows the filesystem mode and the running boxes.
+
 ### Security
 
 - The webhook and OTLP sinks followed redirects. A receiver answering

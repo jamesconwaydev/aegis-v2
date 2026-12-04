@@ -30,14 +30,35 @@ distinct_targets = 20
 failed_connects = 10
 
 [quarantine]
+# Where a quarantined tree's writes go. "refuse" freezes it, as v0.3
+# did. "overlay" (from v0.4.0, enforce mode only) moves it into a box
+# and lets it run on; with network = "drop" it still runs, in a box with
+# no network. Its writes go to a scratch layer, never to your files.
+# Only trees in the host's mount namespace are boxed; a sandboxed
+# service is frozen as with "refuse". Needs criu and aegis-box@.service.
+filesystem = "refuse"
+# MiB for a box's writes; at least 300 with filesystem = "overlay".
 overlay_max_size_mb = 512
-# With network = "honeypot": how long a quarantined tree is observed
-# before it is frozen.
+# With network = "honeypot" or filesystem = "overlay": how long a
+# quarantined tree is observed, or runs in its box, before it is frozen.
 auto_expire_seconds = 3600
 # What a quarantined tree can reach. "drop" cuts the network. "honeypot"
 # (from v0.3.0, enforce mode only) lets it talk to a fake internet on
 # loopback so you can watch what it does; needs aegis-honeypot.socket.
 network = "drop"
+
+# Enforce mode with filesystem = "overlay" only.
+[box]
+# Boxes running at once; more get v0.3 behaviour.
+max_incidents = 4
+# MiB, at least 256: the most memory.high a box gets. A tree whose
+# resident size plus 128 MiB is over it isn't boxed.
+max_memory_mb = 1024
+# pids.max in a box.
+max_tasks = 256
+# Keep criu's memory images after the move. They hold everything the
+# tree had in memory, so they stay off unless you need them.
+keep_images = false
 
 # Enforce mode with network = "honeypot" only.
 [honeypot]

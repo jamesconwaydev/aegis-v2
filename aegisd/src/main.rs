@@ -519,6 +519,13 @@ fn answer(
                 .count() as u64,
             honeypot_down: enforcer.honeypot_down.load(Ordering::Relaxed),
             hold_device_errors: probes.hold_dev_errors(),
+            filesystem: cfg.current().quarantine.filesystem.as_str().into(),
+            incidents_boxed: pipe
+                .store()
+                .list()
+                .iter()
+                .filter(|i| i.state.as_deref() == Some("boxed"))
+                .count() as u64,
             telemetry_dropped: pipe.sinks.dropped(),
         },
         Request::IncidentsList => Response::Incidents(pipe.store().list()),

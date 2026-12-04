@@ -104,10 +104,38 @@ without it. A config that is missing or unreadable counts as audit.
 
 ### criu
 
-Looks for a `criu` executable on `PATH`.
+Only `filesystem = "overlay"` in `[quarantine]` uses criu, so with
+`"refuse"`, the default, this passes without looking (`not used
+(quarantine.filesystem = "refuse")`). With `"overlay"` (from v0.4.0) it
+finds `criu` on `PATH`, runs `criu check` and shows the version:
+`criu check passed (Version: 4.2)`.
 
-- **On failure:** `WARN` (`criu not found (needed from v0.4.0)`)
-- **Fix:** `dnf install criu`
+It's `criu check`, not `criu check --all`. The extra checks look at
+kernel features a box doesn't use, and on Rocky 10 they report some
+missing and exit 1.
+
+- **On failure:** `FAIL` if the config sets `mode = "enforce"`,
+  otherwise `WARN`. The detail has the version and the last line criu
+  printed.
+- **Fix:** `dnf install criu`, then run `criu check` as root and read
+  what it says.
+
+aegisd itself only checks that criu is installed, when it starts and
+with `--check-config`; it can't run criu under its SELinux policy.
+`criu check` runs here, and again before every move into a box.
+
+### box
+
+Also `not used (quarantine.filesystem = "refuse")` and a pass under
+`"refuse"`. With `"overlay"` it checks that
+`/usr/lib/systemd/system/aegis-box@.service` exists, and, with
+`network = "honeypot"` too, that `aegis-honeypot-box.socket` is active.
+
+- **On failure:** a missing unit file is a `FAIL` if the config sets
+  `mode = "enforce"`, otherwise a `WARN`. An inactive
+  `aegis-honeypot-box.socket` is a `WARN`.
+- **Fix:** Install the aegis-v2 package; `systemctl enable --now
+  aegis-honeypot-box.socket`.
 
 ### honeypot
 
@@ -157,7 +185,8 @@ btf       PASS  /sys/kernel/btf/vmlinux present
 bpf-lsm   PASS  bpf is in the LSM list (lockdown,capability,yama,selinux,bpf,landlock,ima,evm)
 selinux   PASS  SELinux is enforcing
 nft       PASS  nft found
-criu      PASS  criu found
+criu      PASS  not used (quarantine.filesystem = "refuse")
+box       PASS  not used (quarantine.filesystem = "refuse")
 honeypot  PASS  not used (quarantine.network = "drop")
 aegisd    WARN  aegisd is not running (no answer on /run/aegis-v2/aegisd.sock)
                 fix: systemctl enable --now aegisd (after installing the package).

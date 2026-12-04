@@ -42,8 +42,10 @@ uptime                                 2h 14m
 events                                 1843920
 dropped events                         0
 quarantine network                     honeypot
+quarantine filesystem                  refuse
 open incidents                         1
 observing incidents                    1
+running boxes                          0
 honeypot down fallbacks                0
 hold device list errors                0
 incident write errors                  0
@@ -73,10 +75,15 @@ What each row means, with its key in `--json` output:
   had no room for.
 - **quarantine network** (`network`, from v0.3.0): `drop` or
   `honeypot`, from [`[quarantine] network`](configuration.md#quarantine).
+- **quarantine filesystem** (`filesystem`, from v0.4.0): `refuse` or
+  `overlay`, from
+  [`[quarantine] filesystem`](configuration.md#quarantine).
 - **open incidents** (`incidents_open`): incidents loaded. Incidents
   don't close yet, so that's all of them.
 - **observing incidents** (`incidents_observing`, from v0.3.0): trees
   running in [honeypot mode](honeypot.md) right now.
+- **running boxes** (`incidents_boxed`, from v0.4.0): trees running in
+  a box right now.
 - **honeypot down fallbacks** (`honeypot_down`, from v0.3.0):
   observations ended, or never opened, because the honeypot wasn't
   listening or wasn't accepting. Each of those trees got drop
@@ -111,7 +118,7 @@ What each row means, with its key in `--json` output:
 - **probes** (`probes`): each probe's name and hook.
 
 Every counter counts from when aegisd started. Apart from `events`,
-the two incident counts and `incident repeats not recorded`, anything
+the three incident counts and `incident repeats not recorded`, anything
 other than 0 means something was lost or fell back; see
 [troubleshooting](troubleshooting.md#counters-in-aegisctl-status).
 

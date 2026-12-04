@@ -55,6 +55,13 @@ fn default_network() -> String {
     "drop".into()
 }
 
+fn default_filesystem() -> String {
+    "refuse".into()
+}
+
+// One reply per request, built and dropped straight away: its size
+// costs nothing worth boxing the counters for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Status {
@@ -100,6 +107,13 @@ pub enum Response {
         /// (tun, kvm, vhost-net, vhost-vsock) stay refused.
         #[serde(default)]
         hold_device_errors: u64,
+        /// `refuse` or `overlay`: where quarantine sends a tree's writes.
+        /// Absent from a pre-v0.4 daemon, which only refuses them.
+        #[serde(default = "default_filesystem")]
+        filesystem: String,
+        /// Incidents whose tree is running in a box right now.
+        #[serde(default)]
+        incidents_boxed: u64,
         telemetry_dropped: TelemetryDropped,
     },
     Incidents(Vec<IncidentSummary>),
@@ -270,10 +284,18 @@ mod tests {
                 network,
                 incidents_observing,
                 honeypot_down,
+                filesystem,
+                incidents_boxed,
                 ..
             } => assert_eq!(
-                (network.as_str(), incidents_observing, honeypot_down),
-                ("drop", 0, 0)
+                (
+                    network.as_str(),
+                    incidents_observing,
+                    honeypot_down,
+                    filesystem.as_str(),
+                    incidents_boxed
+                ),
+                ("drop", 0, 0, "refuse", 0)
             ),
             r => panic!("{r:?}"),
         }

@@ -247,9 +247,33 @@ impl NetworkMode {
     }
 }
 
+/// Where a quarantined tree's writes go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilesystemMode {
+    /// Nowhere: the tree stays frozen, as in v0.3.
+    #[default]
+    Refuse,
+    /// Into a box: the tree is migrated onto an overlay root and runs on.
+    Overlay,
+}
+
+impl FilesystemMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FilesystemMode::Refuse => "refuse",
+            FilesystemMode::Overlay => "overlay",
+        }
+    }
+}
+
+/// The least `overlay_max_size_mb` a box is built with.
+const OVERLAY_MIN_MB: u32 = 300;
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QuarantineConfig {
+    pub filesystem: FilesystemMode,
     #[serde(deserialize_with = "at_least_one")]
     pub overlay_max_size_mb: u32,
     /// With `network = "honeypot"`, how long the tree is observed before
@@ -262,6 +286,7 @@ pub struct QuarantineConfig {
 impl Default for QuarantineConfig {
     fn default() -> Self {
         Self {
+            filesystem: FilesystemMode::Refuse,
             overlay_max_size_mb: 512,
             auto_expire_seconds: 3600,
             network: NetworkMode::Drop,
@@ -278,12 +303,12 @@ fn percent<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     }
 }
 
-fn at_least_16<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+fn at_least<'de, const N: u32, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let v = u32::deserialize(d)?;
-    if v >= 16 {
+    if v >= N {
         Ok(v)
     } else {
-        Err(de::Error::custom(format!("must be at least 16, got {v}")))
+        Err(de::Error::custom(format!("must be at least {N}, got {v}")))
     }
 }
 
@@ -295,7 +320,7 @@ pub struct ThrottleConfig {
     #[serde(deserialize_with = "percent")]
     pub cpu_quota_percent: u32,
     /// Above this the kernel reclaims hard and slows the tree down.
-    #[serde(deserialize_with = "at_least_16")]
+    #[serde(deserialize_with = "at_least::<16, _>")]
     pub memory_high_mb: u32,
 }
 
@@ -304,6 +329,35 @@ impl Default for ThrottleConfig {
         Self {
             cpu_quota_percent: 25,
             memory_high_mb: 256,
+        }
+    }
+}
+
+/// The limits of a box (`filesystem = "overlay"`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BoxConfig {
+    /// Boxes running at once; more get v0.3 behaviour.
+    #[serde(deserialize_with = "at_least_one")]
+    pub max_incidents: u32,
+    /// The most memory.high a box gets. A tree whose resident size plus
+    /// 128 MiB is over it isn't migrated, so below 256 hardly any is.
+    #[serde(deserialize_with = "at_least::<256, _>")]
+    pub max_memory_mb: u32,
+    /// pids.max in a box.
+    #[serde(deserialize_with = "at_least_one")]
+    pub max_tasks: u32,
+    /// Keep the CRIU memory images after cutover.
+    pub keep_images: bool,
+}
+
+impl Default for BoxConfig {
+    fn default() -> Self {
+        Self {
+            max_incidents: 4,
+            max_memory_mb: 1024,
+            max_tasks: 256,
+            keep_images: false,
         }
     }
 }
@@ -524,6 +578,8 @@ pub struct Config {
     pub scoring: ScoringConfig,
     pub allowlist: Allowlist,
     pub quarantine: QuarantineConfig,
+    #[serde(rename = "box")]
+    pub boxed: BoxConfig,
     pub throttle: ThrottleConfig,
     pub honeypot: HoneypotConfig,
     pub telemetry: TelemetryConfig,
@@ -607,6 +663,14 @@ fn parse<T: DeserializeOwned>(path: &Path, src: &str) -> Result<T, ConfigError> 
 struct Spans {
     general: SpanGeneral,
     honeypot: SpanHoneypot,
+    quarantine: SpanQuarantine,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SpanQuarantine {
+    filesystem: Option<Spanned<FilesystemMode>>,
+    overlay_max_size_mb: Option<Spanned<u32>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -644,6 +708,13 @@ pub struct Host {
     pub nft: Vec<PathBuf>,
     /// Holds `net/tcp` and `net/udp`.
     pub proc_root: PathBuf,
+    /// Where criu may live; any one existing is enough.
+    pub criu: Vec<PathBuf>,
+    /// The helper's template unit.
+    pub box_unit: PathBuf,
+    /// How many box paths were looked up, so a test can see that
+    /// `filesystem = "refuse"` looks up none.
+    pub box_lookups: std::cell::Cell<u32>,
 }
 
 impl Host {
@@ -652,7 +723,15 @@ impl Host {
             lsm_file: "/sys/kernel/security/lsm".into(),
             nft: crate::enforce::nft::NFT_PATHS.map(PathBuf::from).into(),
             proc_root: "/proc".into(),
+            criu: vec!["/usr/sbin/criu".into(), "/usr/bin/criu".into()],
+            box_unit: "/usr/lib/systemd/system/aegis-box@.service".into(),
+            box_lookups: Default::default(),
         }
+    }
+
+    fn box_file(&self, p: &Path) -> bool {
+        self.box_lookups.set(self.box_lookups.get() + 1);
+        p.is_file()
     }
 }
 
@@ -743,9 +822,47 @@ impl Config {
                 ),
             ));
         }
+        let q = &cfg.quarantine;
+        if q.filesystem == FilesystemMode::Overlay && q.overlay_max_size_mb < OVERLAY_MIN_MB {
+            let at = start(&spans.quarantine.overlay_max_size_mb).or(spans
+                .quarantine
+                .filesystem
+                .as_ref()
+                .map(|v| v.span().start));
+            return Err(ConfigError::at(
+                main,
+                &src,
+                at,
+                format!(
+                    "overlay_max_size_mb must be at least {OVERLAY_MIN_MB} with \
+                     filesystem = \"overlay\", got {}",
+                    q.overlay_max_size_mb
+                ),
+            ));
+        }
         let mut warnings: Vec<Warning> = unconfined_warning(main, &cfg.allowlist)
             .into_iter()
             .collect();
+        // Existence only: aegisd can't run criu under its policy. `criu
+        // check` itself runs in preflight and before every migration, and
+        // the migration's own pre-check is the gate. Audit mode never
+        // boxes, and refuse looks at nothing new.
+        if cfg.general.mode == Mode::Enforce && q.filesystem == FilesystemMode::Overlay {
+            let mut missing = Vec::new();
+            if !host.criu.iter().any(|p| host.box_file(p)) {
+                missing.push("criu is not installed (dnf install criu)".to_string());
+            }
+            if !host.box_file(&host.box_unit) {
+                missing.push(format!("{} is missing", host.box_unit.display()));
+            }
+            warnings.extend(missing.into_iter().map(|m| Warning {
+                path: main.to_owned(),
+                message: format!(
+                    "quarantine.filesystem = \"overlay\" but {m}; until it is there, \
+                     quarantines get v0.3 behaviour"
+                ),
+            }));
+        }
         // Audit mode never reads [honeypot], so there is nothing to warn
         // about. The real gate is at quarantine time.
         if cfg.general.mode == Mode::Enforce
@@ -914,6 +1031,9 @@ mod tests {
             lsm_file: t.0.join("no-lsm"),
             nft: vec![t.0.join("no-nft")],
             proc_root: t.0.join("no-proc"),
+            criu: vec![t.0.join("no-criu")],
+            box_unit: t.0.join("no-unit"),
+            box_lookups: Default::default(),
         }
     }
 
@@ -1105,6 +1225,13 @@ mod tests {
         assert_eq!(c.throttle.cpu_quota_percent, 25);
         assert_eq!(c.throttle.memory_high_mb, 256);
         assert_eq!(c.quarantine.network, NetworkMode::Drop);
+        assert_eq!(c.quarantine.filesystem, FilesystemMode::Refuse);
+        assert_eq!(c.quarantine.filesystem.as_str(), "refuse");
+        let b = &c.boxed;
+        assert_eq!(
+            (b.max_incidents, b.max_memory_mb, b.max_tasks, b.keep_images),
+            (4, 1024, 256, false)
+        );
         let h = &c.honeypot;
         assert_eq!(
             (h.tcp_port, h.dns_port, h.max_session_bytes),
@@ -1333,6 +1460,11 @@ mod tests {
             "quarantine.overlay_max_size_mb",
             "quarantine.auto_expire_seconds",
             "quarantine.network",
+            "quarantine.filesystem",
+            "box.max_incidents",
+            "box.max_memory_mb",
+            "box.max_tasks",
+            "box.keep_images",
             "honeypot.tcp_port",
             "honeypot.dns_port",
             "honeypot.max_session_bytes",
@@ -1474,6 +1606,100 @@ mod tests {
         .unwrap();
         let (_, w) = Config::load_on(&m, &t.dir(), &host).unwrap();
         assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn box_round_trip() {
+        let t = Dir::new("box-ok");
+        let c = load(
+            &t,
+            "[quarantine]\nfilesystem = \"overlay\"\nnetwork = \"drop\"\n\
+             overlay_max_size_mb = 512\nauto_expire_seconds = 3600\n\
+             [box]\nmax_incidents = 2\nmax_memory_mb = 256\nmax_tasks = 1\n\
+             keep_images = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.quarantine.filesystem, FilesystemMode::Overlay);
+        assert_eq!(c.quarantine.filesystem.as_str(), "overlay");
+        assert_eq!(
+            c.boxed,
+            BoxConfig {
+                max_incidents: 2,
+                max_memory_mb: 256,
+                max_tasks: 1,
+                keep_images: true,
+            }
+        );
+    }
+
+    #[test]
+    fn box_errors_carry_their_line() {
+        let t = Dir::new("box-bad");
+        for (body, line, msg) in [
+            (
+                "[quarantine]\nfilesystem = \"overlay\"\noverlay_max_size_mb = 299\n",
+                3,
+                "at least 300",
+            ),
+            (
+                "[quarantine]\noverlay_max_size_mb = 299\n\nfilesystem = \"overlay\"\n",
+                2,
+                "at least 300",
+            ),
+            ("[quarantine]\nfilesystem = \"tmpfs\"\n", 2, "tmpfs"),
+            ("[box]\nmax_incidents = 0\n", 2, "at least 1"),
+            ("[box]\n\nmax_tasks = 0\n", 3, "at least 1"),
+            ("[box]\nmax_memory_mb = 255\n", 2, "at least 256"),
+            ("[box]\nkeep_images = true\nbogus = 1\n", 3, "bogus"),
+        ] {
+            let e = load(&t, body).unwrap_err();
+            assert_eq!(e.line_col.unwrap().0, line, "{body:?}: {e}");
+            assert!(e.message.contains(msg), "{body:?}: {e}");
+        }
+        // Only a box needs the room.
+        let c = load(&t, "[quarantine]\noverlay_max_size_mb = 299\n").unwrap();
+        assert_eq!(c.quarantine.overlay_max_size_mb, 299);
+        load(
+            &t,
+            "[quarantine]\nfilesystem = \"overlay\"\noverlay_max_size_mb = 300\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn overlay_mode_warns_when_criu_or_the_helper_is_missing() {
+        let t = Dir::new("box-warn");
+        let host = bare(&t);
+        std::fs::write(&host.lsm_file, "lockdown,bpf\n").unwrap();
+        std::fs::write(&host.nft[0], "").unwrap();
+        let warns = |body: &str| {
+            host.box_lookups.set(0);
+            let (_, w) = Config::load_on(&t.main(body), &t.dir(), &host).unwrap();
+            w.into_iter().map(|w| w.message).collect::<Vec<_>>()
+        };
+        let enforce = "[general]\nmode = \"enforce\"\n[quarantine]\nfilesystem = \"overlay\"\n";
+        let w = warns(enforce);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("criu is not installed"), "{w:?}");
+        assert!(w[1].contains("no-unit is missing"), "{w:?}");
+        std::fs::write(&host.criu[0], "").unwrap();
+        let w = warns(enforce);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("no-unit is missing"), "{w:?}");
+        std::fs::write(&host.box_unit, "").unwrap();
+        assert!(warns(enforce).is_empty());
+        std::fs::remove_file(&host.criu[0]).unwrap();
+        std::fs::remove_file(&host.box_unit).unwrap();
+        // Audit mode never boxes: accepted, and nothing said.
+        assert!(warns("[quarantine]\nfilesystem = \"overlay\"\n").is_empty());
+        // Refuse looks at nothing new, enforce or not.
+        for body in [
+            "[general]\nmode = \"enforce\"\n",
+            "[general]\nmode = \"enforce\"\n[quarantine]\nfilesystem = \"refuse\"\n",
+        ] {
+            assert!(warns(body).is_empty(), "{body}");
+            assert_eq!(host.box_lookups.get(), 0, "{body}");
+        }
     }
 
     #[test]

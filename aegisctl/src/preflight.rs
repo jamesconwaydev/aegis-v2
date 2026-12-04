@@ -135,6 +135,23 @@ pub fn systemd_active(unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Runs criu with one argument; `run_criu` is the real one.
+pub type CriuRunner<'a> = dyn Fn(&Path, &str) -> Option<(bool, String)> + 'a;
+
+/// Runs `criu <arg>` from `path` and gives back whether it exited 0 and
+/// what it printed, stdout then stderr. None if it couldn't be run.
+pub fn run_criu(path: &Path, arg: &str) -> Option<(bool, String)> {
+    let o = std::process::Command::new(path).arg(arg).output().ok()?;
+    let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&o.stderr));
+    Some((o.status.success(), text))
+}
+
+/// The box helper's template unit, and the socket a boxed tree's
+/// honeypot traffic lands on.
+const BOX_UNIT: &str = "/usr/lib/systemd/system/aegis-box@.service";
+const HONEYPOT_BOX_UNIT: &str = "aegis-honeypot-box.socket";
+
 /// The honeypot's socket unit and service user, as v0.3 packages them.
 const HONEYPOT_UNIT: &str = "aegis-honeypot.socket";
 const HONEYPOT_USER: &str = "aegis-honeypot";
@@ -200,7 +217,13 @@ impl Preflight {
         .iter()
         .map(|d| under(root, d))
         .collect();
-        Self::run_with(root, &dirs, &under(root, aegis_proto::SOCKET), &|_| true)
+        Self::run_with(
+            root,
+            &dirs,
+            &under(root, aegis_proto::SOCKET),
+            &|_| true,
+            &|_, _| None,
+        )
     }
 
     pub fn run_with(
@@ -208,6 +231,7 @@ impl Preflight {
         path: &[PathBuf],
         socket: &Path,
         unit_active: &dyn Fn(&str) -> bool,
+        criu: &CriuRunner<'_>,
     ) -> Vec<Check> {
         let mut out = Vec::new();
 
@@ -300,14 +324,84 @@ impl Preflight {
             },
             "dnf install nftables",
         ));
-        out.push(mk(
-            "criu",
-            on_path(path, "criu"),
-            Status::Warn,
-            "criu found".into(),
-            "criu not found (needed from v0.4.0)".into(),
-            "dnf install criu",
-        ));
+        // Only filesystem = "overlay" uses criu or the box. Under refuse
+        // (the default) both lines pass without probing, so a v0.3 host's
+        // exit code is what it was.
+        if config_value(&cfg, "quarantine", "filesystem").as_deref() != Some("overlay") {
+            for check in ["criu", "box"] {
+                out.push(Check {
+                    check,
+                    status: Status::Pass,
+                    detail: "not used (quarantine.filesystem = \"refuse\")".into(),
+                    fix: None,
+                });
+            }
+        } else {
+            let bad = if enforce { Status::Fail } else { Status::Warn };
+            // `criu check`, not `--all`: the extra checks warn about
+            // features a box doesn't use and exit 1 on Rocky 10.
+            let found = path.iter().map(|d| d.join("criu")).find(|p| p.is_file());
+            let (ok, detail) = match &found {
+                None => (false, "criu not found".to_string()),
+                Some(p) => {
+                    let version = criu(p, "--version")
+                        .and_then(|(_, t)| t.lines().next().map(|l| l.trim().to_string()))
+                        .unwrap_or_else(|| "version unknown".into());
+                    match criu(p, "check") {
+                        Some((true, _)) => (true, format!("criu check passed ({version})")),
+                        Some((false, t)) => (
+                            false,
+                            format!(
+                                "criu check failed ({version}): {}",
+                                t.lines()
+                                    .rev()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("")
+                                    .trim()
+                            ),
+                        ),
+                        None => (false, format!("criu couldn't be run ({version})")),
+                    }
+                }
+            };
+            out.push(mk(
+                "criu",
+                ok,
+                bad,
+                detail.clone(),
+                detail,
+                "dnf install criu, then run criu check as root and read what it says.",
+            ));
+
+            let unit = under(root, BOX_UNIT).is_file();
+            let honeypot =
+                config_value(&cfg, "quarantine", "network").as_deref() == Some("honeypot");
+            let socket_down = honeypot && !unit_active(HONEYPOT_BOX_UNIT);
+            out.push(if !unit {
+                Check {
+                    check: "box",
+                    status: bad,
+                    detail: format!("{BOX_UNIT} is missing"),
+                    fix: Some("Install the aegis-v2 package.".into()),
+                }
+            } else if socket_down {
+                Check {
+                    check: "box",
+                    status: Status::Warn,
+                    detail: format!(
+                        "{HONEYPOT_BOX_UNIT} is not active, so a boxed tree's traffic reaches nothing"
+                    ),
+                    fix: Some(format!("systemctl enable --now {HONEYPOT_BOX_UNIT}")),
+                }
+            } else {
+                Check {
+                    check: "box",
+                    status: Status::Pass,
+                    detail: format!("{BOX_UNIT} present"),
+                    fix: None,
+                }
+            });
+        }
 
         // Only network = "honeypot" uses any of this. Under drop (the
         // default) the line passes without probing, so a v0.2 host's exit
@@ -533,7 +627,7 @@ mod tests {
     fn all_pass_fixture_exits_0() {
         let f = fixture("pass");
         let c = Preflight::run(&f.root);
-        assert_eq!(c.len(), 9);
+        assert_eq!(c.len(), 10);
         assert!(c.iter().all(|c| c.status == Status::Pass), "{c:?}");
         assert_eq!(exit_code(&c), 0);
     }
@@ -610,7 +704,8 @@ mod tests {
         fs::remove_file(f.root.join("usr/bin/nft")).unwrap();
         put(&f.root, "sys/fs/selinux/enforce", "0");
         let c = Preflight::run(&f.root);
-        assert!(get(&c, "criu").detail.contains("needed from v0.4.0"));
+        // Refuse (no config): criu is not used, whatever the host has.
+        assert_eq!(get(&c, "criu").status, Status::Pass);
         // Audit mode never touches nftables: missing it is only a warning.
         assert_eq!(get(&c, "nft").status, Status::Warn);
         assert!(get(&c, "nft").detail.contains("enforce mode"));
@@ -643,7 +738,8 @@ mod tests {
         let f = fixture("hp");
         let sock = under(&f.root, aegis_proto::SOCKET);
         let bin = [under(&f.root, "/usr/bin")];
-        let run = |active: bool| Preflight::run_with(&f.root, &bin, &sock, &|_| active);
+        let run =
+            |active: bool| Preflight::run_with(&f.root, &bin, &sock, &|_| active, &|_, _| None);
         let honey = |extra: &str| {
             put(&f.root, "etc/aegis-v2/config.toml", extra);
             run(true)
@@ -733,6 +829,110 @@ mod tests {
     }
 
     #[test]
+    fn box_lines_follow_the_filesystem_mode() {
+        use std::cell::{Cell, RefCell};
+        let f = fixture("box");
+        let sock = under(&f.root, aegis_proto::SOCKET);
+        let bin = [under(&f.root, "/usr/bin")];
+        let calls = RefCell::new(Vec::new());
+        let check_ok = Cell::new(true);
+        let socket_up = Cell::new(true);
+        let criu = |p: &Path, a: &str| {
+            calls.borrow_mut().push(a.to_string());
+            assert_eq!(p, f.root.join("usr/bin/criu"));
+            Some(if a == "--version" {
+                (true, "Version: 4.2\n".to_string())
+            } else if check_ok.get() {
+                (true, "Looks good.\n".to_string())
+            } else {
+                (
+                    false,
+                    "Error (criu/cr-check.c:1): no ptrace\n\n".to_string(),
+                )
+            })
+        };
+        let run = || {
+            Preflight::run_with(
+                &f.root,
+                &bin,
+                &sock,
+                &|u| u != HONEYPOT_BOX_UNIT || socket_up.get(),
+                &criu,
+            )
+        };
+        let cfg = |body: &str| put(&f.root, "etc/aegis-v2/config.toml", body);
+
+        // Refuse: both pass whatever the host has, and nothing is run,
+        // so the fixture exits 0 as it did under v0.3. (v0.3 warned when
+        // criu was missing; the package requires criu, so no installed
+        // host is missing it.)
+        for body in [
+            "",
+            "[general]\nmode = \"enforce\"\n[quarantine]\nfilesystem = \"refuse\"\n",
+        ] {
+            cfg(body);
+            let c = run();
+            for l in ["criu", "box"] {
+                assert_eq!(get(&c, l).status, Status::Pass, "{l}");
+                assert!(get(&c, l).detail.contains("not used"), "{l}");
+            }
+            assert_eq!(exit_code(&c), 0);
+        }
+        fs::remove_file(f.root.join("usr/bin/criu")).unwrap();
+        cfg("");
+        assert_eq!(exit_code(&run()), 0);
+        assert!(calls.borrow().is_empty());
+        put(&f.root, "usr/bin/criu", "");
+
+        // Overlay, enforce: criu check runs, and its failure fails.
+        let enforce = "[general]\nmode = \"enforce\"\n[quarantine]\nfilesystem = \"overlay\"\n";
+        put(&f.root, BOX_UNIT.trim_start_matches('/'), "");
+        cfg(enforce);
+        let c = run();
+        assert_eq!(get(&c, "criu").detail, "criu check passed (Version: 4.2)");
+        assert_eq!(get(&c, "box").status, Status::Pass);
+        assert_eq!(exit_code(&c), 0);
+        assert_eq!(*calls.borrow(), ["--version", "check"]);
+        check_ok.set(false);
+        let l = get(&run(), "criu").clone();
+        assert_eq!(l.status, Status::Fail);
+        assert_eq!(
+            l.detail,
+            "criu check failed (Version: 4.2): Error (criu/cr-check.c:1): no ptrace"
+        );
+        // ...and is only a warning in audit mode, which never boxes.
+        cfg("[quarantine]\nfilesystem = \"overlay\"\n");
+        assert_eq!(get(&run(), "criu").status, Status::Warn);
+        check_ok.set(true);
+        fs::remove_file(f.root.join("usr/bin/criu")).unwrap();
+        cfg(enforce);
+        let l = get(&run(), "criu").clone();
+        assert_eq!(
+            (l.status, l.detail.as_str()),
+            (Status::Fail, "criu not found")
+        );
+        put(&f.root, "usr/bin/criu", "");
+
+        // The box line: the unit file, then in honeypot mode the socket.
+        fs::remove_file(under(&f.root, BOX_UNIT)).unwrap();
+        let b = get(&run(), "box").clone();
+        assert_eq!(b.status, Status::Fail);
+        assert!(
+            b.detail.contains("aegis-box@.service is missing"),
+            "{}",
+            b.detail
+        );
+        put(&f.root, BOX_UNIT.trim_start_matches('/'), "");
+        set_acls(&f.root, 7);
+        cfg("[general]\nmode = \"enforce\"\n[quarantine]\nfilesystem = \"overlay\"\nnetwork = \"honeypot\"\n");
+        assert_eq!(get(&run(), "box").status, Status::Pass);
+        socket_up.set(false);
+        let b = get(&run(), "box").clone();
+        assert_eq!(b.status, Status::Warn);
+        assert!(b.detail.contains(HONEYPOT_BOX_UNIT), "{}", b.detail);
+    }
+
+    #[test]
     fn honeypot_ports_come_from_the_config() {
         let f = fixture("hp-ports");
         let sock = under(&f.root, aegis_proto::SOCKET);
@@ -741,7 +941,7 @@ mod tests {
             "etc/aegis-v2/config.toml",
             "[quarantine]\nnetwork = \"honeypot\"\n[honeypot]\ntcp_port = 3000\ndns_port = 3001\n",
         );
-        let c = Preflight::run_with(&f.root, &[], &sock, &|_| true);
+        let c = Preflight::run_with(&f.root, &[], &sock, &|_| true, &|_, _| None);
         assert!(get(&c, "honeypot").detail.contains("TCP 3000 and UDP 3001"));
     }
 }
