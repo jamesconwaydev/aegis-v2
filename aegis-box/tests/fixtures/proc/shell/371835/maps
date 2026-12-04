@@ -28,3 +28,4 @@ ffff95b3a000-ffff95b3c000 r-xp 00000000 00:00 0                          [vdso]
 ffff95b3c000-ffff95b3e000 r--p 0002e000 fc:03 16986089                   /usr/lib/ld-linux-aarch64.so.1
 ffff95b3e000-ffff95b40000 rw-p 00030000 fc:03 16986089                   /usr/lib/ld-linux-aarch64.so.1
 fffffbd79000-fffffbd9a000 rw-p 00000000 00:00 0                          [stack]
+ffff9e000000-ffff9e010000 rw-s 00000000 00:01 2049                       /memfd:fixture (deleted)

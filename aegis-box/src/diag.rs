@@ -162,4 +162,37 @@ mod tests {
         );
         assert_eq!(sock_proto(Path::new("/proc/self/exe")), None);
     }
+
+    /// One netlink message: header, unix_diag_msg with `ino`, then an
+    /// optional UNIX_DIAG_PEER attribute.
+    fn msg(kind: u16, ino: u32, peer: Option<u32>) -> Vec<u8> {
+        let mut body = vec![1u8, 1, 1, 0];
+        body.extend(ino.to_ne_bytes());
+        body.extend([0u8; 8]);
+        if let Some(p) = peer {
+            body.extend(8u16.to_ne_bytes());
+            body.extend(UNIX_DIAG_PEER.to_ne_bytes());
+            body.extend(p.to_ne_bytes());
+        }
+        let mut m = ((16 + body.len()) as u32).to_ne_bytes().to_vec();
+        m.extend(kind.to_ne_bytes());
+        m.extend([0u8; 10]);
+        m.extend(body);
+        m
+    }
+
+    #[test]
+    fn a_dump_lists_every_socket_with_or_without_a_peer() {
+        let mut b = msg(SOCK_DIAG_BY_FAMILY, 10, Some(11));
+        b.extend(msg(SOCK_DIAG_BY_FAMILY, 12, None));
+        let mut peers = BTreeMap::new();
+        assert!(!parse(&b, &mut peers).unwrap());
+        assert_eq!(peers, BTreeMap::from([(10, 11), (12, 0)]));
+        b.extend(msg(NLMSG_DONE, 0, None));
+        assert!(parse(&b, &mut BTreeMap::new()).unwrap());
+        // A length past the end is an error, not a read past it.
+        let mut bad = msg(SOCK_DIAG_BY_FAMILY, 10, None);
+        bad[0] = 200;
+        assert!(parse(&bad, &mut BTreeMap::new()).is_err());
+    }
 }

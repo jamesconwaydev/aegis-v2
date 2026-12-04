@@ -93,12 +93,30 @@ impl Job {
     }
 }
 
+/// Unicode's format characters (category Cf): invisible, and some
+/// reorder what is shown around them.
+fn is_format(c: char) -> bool {
+    matches!(c as u32,
+        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+        | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
 /// `s` cut to at most `MAX_ERROR` bytes, on a character boundary.
-/// Control characters, newlines included, become spaces: one line.
+/// Control characters and line separators become spaces, format
+/// characters go: one printable line.
 pub fn cut_error(s: &str) -> String {
     let s: String = s
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|&c| !is_format(c))
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let mut end = s.len().min(MAX_ERROR);
     while !s.is_char_boundary(end) {
@@ -188,6 +206,14 @@ impl BoxResult {
         if self.ok && (self.init_pid == 0 || self.init_start_time_ns == 0 || self.cgroup_id == 0) {
             return Err("a success without the box's init or scope".into());
         }
+        if self.ok && (self.stage.is_some() || self.error.is_some()) {
+            return Err("a success with a failing stage or error".into());
+        }
+        let hex64 =
+            |h: &str| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if self.root_exe_sha256.as_deref().is_some_and(|h| !hex64(h)) {
+            return Err("root_exe_sha256 isn't a sha256".into());
+        }
         if !self.ok && (self.stage.is_none() || self.error.is_none()) {
             return Err("a failure without its stage or error".into());
         }
@@ -273,7 +299,7 @@ mod tests {
 
     const JOB: &str = r#"{"op":"migrate","incident":"AEG-20261203-101500-0123456789abcdef","root":{"tgid":4242,"start_time_ns":9000000},"procs":[{"tgid":4242,"start_time_ns":9000000},{"tgid":4243,"start_time_ns":9100000}],"scope":"aegis-incident-AEG-20261203-101500-0123456789abcdef-q.scope","network":"honeypot","addr":"10.99.99.1","tcp_port":2580,"dns_port":2553,"overlay_mb":512,"memory_high_mb":384,"max_tasks":256,"keep_images":false,"baseline_unix_ns":1796300000000000000}"#;
 
-    const RESULT: &str = r#"{"ok":true,"stage":null,"error":null,"init_pid":5001,"init_start_time_ns":12000000,"cgroup_id":8812,"root_exe_sha256":"ab12","ms":{"dump":310,"restore":220}}"#;
+    const RESULT: &str = r#"{"ok":true,"stage":null,"error":null,"init_pid":5001,"init_start_time_ns":12000000,"cgroup_id":8812,"root_exe_sha256":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","ms":{"dump":310,"restore":220}}"#;
 
     #[test]
     fn job_and_result_wire_format() {
@@ -284,7 +310,9 @@ mod tests {
             init_pid: 5001,
             init_start_time_ns: 12_000_000,
             cgroup_id: 8812,
-            root_exe_sha256: Some("ab12".into()),
+            root_exe_sha256: Some(
+                "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881".into(),
+            ),
             ms: [("dump".into(), 310), ("restore".into(), 220)].into(),
             ..BoxResult::default()
         };
@@ -361,6 +389,11 @@ mod tests {
         let cut = cut_error(&s);
         assert_eq!(cut, "a".repeat(511));
         assert_eq!(cut_error("short"), "short");
+        // Format characters go; line and paragraph separators become spaces.
+        assert_eq!(
+            cut_error("a\u{202E}b\u{2028}c\u{200B}d\u{2066}e\u{2029}f\u{FEFF}"),
+            "ab cde f"
+        );
         let e = BoxResult::failure(Stage::Restore, &"é".repeat(400))
             .error
             .unwrap();
@@ -413,6 +446,40 @@ mod tests {
                 "no_error",
                 fail.replace(r#""error":"criu exited 1""#, r#""error":null"#),
                 false,
+            ),
+            (
+                "ok_stage",
+                RESULT.replace(r#""stage":null"#, r#""stage":"verify""#),
+                false,
+            ),
+            (
+                "ok_error",
+                RESULT.replace(r#""error":null"#, r#""error":"x""#),
+                false,
+            ),
+            (
+                "sha_upper",
+                RESULT.replace(
+                    "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+                    "2D711642B726B04401627CA9FBAC32F5C8530FB1903CC4DB02258717921A4881",
+                ),
+                false,
+            ),
+            (
+                "sha_short",
+                RESULT.replace(
+                    "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+                    "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a488",
+                ),
+                false,
+            ),
+            (
+                "sha_none",
+                RESULT.replace(
+                    r#""2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881""#,
+                    "null",
+                ),
+                true,
             ),
         ];
         let files: Vec<(&str, &str)> = cases.iter().map(|(n, b, _)| (*n, b.as_str())).collect();

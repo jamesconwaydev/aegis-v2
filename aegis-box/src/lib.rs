@@ -28,6 +28,8 @@ pub enum Refusal {
     SysvShm { tgid: u32 },
     AbsentFs { tgid: u32, fstype: String },
     ForeignNetNs,
+    HiddenMount { tgid: u32 },
+    UnsupportedMapping { tgid: u32, kind: String },
     UnknownSocket { tgid: u32 },
     Unlisted { tgid: u32 },
     UnsupportedFd { tgid: u32, kind: String },
@@ -77,6 +79,16 @@ impl fmt::Display for Refusal {
                 f,
                 "process {tgid} uses a file on {fstype:?}, which the box doesn't have"
             ),
+            Self::HiddenMount { tgid } => write!(
+                f,
+                "process {tgid} maps a file on a mount its namespace doesn't show"
+            ),
+            Self::UnsupportedMapping { tgid, kind } => {
+                write!(
+                    f,
+                    "process {tgid} has a {kind:?} mapping, which can't be moved"
+                )
+            }
             Self::ForeignNetNs => write!(
                 f,
                 "the tree has its own network namespace, so its sockets can't be checked"

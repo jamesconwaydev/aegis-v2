@@ -155,12 +155,12 @@ pub fn mount_of<'a>(mounts: &'a [Mount], path: &str) -> Option<&'a Mount> {
 }
 
 /// Sets `file` on each mount whose mount point, under `root` (a
-/// process's `/proc/<pid>/root`), is not a directory.
-pub fn mark_files(mounts: &mut [Mount], root: &Path) {
+/// process's `/proc/<pid>/root`), isn't a directory by `is_dir`.
+pub fn mark_files(mounts: &mut [Mount], root: &Path, is_dir: impl Fn(&Path) -> Option<bool>) {
     for m in mounts {
         let p = root.join(m.mount_point.trim_start_matches('/'));
         // One that can't be looked at counts as a file: it gets no overlay.
-        m.file = std::fs::metadata(p).map_or(true, |d| !d.is_dir());
+        m.file = is_dir(&p) != Some(true);
     }
 }
 
@@ -440,7 +440,9 @@ mod tests {
             + &line(2, "0:29", "/d", "/etc/dir", "rw", "tmpfs")
             + &line(3, "0:29", "/g", "/gone", "rw", "tmpfs");
         let mut m = parse(&t).unwrap();
-        mark_files(&mut m, &d);
+        mark_files(&mut m, &d, |p| {
+            std::fs::metadata(p).ok().map(|m| m.is_dir())
+        });
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(
             m.iter().map(|m| m.file).collect::<Vec<_>>(),

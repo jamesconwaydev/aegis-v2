@@ -65,7 +65,12 @@ pub struct Env {
     pub cgroup_root: PathBuf,
     /// A socket's `system.sockprotoname`, through its fd path.
     pub sock_proto: SockProtoFn,
+    /// `statfs(2)`'s `f_type` through a path.
+    pub statfs: StatfsFn,
 }
+
+/// `statfs(2)` through a path, as `Env` takes it: the magic number.
+pub type StatfsFn = Box<dyn Fn(&Path) -> Option<i64>>;
 
 /// `getxattr(system.sockprotoname)` through a path, as `Env` takes it.
 pub type SockProtoFn = Box<dyn Fn(&Path) -> Option<String>>;
@@ -113,6 +118,12 @@ impl Env {
                 .into_owned(),
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             sock_proto: Box::new(crate::diag::sock_proto),
+            statfs: Box::new(|p| {
+                let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()?;
+                let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+                // SAFETY: a NUL-terminated path; statfs fills st, which we own.
+                (unsafe { libc::statfs(c.as_ptr(), &mut st) } == 0).then_some(st.f_type as i64)
+            }),
         })
     }
 }
@@ -149,6 +160,11 @@ const NS_USER: usize = 6;
 const S_IFMT: u32 = 0o170000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFBLK: u32 = 0o060000;
+const S_IFDIR: u32 = 0o040000;
+/// Socket protocols a tree may hold: the families a hold lets it make
+/// (`hold_may_create_socket`) and criu restores, and of those only
+/// stream and datagram. Raw, ping, packet, netlink and the rest refuse.
+const SOCK_OK: [&str; 6] = ["UNIX", "UNIX-STREAM", "TCP", "UDP", "TCPv6", "UDPv6"];
 /// Anonymous descriptors criu dumps and restores; any other kind refuses.
 const ANON_OK: [&str; 5] = [
     "anon_inode:[eventfd]",
@@ -180,6 +196,21 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines()
         .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
         .map(str::trim)
+}
+
+/// The ABSENT_FS filesystem with statfs magic `m`, if it is one.
+fn absent_magic(m: i64) -> Option<&'static str> {
+    Some(match m {
+        0x0027_e0eb => "cgroup",
+        0x6367_7270 => "cgroup2",
+        0xcafe_4a11 => "bpf",
+        0x7472_6163 => "tracefs",
+        0x6462_6720 => "debugfs",
+        0x7363_6673 => "securityfs",
+        0x6265_6570 => "configfs",
+        0xde5e_81e4 => "efivarfs",
+        _ => return None,
+    })
 }
 
 fn unreadable(what: String) -> Refusal {
@@ -218,7 +249,10 @@ fn cgroup_members(dir: &Path, out: &mut BTreeSet<u32>) -> Result<(), Refusal> {
         std::fs::read_dir(dir).map_err(|e| unreadable(format!("{}: {e}", dir.display())))?;
     for e in entries {
         let e = e.map_err(|e| unreadable(format!("{}: {e}", dir.display())))?;
-        if e.file_type().is_ok_and(|t| t.is_dir()) {
+        let kind = e
+            .file_type()
+            .map_err(|err| unreadable(format!("{}: {err}", e.path().display())))?;
+        if kind.is_dir() {
             cgroup_members(&e.path(), out)?;
         }
     }
@@ -311,8 +345,7 @@ pub fn qualify_in(
     let mut tree_ns: Option<[String; 8]> = None;
     for &t in procs.keys() {
         let ns = ns_of(&base(t))?;
-        let root_link = link(&base(t).join("root")).ok_or(Refusal::Gone { tgid: t })?;
-        if ns[NS_PID] != host_ns[NS_PID] || ns[NS_USER] != host_ns[NS_USER] || root_link != "/" {
+        if ns[NS_PID] != host_ns[NS_PID] || ns[NS_USER] != host_ns[NS_USER] {
             return Err(Refusal::Container { tgid: t });
         }
         if *tree_ns.get_or_insert_with(|| ns.clone()) != ns {
@@ -340,7 +373,9 @@ pub fn qualify_in(
         return Err(Refusal::ForeignNetNs);
     }
     let mnt_ns = ns_ino(&tree_ns[NS_MNT]).ok_or(gone)?;
-    crate::mounts::mark_files(&mut mounts, &base(root).join("root"));
+    crate::mounts::mark_files(&mut mounts, &base(root).join("root"), |p| {
+        (env.stat)(p).map(|st| st.mode & S_IFMT == S_IFDIR)
+    });
 
     // What each process, and each of its threads, holds.
     let ids: BTreeSet<u32> = mounts.iter().map(|m| m.id).collect();
@@ -397,27 +432,26 @@ pub fn qualify_in(
             }
             Ok(false)
         };
-        // A path on the tree's mounts: used, unless the box won't have it.
-        let mut on_path = |path: &str| -> Result<(), Refusal> {
-            let path = path.strip_suffix(" (deleted)").unwrap_or(path);
-            if let Some(m) = crate::mounts::mount_of(&mounts, path) {
-                if let Some(fstype) = absent(m.id) {
-                    return Err(Refusal::AbsentFs { tgid: t, fstype });
-                }
-                used.insert(m.id);
-            }
-            Ok(())
-        };
-        for l in ["cwd", "root"] {
-            on_path(&link(&d.join(l)).ok_or(gone.clone())?)?;
-        }
         // Mappings are the process's, shared by its threads.
         for l in read(&d.join("maps")).ok_or(gone.clone())?.lines() {
-            let mut f = l.splitn(6, ' ');
-            let range = f.next().unwrap_or_default();
-            let Some(path) = f.nth(4).map(str::trim_start).filter(|p| p.starts_with('/')) else {
-                continue;
-            };
+            let f: Vec<&str> = l.splitn(6, ' ').collect();
+            let range = f.first().copied().unwrap_or_default();
+            let inode = f
+                .get(4)
+                .and_then(|i| i.parse::<u64>().ok())
+                .ok_or(gone.clone())?;
+            let path = f.get(5).map_or("", |p| p.trim_start());
+            if !path.starts_with('/') {
+                // [heap], [stack], [vdso] and plain anonymous memory have
+                // no inode; any other named mapping is a kernel object.
+                if inode == 0 {
+                    continue;
+                }
+                return Err(Refusal::UnsupportedMapping {
+                    tgid: t,
+                    kind: path.to_string(),
+                });
+            }
             if path.starts_with("/SYSV") {
                 return Err(Refusal::SysvShm { tgid: t });
             }
@@ -438,11 +472,41 @@ pub fn qualify_in(
             let memfd = path.starts_with("/memfd:")
                 && path.ends_with(" (deleted)")
                 && !devs.contains(&st.dev);
-            if !memfd {
-                on_path(path)?;
+            if memfd {
+                continue;
+            }
+            // The mount by the file's device, which the name can't fake:
+            // the one the path names if its device agrees, else every
+            // mount of that device.
+            let on_dev: Vec<&Mount> = mounts
+                .iter()
+                .filter(|m| libc::makedev(m.major, m.minor) == st.dev)
+                .collect();
+            if on_dev.is_empty() {
+                return Err(Refusal::HiddenMount { tgid: t });
+            }
+            let named =
+                crate::mounts::mount_of(&mounts, path.strip_suffix(" (deleted)").unwrap_or(path))
+                    .filter(|m| on_dev.iter().any(|d| d.id == m.id));
+            for m in named.map_or(on_dev, |m| vec![m]) {
+                if let Some(fstype) = absent(m.id) {
+                    return Err(Refusal::AbsentFs { tgid: t, fstype });
+                }
+                used.insert(m.id);
             }
         }
 
+        // A path on the tree's mounts: used, unless the box won't have it.
+        let on_path = |path: &str, used: &mut BTreeSet<u32>| -> Result<(), Refusal> {
+            let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+            if let Some(m) = crate::mounts::mount_of(&mounts, path) {
+                if let Some(fstype) = absent(m.id) {
+                    return Err(Refusal::AbsentFs { tgid: t, fstype });
+                }
+                used.insert(m.id);
+            }
+            Ok(())
+        };
         let tids: Vec<u32> = std::fs::read_dir(d.join("task"))
             .map_err(|_| gone.clone())?
             .map(|e| e.ok()?.file_name().to_str()?.parse().ok())
@@ -459,6 +523,16 @@ pub fn qualify_in(
             };
             if ns_of(&td)? != tree_ns {
                 return Err(Refusal::MixedNamespaces);
+            }
+            // unshare(CLONE_FS) gives a thread its own cwd and root.
+            if link(&td.join("root")).ok_or(Refusal::Gone { tgid: t })? != "/" {
+                return Err(Refusal::Container { tgid: t });
+            }
+            for l in ["cwd", "root"] {
+                on_path(
+                    &link(&td.join(l)).ok_or(Refusal::Gone { tgid: t })?,
+                    &mut used,
+                )?;
             }
             let status = read(&td.join("status")).ok_or(Refusal::Gone { tgid: t })?;
             if field(&status, "TracerPid").is_none_or(|v| v != "0") {
@@ -493,6 +567,12 @@ pub fn qualify_in(
                 }
                 if let Some(ino) = inode("socket:[") {
                     let proto = (env.sock_proto)(&fd).ok_or_else(what)?;
+                    if !SOCK_OK.contains(&proto.as_str()) {
+                        return Err(Refusal::UnsupportedFd {
+                            tgid: t,
+                            kind: proto,
+                        });
+                    }
                     if proto.starts_with("UNIX") {
                         if !env.unix_peers.contains_key(&ino) {
                             return Err(Refusal::UnknownSocket { tgid: t });
@@ -538,6 +618,13 @@ pub fn qualify_in(
                 let memfd =
                     target.starts_with("/memfd:") && target.ends_with(" (deleted)") && !mounted;
                 if !mounted && !memfd {
+                    let magic = (env.statfs)(&fd).ok_or_else(what)?;
+                    if let Some(fstype) = absent_magic(magic) {
+                        return Err(Refusal::AbsentFs {
+                            tgid: t,
+                            fstype: fstype.into(),
+                        });
+                    }
                     let ino = num("ino").ok_or_else(what)?;
                     push(&mut external, ExternalEnd::File { mnt_id, ino });
                 }
@@ -676,6 +763,20 @@ mod tests {
             );
         }
 
+        /// A new shared mapping of `path` in `p`, whose file is on `dev`.
+        fn map(&self, p: u32, path: &str, dev: u64) {
+            let maps = std::fs::read_to_string(self.p(&format!("{p}/maps"))).unwrap();
+            let range = "ffff9c000000-ffff9c010000";
+            self.write(
+                &format!("{p}/maps"),
+                &format!("{maps}{range} rw-s 00000000 00:00 77                         {path}\n"),
+            );
+            self.link(&format!("{p}/map_files/{range}"), path);
+            let mut st = std::fs::read_to_string(self.p("fd_stat")).unwrap();
+            st.push_str(&format!("{path} 81a4 0:0 {dev:x}\n"));
+            self.write("fd_stat", &st);
+        }
+
         /// The test host: 100 Hz, no suspend, 4 KiB pages, stat from
         /// `fd_stat` (link target, mode, major:minor, dev; all hex).
         fn env(&self) -> Env {
@@ -705,6 +806,15 @@ mod tests {
                     (a.parse().unwrap(), b.parse().unwrap())
                 })
                 .collect();
+            let opt = |f: &str| std::fs::read_to_string(self.p(f)).unwrap_or_default();
+            let files: BTreeSet<String> = opt("file_mounts").lines().map(String::from).collect();
+            let magics: BTreeMap<String, i64> = opt("fd_statfs")
+                .lines()
+                .map(|l| {
+                    let (t, m) = l.rsplit_once(' ').unwrap();
+                    (t.to_string(), i64::from_str_radix(m, 16).unwrap())
+                })
+                .collect();
             let protos: BTreeMap<String, String> = std::fs::read_to_string(self.p("sock_proto"))
                 .unwrap()
                 .lines()
@@ -718,12 +828,29 @@ mod tests {
                 offset_ns: 0,
                 page_size: 4096,
                 stat: Box::new(move |p| {
+                    let s = p.to_str()?;
+                    // A mount point under the process's root: a directory,
+                    // unless `file_mounts` says it is a file. The test host's
+                    // own files are never looked at.
+                    if let Some((_, mp)) = s.split_once("/root/") {
+                        let file = files.contains(&format!("/{mp}"));
+                        let mode = if file { 0o100644 } else { 0o040755 };
+                        return Some(FileStat {
+                            mode,
+                            rdev: 0,
+                            dev: 0xfc03,
+                        });
+                    }
                     let t = std::fs::read_link(p).ok()?;
                     Some(table.get(t.to_str()?).copied().unwrap_or(FileStat {
                         mode: 0o100644,
                         rdev: 0,
                         dev: 0xfc03,
                     }))
+                }),
+                statfs: Box::new(move |p| {
+                    let t = std::fs::read_link(p).ok()?;
+                    magics.get(t.to_str()?).copied().or(Some(0x5846_5342))
                 }),
                 unix_peers: peers,
                 net_ns: "net:[4026531840]".into(),
@@ -785,6 +912,21 @@ mod tests {
         for id in [76, 40, 38] {
             assert!(t.used_mounts.contains(&id), "{:?}", t.used_mounts);
         }
+        // The fixture's memfd mapping is on no mount the tree has, and passes.
+        assert!(std::fs::read_to_string(fx.p("371835/maps"))
+            .unwrap()
+            .contains("/memfd:"));
+        assert_eq!(t.mounts.len(), 29);
+        assert!(t.mounts.iter().all(|m| !m.file));
+        fx.write("file_mounts", "/boot\n");
+        let t = fx.check().unwrap();
+        let boot: Vec<bool> = t
+            .mounts
+            .iter()
+            .filter(|m| m.mount_point == "/boot")
+            .map(|m| m.file)
+            .collect();
+        assert_eq!(boot, [true]);
     }
 
     #[test]
@@ -1102,6 +1244,13 @@ mod tests {
             copy(&fx.p("371836/fd"), &t.join("fd"));
             copy(&fx.p("371836/fdinfo"), &t.join("fdinfo"));
             std::fs::copy(fx.p("371836/status"), t.join("status")).unwrap();
+            for l in ["cwd", "root"] {
+                symlink(
+                    std::fs::read_link(fx.p(&format!("371836/{l}"))).unwrap(),
+                    t.join(l),
+                )
+                .unwrap();
+            }
         };
         let fx = Fx::new("thr-ok");
         thread(&fx);
@@ -1228,6 +1377,26 @@ mod tests {
                 }
             );
         }
+        // The same filesystems, mapped rather than open.
+        for (dir, dev, fs) in [
+            ("/sys/fs/bpf", (0, 33), "bpf"),
+            ("/sys/kernel/tracing", (0, 13), "tracefs"),
+            ("/sys/kernel/security", (0, 7), "securityfs"),
+            ("/sys/kernel/debug", (0, 8), "debugfs"),
+            ("/sys/kernel/config", (0, 21), "configfs"),
+            ("/sys/firmware/efi/efivars", (0, 32), "efivarfs"),
+        ] {
+            let fx = Fx::new(&format!("absent-map-{fs}"));
+            let path = format!("{dir}/x");
+            fx.map(371838, &path, libc::makedev(dev.0, dev.1));
+            assert_eq!(
+                fx.check().unwrap_err(),
+                Refusal::AbsentFs {
+                    tgid: 371838,
+                    fstype: fs.into()
+                }
+            );
+        }
     }
 
     #[test]
@@ -1253,5 +1422,155 @@ mod tests {
             fx.check().unwrap_err(),
             Refusal::Unreadable { .. }
         ));
+    }
+
+    #[test]
+    fn a_named_mapping_must_be_a_path_or_anonymous() {
+        let fx = Fx::new("anonmap");
+        let maps = std::fs::read_to_string(fx.p("371836/maps")).unwrap();
+        for bad in [
+            "ffff9d000000-ffff9d001000 rw-s 00000000 00:0f 4026 anon_inode:[io_uring]",
+            "ffff9d000000-ffff9d001000 rw-s 00000000 00:09 1599242 socket:[1599242]",
+            "ffff9d000000-ffff9d001000 rw-s 00000000 00:0f 77 ",
+        ] {
+            fx.write("371836/maps", &format!("{maps}{bad}\n"));
+            assert!(
+                matches!(
+                    fx.check().unwrap_err(),
+                    Refusal::UnsupportedMapping { tgid: 371836, .. }
+                ),
+                "{bad}"
+            );
+        }
+        // [heap], [stack], [vdso] and plain anonymous memory: inode 0.
+        assert!(maps.contains("[heap]") && maps.contains("[stack]"));
+        fx.write(
+            "371836/maps",
+            &format!("{maps}ffff9d000000-ffff9d001000 rw-p 00000000 00:00 0 \n"),
+        );
+        assert!(fx.check().is_ok());
+    }
+
+    #[test]
+    fn every_thread_has_its_cwd_and_root_checked() {
+        let thread = |fx: &Fx| {
+            let t = fx.p("371836/task/371900");
+            copy(&fx.p("371836/task/371836"), &t);
+            copy(&fx.p("371836/ns"), &t.join("ns"));
+            copy(&fx.p("371836/fd"), &t.join("fd"));
+            copy(&fx.p("371836/fdinfo"), &t.join("fdinfo"));
+            std::fs::copy(fx.p("371836/status"), t.join("status")).unwrap();
+            symlink("/root", t.join("cwd")).unwrap();
+            symlink("/", t.join("root")).unwrap();
+        };
+        let fx = Fx::new("thr-root");
+        thread(&fx);
+        assert!(fx.check().is_ok());
+        fx.link("371836/task/371900/root", "/srv/jail");
+        assert_eq!(fx.check().unwrap_err(), Refusal::Container { tgid: 371836 });
+        let fx = Fx::new("thr-cwd");
+        thread(&fx);
+        fx.link("371836/task/371900/cwd", "/sys/fs/cgroup/x");
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::AbsentFs { tgid: 371836, .. }
+        ));
+    }
+
+    #[test]
+    fn only_known_socket_protocols_pass() {
+        for ok in ["UNIX", "UNIX-STREAM", "TCP", "UDP", "TCPv6", "UDPv6"] {
+            let fx = Fx::new(&format!("proto-{ok}"));
+            fx.write("sock_proto", &format!("1599242 {ok}\n"));
+            assert!(fx.check().is_ok(), "{ok}");
+        }
+        for bad in [
+            "PACKET", "NETLINK", "AF_VSOCK", "ALG", "PING", "PINGv6", "RAW", "RAWv6", "MPTCP",
+            "SCTP", "UDP-Lite", "",
+        ] {
+            let fx = Fx::new(&format!("proto-x{bad}"));
+            fx.write("sock_proto", &format!("1599242 {bad}\n"));
+            assert!(
+                matches!(
+                    fx.check().unwrap_err(),
+                    Refusal::UnsupportedFd { tgid: 371835, .. }
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mapping_off_the_tree_mounts_is_refused() {
+        let fx = Fx::new("hidden-map");
+        fx.map(371838, "/opt/lib.so", 0x99);
+        assert_eq!(
+            fx.check().unwrap_err(),
+            Refusal::HiddenMount { tgid: 371838 }
+        );
+        // The same dev as a mount the tree has: fine.
+        let fx = Fx::new("seen-map");
+        fx.map(371838, "/opt/lib.so", 0xfc03);
+        assert!(fx.check().is_ok());
+    }
+
+    #[test]
+    fn an_fd_off_the_mount_table_is_judged_by_its_filesystem() {
+        let fx = Fx::new("offtable");
+        fx.fd(371836, 3, "/y", "0", 999, 5);
+        fx.write("fd_statfs", "/y 63677270\n");
+        assert_eq!(
+            fx.check().unwrap_err(),
+            Refusal::AbsentFs {
+                tgid: 371836,
+                fstype: "cgroup2".into()
+            }
+        );
+        fx.write("fd_statfs", "/y cafe4a11\n");
+        assert!(matches!(fx.check().unwrap_err(), Refusal::AbsentFs { .. }));
+        fx.write("fd_statfs", "");
+        let ends = fx.check().unwrap().external;
+        assert!(ends.contains(&ExternalEnd::File {
+            mnt_id: 999,
+            ino: 5
+        }));
+    }
+
+    #[test]
+    fn a_sub_cgroup_of_the_scope_is_searched_too() {
+        let fx = Fx::new("subcg");
+        let sub = "cgroup/system.slice/fixture-q.scope/payload";
+        std::fs::create_dir_all(fx.p(sub)).unwrap();
+        fx.write(&format!("{sub}/cgroup.procs"), "");
+        assert!(fx.check().is_ok());
+        fx.write(&format!("{sub}/cgroup.procs"), "371999\n");
+        assert_eq!(fx.check().unwrap_err(), Refusal::Unlisted { tgid: 371999 });
+        std::fs::remove_file(fx.p(&format!("{sub}/cgroup.procs"))).unwrap();
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Unreadable { .. }
+        ));
+    }
+
+    #[test]
+    fn a_process_replaced_during_the_check_is_refused_at_the_end() {
+        let fx = Fx::new("swap");
+        let mut env = fx.env();
+        let stat = fx.p("371836/stat");
+        let inner = std::mem::replace(&mut env.stat, Box::new(|_| None));
+        let swapped = std::cell::Cell::new(false);
+        env.stat = Box::new(move |p| {
+            // Mid-check, 371836's start time moves on a tick.
+            if !swapped.replace(true) {
+                let s = std::fs::read_to_string(&stat).unwrap();
+                let i = s.rfind(')').unwrap() + 2;
+                let mut f: Vec<String> = s[i..].split(' ').map(String::from).collect();
+                f[19] = (f[19].parse::<u64>().unwrap() + 1).to_string();
+                std::fs::write(&stat, format!("{}{}", &s[..i], f.join(" "))).unwrap();
+            }
+            inner(p)
+        });
+        let e = qualify_in(&fx.0, &fx.job(), true, &env).unwrap_err();
+        assert_eq!(e, Refusal::Recycled { tgid: 371836 });
     }
 }
