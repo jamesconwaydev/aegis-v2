@@ -126,8 +126,11 @@ pub trait Host {
     fn verify(&mut self, id: &str, tree: &Tree, s: &Started) -> Result<(), String>;
     /// Freezes the tree's -q scope again.
     fn refreeze(&mut self, id: &str) -> Result<(), String>;
-    /// Whether every original is as it was before criu was let near it.
+    /// Whether the originals may run again.
     fn resumable(&mut self) -> bool;
+    /// Kills the criu named in `box/criu.pid`, if it still runs and is
+    /// criu, freezing the tree's scope first.
+    fn stop_criu(&mut self, dir: &Path, id: &str) -> Result<(), String>;
     fn teardown(&mut self, dir: &Path, id: &str, keep_images: bool) -> Vec<String>;
 }
 
@@ -154,16 +157,16 @@ pub fn run_job(incidents: &Path, id: &str, host: &mut dyn Host) -> i32 {
     };
     let job = match read_job(d.as_fd(), "job.json") {
         Ok(j) => j,
-        Err(e) => return finish(&dir, &BoxResult::failure(Stage::Check, &e)),
+        Err(e) => return finish(&dir, &untouched(Stage::Check, &e)),
     };
     if job.incident != id {
-        let r = BoxResult::failure(Stage::Check, "the job is for another incident");
+        let r = untouched(Stage::Check, "the job is for another incident");
         return finish(&dir, &r);
     }
     match job.op {
         JobOp::Migrate => {
             // Before criu can exist: the unit's stop reaches this process
-            // alone (KillMode=mixed), and is taken at the next safe point.
+            // alone (KillMode=process), and is taken at the next safe point.
             block_term();
             let (r, marked) = migrate(&dir, id, &job, host);
             let code = finish(&dir, &r);
@@ -221,8 +224,6 @@ pub fn stop_job(incidents: &Path, id: &str, service_result: &str, host: &mut dyn
     if dir.join("result.json").exists() {
         return i32::from(std::fs::remove_file(&marker).is_err());
     }
-    // criu may have been stopped mid-dump, with the tree's scope thawed.
-    let frozen = host.refreeze(id);
     let stage = match std::fs::read_to_string(&marker)
         .unwrap_or_default()
         .as_str()
@@ -232,9 +233,20 @@ pub fn stop_job(incidents: &Path, id: &str, service_result: &str, host: &mut dyn
         "verify" => Stage::Verify,
         _ => Stage::Build,
     };
-    let mut left = cleanup(&dir, id, host, false);
-    left.extend(frozen.err());
-    let r = BoxResult::failure(stage, &format!("the helper stopped ({service_result})"));
+    let mut left = Vec::new();
+    // The helper died with criu dumping, the tree's scope thawed: freeze
+    // it, then kill criu, as the helper would have.
+    let dumping = dir.join(CRIU_PID).exists();
+    if dumping {
+        left.extend(host.stop_criu(&dir, id).err());
+    }
+    left.extend(host.refreeze(id).err());
+    left.extend(cleanup(&dir, id, host, false));
+    let r = BoxResult {
+        // Once the dump began, nobody can say what criu left behind.
+        resumable: stage == Stage::Build && !dumping,
+        ..BoxResult::failure(stage, &format!("the helper stopped ({service_result})"))
+    };
     match write_json(&dir, "result.json", serde_json::to_vec(&r)) {
         Ok(()) => {
             let _ = std::fs::remove_file(&marker);
@@ -245,6 +257,14 @@ pub fn stop_job(incidents: &Path, id: &str, service_result: &str, host: &mut dyn
         eprintln!("aegis-box: stop: {f}");
     }
     i32::from(!left.is_empty())
+}
+
+/// A failure before criu was let near the tree: it may run again.
+fn untouched(stage: Stage, e: &str) -> BoxResult {
+    BoxResult {
+        resumable: true,
+        ..BoxResult::failure(stage, e)
+    }
 }
 
 /// Writes `name` in `dir` whole or not at all: a temporary file, synced,
@@ -302,7 +322,7 @@ fn migrate(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> (BoxResult, 
     let t0 = Instant::now();
     let (tree, plan, host_mounts, sha) = match check(dir, id, job, host) {
         Ok(c) => c,
-        Err(e) => return (BoxResult::failure(Stage::Check, &e), false),
+        Err(e) => return (untouched(Stage::Check, &e), false),
     };
     // The marker, before anything is made; only this run can have made it.
     let made = OpenOptions::new()
@@ -312,10 +332,7 @@ fn migrate(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> (BoxResult, 
         .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(BUILDING));
     if let Err(e) = made {
-        return (
-            BoxResult::failure(Stage::Check, &format!("{BUILDING}: {e}")),
-            false,
-        );
+        return (untouched(Stage::Check, &format!("{BUILDING}: {e}")), false);
     }
     (
         build_and_answer(dir, id, job, &tree, &plan, &host_mounts, &sha, host, t0),
@@ -347,14 +364,14 @@ fn build_and_answer(
             cgroup_id: s.cgroup_id,
             root_exe_sha256: Some(sha.to_string()),
             ms,
-            not_resumable: !host.resumable(),
+            resumable: host.resumable(),
         },
         Err((stage, e)) => {
             let mut left = Vec::new();
-            let mut not_resumable = false;
+            let mut resumable = true;
             if stage != Stage::Build {
                 left.extend(host.refreeze(id).err());
-                not_resumable = !host.resumable();
+                resumable = host.resumable();
             }
             // The box init dies with its scope, and every copy with it.
             left.extend(cleanup(dir, id, host, stage == Stage::Dump));
@@ -364,7 +381,7 @@ fn build_and_answer(
                 format!("{e}; left behind: {}", left.join("; "))
             };
             BoxResult {
-                not_resumable,
+                resumable,
                 ..BoxResult::failure(stage, &e)
             }
         }
@@ -516,10 +533,15 @@ pub struct System {
     ctl: Option<BoxCtl>,
     /// Each original's start time in ticks, read before the dump.
     before: Option<verify::Snapshot>,
+    /// criu was killed during the dump.
+    killed: bool,
+    /// criu's executable, by device and inode, as opened for the restore.
+    criu_id: Option<(u64, u64)>,
 }
 
 /// The helper's ends of the pipes to the restore waiting in the box.
 struct BoxCtl {
+    criu_id: (u64, u64),
     go: File,
     log: File,
     status: File,
@@ -570,6 +592,7 @@ impl Host for System {
         plan: &[(Mount, Planned)],
     ) -> Result<Started, String> {
         let (s, ctl) = start_box(dir, id, job, tree, plan)?;
+        self.criu_id = Some(ctl.criu_id);
         self.ctl = Some(ctl);
         Ok(s)
     }
@@ -599,7 +622,7 @@ impl Host for System {
         let tgids: Vec<u32> = tree.procs.iter().map(|p| p.tgid).collect();
         let before = verify::snapshot(Path::new("/proc"), &tgids)?;
         let before = self.before.insert(before);
-        let (log, r) = run_dump(dir, tree, &q);
+        let (log, r) = run_dump(dir, tree, &q, &mut self.killed);
         for f in [CRIU_PID, DUMP_ARMED] {
             let _ = std::fs::remove_file(dir.join(f));
         }
@@ -612,6 +635,7 @@ impl Host for System {
 
     fn restore(&mut self, dir: &Path) -> Result<(), String> {
         let BoxCtl {
+            criu_id: _,
             mut go,
             log,
             mut status,
@@ -653,7 +677,7 @@ impl Host for System {
         let cg = scope::cgroup(id);
         let t0 = Instant::now();
         // criu's last processes take a moment to leave once it has answered.
-        let criu = verify::file_id(Path::new(criu::CRIU));
+        let criu = self.criu_id.ok_or("criu's identity isn't known")?;
         while let Err(e) = verify::check(Path::new("/proc"), tree, s.init_pid, &cg, criu) {
             if t0.elapsed() > Duration::from_secs(3) {
                 return Err(e);
@@ -671,10 +695,59 @@ impl Host for System {
     }
 
     fn resumable(&mut self) -> bool {
-        // Before the snapshot, criu hadn't been let near the tree.
-        self.before
-            .as_ref()
-            .is_none_or(|b| verify::intact(Path::new("/proc"), b).is_ok())
+        verify::resumable(Path::new("/proc"), self.before.as_ref(), self.killed)
+    }
+
+    fn stop_criu(&mut self, dir: &Path, id: &str) -> Result<(), String> {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join(CRIU_PID))
+            .map_err(|e| format!("{CRIU_PID}: {e}"))?;
+        let mut text = String::new();
+        f.take(32)
+            .read_to_string(&mut text)
+            .map_err(|e| format!("{CRIU_PID}: {e}"))?;
+        let pid: libc::pid_t = text
+            .trim()
+            .parse()
+            .map_err(|_| format!("{CRIU_PID}: no PID"))?;
+        // SAFETY: a pidfd for a process we don't own; ours or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
+        if fd < 0 {
+            // It has gone already.
+            return Ok(());
+        }
+        // SAFETY: a fresh descriptor nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // A PID used again is somebody else, never killed for criu.
+        let criu = verify::file_id(Path::new(criu::CRIU));
+        if criu.is_none() || verify::file_id(Path::new(&format!("/proc/{pid}/exe"))) != criu {
+            return Ok(());
+        }
+        let q = q_cgroup(id);
+        let froze = halt(&mut || refreeze(&q), &mut || {
+            // SAFETY: a signal through a pidfd we own.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd(),
+                    libc::SIGKILL,
+                    0,
+                    0,
+                )
+            };
+        });
+        let mut p = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd we own; readable once the process has exited.
+        if unsafe { libc::poll(&mut p, 1, 5000) } <= 0 {
+            return Err(format!("criu {pid} hasn't gone"));
+        }
+        froze.and(refreeze(&q))
     }
 
     fn teardown(&mut self, dir: &Path, id: &str, keep_images: bool) -> Vec<String> {
@@ -893,7 +966,8 @@ fn try_reap(pid: libc::pid_t) -> Option<i32> {
 /// The handshake and `criu dump`: criu's log, and how it went. The -q
 /// scope `q` is frozen again the moment criu has exited, before anything
 /// else; criu thaws it for the dump and leaves it thawed when it fails.
-fn run_dump(dir: &Path, tree: &Tree, q: &Path) -> (Vec<u8>, Result<(), String>) {
+/// `killed` says whether criu had to be killed.
+fn run_dump(dir: &Path, tree: &Tree, q: &Path, killed: &mut bool) -> (Vec<u8>, Result<(), String>) {
     let mut log = Vec::new();
     let prep = || -> Result<_, String> {
         let open = |p: &Path| File::open(p).map_err(|e| format!("{}: {e}", p.display()));
@@ -997,6 +1071,7 @@ fn run_dump(dir: &Path, tree: &Tree, q: &Path) -> (Vec<u8>, Result<(), String>) 
     let refrozen = if done == Pumped::Done {
         refreeze(q)
     } else {
+        *killed = true;
         halt(&mut || refreeze(q), &mut || {
             // SAFETY: our own unreaped child, criu.
             unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -1549,6 +1624,12 @@ fn start_box(
         images: open(&dir.join("criu"))?,
         built: st_w.as_raw_fd(),
     };
+    // criu as the restore will run it: verify knows it by this.
+    let criu_id = restore
+        .criu
+        .metadata()
+        .map(|m| (m.dev(), m.ino()))
+        .map_err(|e| format!("{}: {e}", criu::CRIU))?;
     // SAFETY: aegis-box runs a single thread, so the child may allocate.
     let a = unsafe { libc::fork() };
     if a < 0 {
@@ -1563,6 +1644,7 @@ fn start_box(
     }
     drop((go_r, st_w, ns, img, exe, restore));
     let ctl = BoxCtl {
+        criu_id,
         go: rgo_w,
         log: rlog_r,
         status: rst_r,
@@ -2220,7 +2302,8 @@ mod tests {
         teardowns: u32,
         refreezes: u32,
         external: Vec<ExternalEnd>,
-        not_resumable: bool,
+        broken: bool,
+        criu_stops: u32,
     }
 
     const SHA: &str = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
@@ -2300,7 +2383,11 @@ mod tests {
             Ok(())
         }
         fn resumable(&mut self) -> bool {
-            !self.not_resumable
+            !self.broken
+        }
+        fn stop_criu(&mut self, _: &Path, _: &str) -> Result<(), String> {
+            self.criu_stops += 1;
+            Ok(())
         }
         fn teardown(&mut self, dir: &Path, id: &str, keep: bool) -> Vec<String> {
             self.teardowns += 1;
@@ -2502,7 +2589,9 @@ mod tests {
         };
         assert_eq!(stop_job(&d, ID, "timeout", &mut h), 0);
         assert_eq!(h.refreezes, 1);
+        assert_eq!(h.criu_stops, 1, "the criu it left must be killed");
         assert_eq!(result(&b).stage, Some(Stage::Dump));
+        assert!(!result(&b).resumable, "criu was killed with it");
         assert_eq!(
             names(&b),
             BTreeSet::from(["job.json".to_string(), "result.json".to_string()])
@@ -2518,14 +2607,14 @@ mod tests {
             std::fs::create_dir_all(&sys).unwrap();
             let mut h = Fake {
                 fail_at: Some(at),
-                not_resumable: broken,
+                broken,
                 sys,
                 ..Fake::default()
             };
             run_job(&d, ID, &mut h);
             let r = result(&d.join(ID).join("box"));
             assert!(!r.ok);
-            assert_eq!(r.not_resumable, broken, "failed at {at}");
+            assert_eq!(r.resumable, !broken, "failed at {at}");
             std::fs::remove_dir_all(&d).unwrap();
         }
         // Before the dump criu was never near it.
@@ -2534,12 +2623,12 @@ mod tests {
         std::fs::create_dir_all(&sys).unwrap();
         let mut h = Fake {
             fail_at: Some(1),
-            not_resumable: true,
+            broken: true,
             sys,
             ..Fake::default()
         };
         run_job(&d, ID, &mut h);
-        assert!(!result(&d.join(ID).join("box")).not_resumable);
+        assert!(result(&d.join(ID).join("box")).resumable);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -2601,7 +2690,7 @@ mod tests {
     #[test]
     fn the_unit_stops_the_helper_alone() {
         let unit = include_str!("../../packaging/aegis-box@.service");
-        assert!(unit.lines().any(|l| l == "KillMode=mixed"), "{unit}");
+        assert!(unit.lines().any(|l| l == "KillMode=process"), "{unit}");
     }
 
     #[test]
@@ -2929,6 +3018,8 @@ mod tests {
         let r = result(&b);
         assert!(!r.ok);
         assert_eq!(r.stage, Some(Stage::Build));
+        assert!(r.resumable, "criu never came near it");
+        assert_eq!(h.criu_stops, 0);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

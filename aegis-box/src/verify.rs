@@ -29,12 +29,20 @@ fn frozen(events: &str) -> bool {
     events.lines().any(|l| l == "frozen 1")
 }
 
+/// One thread of an original, as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Thread {
+    /// `/proc/<tid>/syscall`: where it stopped.
+    pub syscall: String,
+    /// The signals it had blocked.
+    pub sigblk: String,
+}
+
 /// An original as it was, frozen, before criu was let near it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Orig {
     pub ticks: u64,
-    /// Each thread's `/proc/<tid>/syscall`: where it stopped.
-    pub threads: BTreeMap<u32, String>,
+    pub threads: BTreeMap<u32, Thread>,
     pub maps: String,
 }
 
@@ -44,18 +52,31 @@ pub const SYSCALL_INSN: u64 = if cfg!(target_arch = "x86_64") { 2 } else { 4 };
 /// Every original, by tgid.
 pub type Snapshot = BTreeMap<u32, Orig>;
 
-fn orig(proc_root: &Path, tgid: u32) -> Option<Orig> {
+/// An original now. Only a stopped one can be compared: a thread that is
+/// running has no place it stopped at.
+fn orig(proc_root: &Path, tgid: u32) -> Result<Orig, String> {
     let d = proc_root.join(tgid.to_string());
+    let unread = || format!("original {tgid} can't be read");
     let mut threads = BTreeMap::new();
-    for e in std::fs::read_dir(d.join("task")).ok()? {
-        let e = e.ok()?;
-        let tid: u32 = e.file_name().to_str()?.parse().ok()?;
-        threads.insert(tid, read(&e.path().join("syscall"))?);
+    for e in std::fs::read_dir(d.join("task")).map_err(|_| unread())? {
+        let e = e.map_err(|_| unread())?;
+        let tid: u32 = e
+            .file_name()
+            .to_str()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(unread)?;
+        let syscall = read(&e.path().join("syscall")).ok_or_else(unread)?;
+        if syscall.trim() == "running" {
+            return Err(format!("original {tgid} is running (thread {tid})"));
+        }
+        let st = read(&e.path().join("status")).ok_or_else(unread)?;
+        let sigblk = status_field(&st, "SigBlk").ok_or_else(unread)?;
+        threads.insert(tid, Thread { syscall, sigblk });
     }
-    Some(Orig {
-        ticks: start_ticks(proc_root, tgid)?,
+    Ok(Orig {
+        ticks: start_ticks(proc_root, tgid).ok_or_else(unread)?,
         threads,
-        maps: read(&d.join("maps"))?,
+        maps: read(&d.join("maps")).ok_or_else(unread)?,
     })
 }
 
@@ -82,11 +103,7 @@ fn same_stop(before: &str, now: &str) -> bool {
 pub fn snapshot(proc_root: &Path, tgids: &[u32]) -> Result<Snapshot, String> {
     tgids
         .iter()
-        .map(|&t| {
-            orig(proc_root, t)
-                .map(|o| (t, o))
-                .ok_or_else(|| format!("original {t} can't be read"))
-        })
+        .map(|&t| orig(proc_root, t).map(|o| (t, o)))
         .collect()
 }
 
@@ -114,7 +131,7 @@ pub fn intact(proc_root: &Path, before: &Snapshot) -> Result<(), String> {
         if status_field(&st, "State").is_none_or(|s| s.starts_with('Z') || s.starts_with('X')) {
             return Err(format!("original {t} has died"));
         }
-        let now = orig(proc_root, t).ok_or_else(|| format!("original {t} can't be read"))?;
+        let now = orig(proc_root, t)?;
         let what = if now.ticks != o.ticks {
             "its start time"
         } else if now.threads.len() != o.threads.len() {
@@ -123,9 +140,16 @@ pub fn intact(proc_root: &Path, before: &Snapshot) -> Result<(), String> {
             .threads
             .iter()
             .zip(&o.threads)
-            .all(|((t, a), (u, b))| t == u && same_stop(b, a))
+            .all(|((t, a), (u, b))| t == u && same_stop(&b.syscall, &a.syscall))
         {
             "where its threads stopped"
+        } else if now
+            .threads
+            .values()
+            .map(|t| &t.sigblk)
+            .ne(o.threads.values().map(|t| &t.sigblk))
+        {
+            "the signals its threads block"
         } else if now.maps != o.maps {
             "its mappings"
         } else {
@@ -136,6 +160,13 @@ pub fn intact(proc_root: &Path, before: &Snapshot) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether the originals may run again: never once criu was killed with
+/// them, whatever they look like; otherwise only if criu was never let
+/// near them (`before` is none) or each is as `before` found it.
+pub fn resumable(proc_root: &Path, before: Option<&Snapshot>, criu_killed: bool) -> bool {
+    !criu_killed && before.is_none_or(|b| intact(proc_root, b).is_ok())
 }
 
 /// One `Key:\tvalue` line of a status file, the value as is.
@@ -199,7 +230,7 @@ pub fn check(
     tree: &Tree,
     init_pid: u32,
     scope_cgroup: &Path,
-    criu: Option<(u64, u64)>,
+    criu: (u64, u64),
 ) -> Result<(), String> {
     let scope = scope_cgroup
         .file_name()
@@ -220,7 +251,7 @@ pub fn check(
     let mut copies = BTreeMap::new();
     for &m in members.iter().filter(|&&m| m != init_pid) {
         let st = status(m).ok_or_else(|| format!("process {m} in the box can't be read"))?;
-        if criu.is_some() && file_id(&proc_root.join(m.to_string()).join("exe")) == criu {
+        if file_id(&proc_root.join(m.to_string()).join("exe")) == Some(criu) {
             return Err(format!("criu still runs in the box (process {m})"));
         }
         match inner_pid(&st) {
@@ -391,6 +422,11 @@ mod tests {
             )
             .unwrap();
             std::fs::write(
+                d.join(format!("task/{p}/status")),
+                "SigBlk:\t0000000000010000\n",
+            )
+            .unwrap();
+            std::fs::write(
                 d.join("maps"),
                 "aaaab000-aaaac000 r-xp 00000000 fd:00 77 /usr/local/bin/fx\n",
             )
@@ -423,7 +459,7 @@ mod tests {
         }
 
         fn check(&self) -> Result<(), String> {
-            let criu = file_id(&self.0.join("criu-bin"));
+            let criu = file_id(&self.0.join("criu-bin")).unwrap();
             check(&self.0, &tree(), INIT, &self.0.join("cg").join(SCOPE), criu)
         }
     }
@@ -622,11 +658,41 @@ mod tests {
         // A thread more, or fewer.
         let (fx, before) = fresh("threads");
         std::fs::create_dir_all(fx.0.join("4242/task/4250")).unwrap();
-        std::fs::write(fx.0.join("4242/task/4250/syscall"), "running\n").unwrap();
+        std::fs::write(fx.0.join("4242/task/4250/syscall"), "7 0x0\n").unwrap();
+        std::fs::write(fx.0.join("4242/task/4250/status"), "SigBlk:\t0\n").unwrap();
         assert!(intact(&fx.0, &before).unwrap_err().contains("threads"));
+        // Signals blocked that weren't, as a parasite leaves them.
+        let (fx, before) = fresh("sigblk");
+        fx.edit(
+            "4243/task/4243/status",
+            "0000000000010000",
+            "fffffffffffbfeff",
+        );
+        assert!(intact(&fx.0, &before).unwrap_err().contains("block"));
+        // A thread that runs has no place it stopped at: no snapshot of it.
+        let fx = Fx::new("running");
+        std::fs::write(fx.0.join("4242/task/4242/syscall"), "running\n").unwrap();
+        assert!(snapshot(&fx.0, &tgids).unwrap_err().contains("running"));
+        let (fx, before) = fresh("runlater");
+        std::fs::write(fx.0.join("4242/task/4242/syscall"), "running\n").unwrap();
+        assert!(intact(&fx.0, &before).unwrap_err().contains("running"));
         // Dead, if not yet reaped.
         let (fx, before) = fresh("zombie");
         fx.edit("4243/status", "t (tracing stop)", "Z (zombie)");
         assert!(intact(&fx.0, &before).unwrap_err().contains("died"));
+    }
+
+    #[test]
+    fn a_killed_criu_leaves_no_original_resumable() {
+        let fx = Fx::new("judge");
+        let tgids: Vec<u32> = PAIRS.iter().map(|&(t, _)| t).collect();
+        let before = snapshot(&fx.0, &tgids).unwrap();
+        assert!(resumable(&fx.0, Some(&before), false));
+        assert!(resumable(&fx.0, None, false));
+        // Killed, the originals as they were or not: never.
+        assert!(!resumable(&fx.0, Some(&before), true));
+        assert!(!resumable(&fx.0, None, true));
+        fx.edit("4242/maps", "r-xp", "rwxp");
+        assert!(!resumable(&fx.0, Some(&before), false));
     }
 }

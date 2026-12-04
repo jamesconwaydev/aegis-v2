@@ -197,10 +197,10 @@ pub struct BoxResult {
     pub root_exe_sha256: Option<String>,
     /// Milliseconds spent in each stage.
     pub ms: BTreeMap<String, u64>,
-    /// The original isn't as it was before criu touched it (a parasite may
-    /// be left in it): it must never be let run again, only killed.
-    #[serde(default)]
-    pub not_resumable: bool,
+    /// Whether the original may run again: false once criu was killed
+    /// with it, or it isn't as it was before criu touched it (a parasite
+    /// may be left in it); then it may only be killed. Always stated.
+    pub resumable: bool,
 }
 
 impl BoxResult {
@@ -224,7 +224,8 @@ impl BoxResult {
         Ok(())
     }
 
-    /// A failure at `stage`, its text cut to `MAX_ERROR`.
+    /// A failure at `stage`, its text cut to `MAX_ERROR`. Not resumable
+    /// unless the caller knows better.
     pub fn failure(stage: Stage, error: &str) -> Self {
         Self {
             stage: Some(stage),
@@ -303,7 +304,7 @@ mod tests {
 
     const JOB: &str = r#"{"op":"migrate","incident":"AEG-20261203-101500-0123456789abcdef","root":{"tgid":4242,"start_time_ns":9000000},"procs":[{"tgid":4242,"start_time_ns":9000000},{"tgid":4243,"start_time_ns":9100000}],"scope":"aegis-incident-AEG-20261203-101500-0123456789abcdef-q.scope","network":"honeypot","addr":"10.99.99.1","tcp_port":2580,"dns_port":2553,"overlay_mb":512,"memory_high_mb":384,"max_tasks":256,"keep_images":false,"baseline_unix_ns":1796300000000000000}"#;
 
-    const RESULT: &str = r#"{"ok":true,"stage":null,"error":null,"init_pid":5001,"init_start_time_ns":12000000,"cgroup_id":8812,"root_exe_sha256":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","ms":{"dump":310,"restore":220},"not_resumable":false}"#;
+    const RESULT: &str = r#"{"ok":true,"stage":null,"error":null,"init_pid":5001,"init_start_time_ns":12000000,"cgroup_id":8812,"root_exe_sha256":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","ms":{"dump":310,"restore":220},"resumable":true}"#;
 
     #[test]
     fn job_and_result_wire_format() {
@@ -318,9 +319,17 @@ mod tests {
                 "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881".into(),
             ),
             ms: [("dump".into(), 310), ("restore".into(), 220)].into(),
+            resumable: true,
             ..BoxResult::default()
         };
         assert_eq!(serde_json::to_string(&r).unwrap(), RESULT);
+        // Whether the original may run again is always stated.
+        let missing = RESULT.replace(r#","resumable":true"#, "");
+        assert!(serde_json::from_str::<BoxResult>(&missing).is_err());
+        let failed = r#"{"ok":false,"stage":"dump","error":"x","init_pid":0,"init_start_time_ns":0,"cgroup_id":0,"root_exe_sha256":null,"ms":{}}"#;
+        assert!(serde_json::from_str::<BoxResult>(failed).is_err());
+        // And a failure says no unless told otherwise.
+        assert!(!BoxResult::failure(Stage::Check, "x").resumable);
         assert_eq!(serde_json::from_str::<BoxResult>(RESULT).unwrap(), r);
         let f = BoxResult::failure(Stage::Dump, "criu exited 1");
         let s = serde_json::to_string(&f).unwrap();
@@ -419,10 +428,15 @@ mod tests {
 
     #[test]
     fn a_result_is_checked_after_it_parses() {
-        let fail = r#"{"ok":false,"stage":"dump","error":"criu exited 1","init_pid":0,"init_start_time_ns":0,"cgroup_id":0,"root_exe_sha256":null,"ms":{}}"#;
+        let fail = r#"{"ok":false,"stage":"dump","error":"criu exited 1","init_pid":0,"init_start_time_ns":0,"cgroup_id":0,"root_exe_sha256":null,"ms":{},"resumable":false}"#;
         let cases = [
             ("good", RESULT.to_string(), true),
             ("fail", fail.to_string(), true),
+            (
+                "fail_unsaid",
+                fail.replace(r#","resumable":false"#, ""),
+                false,
+            ),
             (
                 "no_pid",
                 RESULT.replace(r#""init_pid":5001"#, r#""init_pid":0"#),

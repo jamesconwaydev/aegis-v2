@@ -11,12 +11,14 @@ Type=oneshot
 ExecStart=/usr/libexec/aegis-v2/aegis-box run %i
 # aegisd gives up at 120 s and stops the unit; this is the backstop.
 TimeoutStartSec=130
-# A stop signals the helper alone. While criu is dumping, the tree's
-# scope is thawed: the helper freezes it again and only then kills criu.
-# Whatever is left in the unit gets SIGKILL once the helper has exited.
-KillMode=mixed
+# A stop signals the helper alone, and systemd kills nothing else in
+# the unit. While criu dumps, the tree's scope is thawed: only the
+# helper, or after it ExecStopPost, may end criu, and each freezes the
+# scope first.
+KillMode=process
 # The helper exits 0 once it has written a result. Otherwise (timed
-# out, killed, or unable to answer) this takes down whatever it built.
+# out, killed, or unable to answer) this kills a criu it left, freezing
+# the tree first, and takes down whatever it built.
 ExecStopPost=/usr/libexec/aegis-v2/aegis-box stop %i
 # Deliberately bare: no NoNewPrivileges, no SystemCallFilter, no
 # CapabilityBoundingSet, no namespace sandboxing. The box init and,
