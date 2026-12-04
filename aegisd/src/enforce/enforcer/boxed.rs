@@ -142,6 +142,12 @@ pub fn admit(rss_mb: u64, max_mb: u64, avail_mb: u64) -> Result<u64, String> {
     Ok(high)
 }
 
+/// The scope a pending cutover moves live originals into to kill them
+/// by pid and start time.
+pub(super) fn k_unit(id: &str) -> String {
+    format!("aegis-incident-{id}-k.scope")
+}
+
 /// The box's scope.
 pub fn b_unit(id: &str) -> String {
     format!("aegis-incident-{id}-b.scope")
@@ -421,10 +427,15 @@ impl Enforcer {
             let p = format!("/aegis.slice/{QUARANTINE_SLICE}/{}", b_unit(id));
             path == p || path.starts_with(&format!("{p}/"))
         });
+        // As the kernel's box hooks do: the cgroup or any above it.
         known
             || (!armed.is_empty()
-                && (self.cgroup_id)(&format!("/sys/fs/cgroup{path}"))
-                    .is_ok_and(|c| armed.contains(&c)))
+                && std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(up, _)| up))
+                    .take_while(|p| !p.is_empty())
+                    .any(|p| {
+                        (self.cgroup_id)(&format!("/sys/fs/cgroup{p}"))
+                            .is_ok_and(|c| armed.contains(&c))
+                    }))
     }
 
     fn box_settings(&self) -> Option<BoxSettings> {
@@ -927,6 +938,46 @@ impl Enforcer {
         acts
     }
 
+    /// The dumped originals still alive, by pid and start time.
+    fn alive_originals(&self, job: &Job) -> Vec<ProcKey> {
+        keys(job)
+            .into_iter()
+            .filter(|k| (self.reads.alive)(k.tgid, k.start_time_ns))
+            .collect()
+    }
+
+    /// Whether every dumped original is dead within the cutover wait.
+    fn wait_dead(&self, job: &Job) -> bool {
+        let until = Instant::now() + self.cutover_wait;
+        loop {
+            if self.alive_originals(job).is_empty() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Kills `alive` by pid and start time, not by -q, which may hold a
+    /// newcomer: they go into their own scope (systemd checks each start
+    /// time) and that is killed. One already sent SIGKILL dies as it
+    /// lands; one that left -q has the hold on it until then.
+    fn kill_originals(&mut self, id: &str, alive: &[ProcKey]) {
+        let k = k_unit(id);
+        let moved = match self.sys.is_populated(QUARANTINE_SLICE, &k) {
+            Ok(true) => self.sys.attach(&k, alive).map(drop),
+            _ => self.sys.start_scope(&k, QUARANTINE_SLICE, alive, None),
+        };
+        if let Err(e) = moved {
+            eprintln!("aegisd: {id}: moving the original into {k} to kill it: {e:#}");
+        }
+        if let Err(e) = self.sys.kill(&k) {
+            eprintln!("aegisd: {id}: killing {k}: {e:#}");
+        }
+    }
+
     /// Whether `unit` empties within the cutover wait.
     fn wait_empty(&self, unit: &str) -> bool {
         let until = Instant::now() + self.cutover_wait;
@@ -981,12 +1032,14 @@ impl Enforcer {
         // From here the box is never killed because this kill hasn't
         // landed: it may have signalled part of the tree.
         let kill = self.sys.kill(&q);
-        if kill.is_ok() && self.wait_empty(&q) {
+        // The gate is every dumped process dead, wherever it is: an
+        // empty -q proves nothing about one moved out of it.
+        if self.wait_dead(&armed.job) {
             return self.cut_over(id, armed, acts);
         }
         let why = kill.err().unwrap_or_else(|| {
             anyhow!(
-                "{q} still has processes {:?} after its kill",
+                "the original still has processes alive {:?} after its kill",
                 self.cutover_wait
             )
         });
@@ -1056,9 +1109,24 @@ impl Enforcer {
     /// copies are let run.
     fn cut_over(&mut self, id: &str, armed: Armed, mut acts: Vec<ActionRecord>) {
         let (q, b) = (q_unit(id), b_unit(id));
-        let prior = self.actions(id);
-        let found = self.find_rules(&prior, &q);
-        self.remove_rules(found, &q, &mut acts);
+        // A newcomer that joined while the cutover waited is no original:
+        // it stays in -q, held and frozen, behind -q's drop rule.
+        let empty = matches!(self.sys.is_populated(QUARANTINE_SLICE, &q), Ok(false));
+        let newcomers = if empty {
+            Vec::new()
+        } else {
+            let dumped: HashSet<u32> = armed.job.procs.iter().map(|p| p.tgid).collect();
+            (self.reads.members)(&cgroup_dir(&q))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| !dumped.contains(t))
+                .collect()
+        };
+        if empty {
+            let prior = self.actions(id);
+            let found = self.find_rules(&prior, &q);
+            self.remove_rules(found, &q, &mut acts);
+        }
         let keys = keys(&armed.job);
         let errs: Vec<String> = keys
             .iter()
@@ -1074,7 +1142,19 @@ impl Enforcer {
         a.start_times = keys.iter().map(|k| k.start_time_ns).collect();
         a.detail = Some("the originals, after cutover".into());
         acts.push(a);
-        acts.push(act("box_cutover", Some(&q), vec![], Ok(None)));
+        let mut cut = act("box_cutover", Some(&q), vec![], Ok(None));
+        if !empty {
+            let n: Vec<String> = newcomers.iter().map(u32::to_string).collect();
+            cut.detail = Some(format!(
+                "newcomers stay quarantined in {q}: {}",
+                if n.is_empty() {
+                    "unreadable".into()
+                } else {
+                    n.join(", ")
+                }
+            ));
+        }
+        acts.push(cut);
         if !armed.job.keep_images {
             // They hold the tree's whole memory and can't be restored now.
             let gone = self
@@ -1096,38 +1176,24 @@ impl Enforcer {
         self.finish(id, acts, None);
     }
 
-    /// On each tick, for each pending cutover: a scope that has emptied
-    /// goes on to open; a process in it the dump never saw (a newcomer)
-    /// stops it, before any kill could reach the newcomer; any other gets
-    /// its kill again, and nothing is recorded.
+    /// On each tick, for each pending cutover: once every dumped original
+    /// is dead the box opens; until then they get their kill again, by
+    /// pid and start time. Never an abort: the originals are already
+    /// dying, and the copy is all that will be left. A newcomer in -q
+    /// stays there, held and frozen.
     pub(super) fn recheck_cutovers(&mut self) {
         let ids: Vec<String> = self.pending.keys().cloned().collect();
         for id in ids {
-            let q = q_unit(&id);
             let Some(job) = self.pending.get(&id).map(|a| a.job.clone()) else {
                 continue;
             };
-            // Empty first: an emptied scope's cgroup is gone, and its
-            // members can't be read. The kill has landed; the copy opens.
-            if matches!(self.sys.is_populated(QUARANTINE_SLICE, &q), Ok(false)) {
+            let alive = self.alive_originals(&job);
+            if alive.is_empty() {
                 if let Some(a) = self.pending.remove(&id) {
                     self.cut_over(&id, a, Vec::new());
                 }
-                continue;
-            }
-            match self.tree_changed(&id, &job) {
-                Ok(Some(why)) => {
-                    if let Some(a) = self.pending.remove(&id) {
-                        self.abort_cutover(&id, a, why, CHANGED, Vec::new());
-                    }
-                }
-                // Can't tell: no abort and no kill, try next tick.
-                Err(e) => eprintln!("aegisd: {id}: pending cutover: {e}"),
-                Ok(None) => {
-                    if let Err(e) = self.sys.kill(&q) {
-                        eprintln!("aegisd: {id}: sending the original its kill again: {e:#}");
-                    }
-                }
+            } else {
+                self.kill_originals(&id, &alive);
             }
         }
     }
@@ -1317,6 +1383,14 @@ pub(crate) mod tests {
         b_kill_slow: bool,
         /// Processes in a user scope named like a box's.
         lookalike: Vec<u32>,
+        /// The dumped originals still alive.
+        orig_alive: Vec<u32>,
+        /// Originals moved out of -q before the kill: its kill misses them.
+        leavers: Vec<u32>,
+        /// An emptied -q keeps its cgroup (populated 0) instead of going.
+        q_lingers: bool,
+        /// Processes in a child cgroup of the box's scope.
+        boxed_sub: Vec<u32>,
         /// criu's start time reads differently each time.
         start_moves: bool,
         reads_of_start: u64,
@@ -1343,6 +1417,10 @@ pub(crate) mod tests {
                 b_kill_slow: false,
                 lookalike: Vec::new(),
                 start_moves: false,
+                orig_alive: vec![10, 11],
+                leavers: Vec::new(),
+                q_lingers: false,
+                boxed_sub: Vec::new(),
                 reads_of_start: 0,
                 rss: 50,
                 avail: 4096,
@@ -1363,7 +1441,14 @@ pub(crate) mod tests {
         Reads {
             rss: |_| Some(w().rss << 20),
             avail_mb: || Some(w().avail),
-            alive: |_, _| w().init_alive,
+            alive: |t, _| {
+                let w = w();
+                match t {
+                    5001 => w.init_alive,
+                    10 | 11 => w.orig_alive.contains(&t),
+                    _ => true,
+                }
+            },
             cgroup: |t| {
                 let w = w();
                 let unit = match t {
@@ -1373,6 +1458,7 @@ pub(crate) mod tests {
                         return Some(format!("0::/system.slice/system-aegis\\x2dbox.slice/{s}\n"));
                     }
                     4321 => "other.scope".into(),
+                    t if w.boxed_sub.contains(&t) => format!("{}/sub", b_unit(&w.id)),
                     t if w.lookalike.contains(&t) => {
                         let s = b_unit("AEG-20261204-000000-0000000000000000");
                         return Some(format!("0::/user.slice/{s}\n"));
@@ -1386,8 +1472,17 @@ pub(crate) mod tests {
             // Once -q is empty systemd removes its cgroup: nothing to read.
             members: |_| {
                 let w = w();
-                w.q_pop
-                    .then(|| [10, 11].into_iter().chain(w.extra).collect())
+                let gone = !w.q_pop && !w.q_lingers;
+                let left = |t: &u32| w.orig_alive.contains(t) && !w.leavers.contains(t);
+                (!gone).then(|| {
+                    let orig = [10, 11].into_iter().filter(left);
+                    let all: Vec<u32> = orig.chain(w.extra.iter().copied()).collect();
+                    if w.q_pop {
+                        all
+                    } else {
+                        Vec::new()
+                    }
+                })
             },
             start: |t| {
                 set(|w| w.reads_of_start += 1);
@@ -1399,15 +1494,18 @@ pub(crate) mod tests {
 
     /// systemctl, nft and busctl as `ok` has them, with the two scopes
     /// kept in `W`. It refuses, by panicking, what must never happen in
-    /// any test: the copy let run while the original's scope is
-    /// populated, and the original thawed once the helper started.
+    /// any test: the copy let run while a dumped original is
+    /// alive, and the original thawed once the helper started.
     fn world(prog: &str, a: &[String]) -> Result<String> {
         let w = w();
         let (q, b) = (q_unit(&w.id), b_unit(&w.id));
         let a2: Vec<&str> = a.iter().map(String::as_str).collect();
         match a2[..] {
             ["kill", "--signal=SIGCONT", u] | ["thaw", u] if u == b => {
-                assert!(!w.q_pop, "never both: {b} let run while {q} is populated")
+                assert!(
+                    w.orig_alive.is_empty(),
+                    "never both: {b} let run while an original of {q} lives"
+                )
             }
             ["thaw", u] if u == q => assert!(
                 !w.helper_started,
@@ -1418,10 +1516,17 @@ pub(crate) mod tests {
         let r = ok(prog, a);
         match a2[..] {
             ["kill", "--signal=SIGKILL", u] if u == q => match w.kill {
-                Kill::Lands => set(|w| w.q_pop = false),
+                Kill::Lands => set(|w| {
+                    let leavers = w.leavers.clone();
+                    w.orig_alive.retain(|p| leavers.contains(p));
+                    w.q_pop = !w.extra.is_empty();
+                }),
                 Kill::Slow => {}
                 Kill::Errs => bail!("systemctl kill: exit Some(1): Access denied"),
             },
+            ["kill", "--signal=SIGKILL", u] if u == k_unit(&w.id) && w.kill == Kill::Lands => {
+                set(|w| w.orig_alive.clear())
+            }
             ["kill", "--signal=SIGKILL", u] if u == b && !w.b_kill_slow => set(|w| w.b_pop = false),
             ["kill", "--signal=SIGCONT", u] if u == b && w.fail_cont => {
                 bail!("systemctl kill: exit Some(1): Access denied")
@@ -1443,10 +1548,26 @@ pub(crate) mod tests {
         } else {
             (w.q_pop, w.q_pop && w.q_frozen)
         };
-        if !pop {
+        if path.contains("-k.scope") {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
         }
-        Ok(format!("populated 1\nfrozen {}\n", u8::from(frozen)))
+        let lingers = !path.contains("-b.scope") && w.q_lingers;
+        if !pop && !lingers {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
+        Ok(format!(
+            "populated {}\nfrozen {}\n",
+            u8::from(pop),
+            u8::from(frozen)
+        ))
+    }
+
+    /// A slow kill lands at last: every original dies and -q empties.
+    fn land() {
+        set(|w| {
+            w.orig_alive.clear();
+            w.q_pop = !w.extra.is_empty();
+        });
     }
 
     fn settings() -> BoxSettings {
@@ -2148,15 +2269,15 @@ pub(crate) mod tests {
             f.e.run(EnforceJob::Reassert);
         }
         let c = calls(&take());
-        let q = q_unit(&f.id);
-        let kill = format!("systemctl kill {q}");
+        let kill = format!("systemctl kill {}", k_unit(&f.id));
         assert_eq!(c.iter().filter(|c| **c == kill).count(), 3, "{c:?}");
         assert!(
-            c.iter().all(|c| *c == kill || c == "nft -a list"),
-            "the kill again and the check, nothing else: {c:?}"
+            c.iter()
+                .all(|c| *c == kill || c == "nft -a list" || c.starts_with("busctl call")),
+            "the originals' kill again and the check, nothing else: {c:?}"
         );
         assert_eq!(names(&f).len(), n, "no second record");
-        set(|w| w.q_pop = false);
+        land();
         f.e.run(EnforceJob::Reassert);
         assert_eq!(
             names(&f)[n..],
@@ -2210,7 +2331,7 @@ pub(crate) mod tests {
                 set(|w| w.kill = Kill::Slow);
                 migrate(f);
                 f.e.run(EnforceJob::Reassert);
-                set(|w| w.q_pop = false);
+                land();
                 f.e.run(EnforceJob::Reassert);
             },
             |f| {
@@ -2551,7 +2672,7 @@ pub(crate) mod tests {
         f.e.run(EnforceJob::Reassert);
         assert!(calls(&take()).contains(&format!("systemctl kill {q}")));
         assert_ne!(summary(&f).as_deref(), Some("killed"));
-        set(|w| w.q_pop = false);
+        land();
         f.e.run(EnforceJob::Reassert);
         let c = calls(&take());
         assert!(c.contains(&"boxes disarm 99".to_string()), "{c:?}");
@@ -2587,7 +2708,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_pending_cutover_aborts_for_a_newcomer_before_it_kills_again() {
+    fn a_newcomer_while_pending_never_aborts_and_stays_quarantined() {
         let mut f = bx("box-pending-newcomer");
         let (q, b) = (q_unit(&f.id), b_unit(&f.id));
         set(|w| w.kill = Kill::Slow);
@@ -2601,17 +2722,103 @@ pub(crate) mod tests {
         take();
         f.e.run(EnforceJob::Reassert);
         let c = calls(&take());
+        // The originals are already dying: no abort, the box untouched,
+        // and the kill again goes to them alone, never to -q.
         assert!(!c.contains(&format!("systemctl kill {q}")), "{c:?}");
-        assert!(c.contains(&format!("systemctl kill {b}")), "{c:?}");
-        assert!(!c.iter().any(|c| c.contains("SIGCONT")));
+        assert!(!c.iter().any(|c| c.contains(&b)), "{c:?}");
+        assert!(
+            c.contains(&format!("systemctl kill {}", k_unit(&f.id))),
+            "{c:?}"
+        );
+        assert!(f.e.pending.contains_key(&f.id));
+        assert_eq!(f.e.boxes.armed(), [99]);
+        // The originals die: the box opens, the newcomer stays frozen in
+        // -q behind its drop rule.
+        land();
+        f.e.run(EnforceJob::Reassert);
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
         let a = act_of(&f, "box_cutover");
-        assert_eq!(a.detail.as_deref(), Some(CHANGED));
-        assert!(f.e.pending.is_empty() && f.e.boxes.armed().is_empty());
+        assert!(a.ok);
+        assert!(a.detail.as_deref().unwrap_or("").contains("12"), "{a:?}");
+        assert!(w().b_pop && w().q_pop && w().q_frozen);
+        let cg = format!("aegis.slice/aegis-quarantine.slice/{q}");
+        assert!(rules().unwrap().iter().any(|r| r.1 == cg), "drop rule kept");
         assert!(f.e.holds.start_time(12).unwrap().is_some());
-        // Its original was sent its kill: still never released.
-        let id = f.id.clone();
-        let r = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply });
-        assert!(r.unwrap_err().contains("sent its kill"));
+        assert_eq!(f.e.holds.start_time(10).unwrap(), None);
+    }
+
+    #[test]
+    fn an_original_that_left_q_keeps_the_cutover_pending_until_it_dies() {
+        let mut f = bx("box-leaver");
+        set(|w| w.leavers = vec![11]);
+        migrate(&mut f);
+        // -q emptied, but 11 lives elsewhere: no cutover.
+        assert_eq!(act_of(&f, "box_cutover").detail.as_deref(), Some(PENDING));
+        assert!(f.e.pending.contains_key(&f.id));
+        take();
+        f.e.run(EnforceJob::Reassert);
+        let c = calls(&take());
+        assert!(c.iter().any(|c| c.starts_with("busctl call")), "{c:?}");
+        assert!(
+            c.contains(&format!("systemctl kill {}", k_unit(&f.id))),
+            "{c:?}"
+        );
+        assert!(w().orig_alive.is_empty());
+        f.e.run(EnforceJob::Reassert);
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
+        assert!(rules().unwrap().is_empty(), "-q empty: its rule goes");
+    }
+
+    #[test]
+    fn a_q_scope_that_empties_but_lingers_still_opens_the_box() {
+        let mut f = bx("box-lingers");
+        set(|w| {
+            w.kill = Kill::Slow;
+            w.q_lingers = true;
+        });
+        migrate(&mut f);
+        land();
+        f.e.run(EnforceJob::Reassert);
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
+        assert!(w().b_pop);
+    }
+
+    #[test]
+    fn a_never_armed_box_that_drains_is_torn_down_without_a_disarm() {
+        let mut f = bx("box-drain-unarmed");
+        set(|w| w.b_kill_slow = true);
+        quarantine(&mut f);
+        arm(&mut f);
+        set(|w| w.b_pop = true);
+        write_result(&f, b"{");
+        f.e.run(EnforceJob::BoxResult {
+            id: f.id.clone(),
+            timed_out: false,
+        });
+        assert!(f.e.draining.get(&f.id).is_some_and(|a| a.cgroup_id == 0));
+        set(|w| w.b_pop = false);
+        take();
+        f.e.run(EnforceJob::Reassert);
+        let c = calls(&take());
+        assert!(!c.iter().any(|c| c.starts_with("boxes")), "{c:?}");
+        assert!(c.contains(&format!("helper start {}", f.id)), "{c:?}");
+        assert!(f.e.draining.is_empty());
+    }
+
+    #[test]
+    fn a_child_cgroup_of_an_armed_box_counts_as_boxed() {
+        let mut f = bx("box-child-cgroup");
+        migrate(&mut f);
+        // As after a restart: the box is armed, but nothing names it.
+        f.e.boxed.clear();
+        set(|w| w.boxed_sub = vec![5004]);
+        let n = names(&f).len();
+        f.e.run(EnforceJob::Quarantine {
+            id: f.id.clone(),
+            pids: vec![k(5004)],
+        });
+        assert_eq!(names(&f).len(), n);
+        assert_eq!(f.e.holds.start_time(5004).unwrap(), None);
     }
 
     #[test]
@@ -2726,7 +2933,7 @@ pub(crate) mod tests {
         set(|w| w.kill = Kill::Slow);
         migrate(&mut f);
         // The kill lands between ticks; systemd removes the empty scope.
-        set(|w| w.q_pop = false);
+        land();
         take();
         f.e.run(EnforceJob::Reassert);
         assert_eq!(names(&f).last().map(String::as_str), Some("box_open"));

@@ -308,17 +308,24 @@ Release is refused with the reason; kill it instead.
 
 #### A cutover that's still waiting
 
-Cutover sends the original SIGKILL and gives its scope five seconds to
-empty. A process stuck in the kernel can take longer, and so can a kill
-that fails after signalling part of the tree. aegisd never kills the
-box over that. The copies stay stopped, the original stays frozen with
-its drop rule, and one failed `box_cutover` with `detail` "kill sent,
-original not yet gone" goes on the record. Every 10 seconds aegisd
-sends the kill again, and the moment the scope is empty it finishes the
-cutover and opens the box. If a newcomer has joined `-q` meanwhile, it
-stops instead: the box is taken down before the kill goes out again,
-with "tree changed during migration" on the record. Until then STATE
-says `quarantined`.
+Cutover sends the original SIGKILL and gives every process of it five
+seconds to die. A process stuck in the kernel can take longer, and so
+can a kill that fails after signalling part of the tree. aegisd never
+kills the box over that. The copies stay stopped, the original stays
+frozen with its drop rule, and one failed `box_cutover` with `detail`
+"kill sent, original not yet gone" goes on the record. Every 10 seconds
+aegisd sends the kill again, to the original's processes alone: it
+moves any still alive into `aegis-incident-<id>-k.scope` and kills
+that. The moment the last of them is dead, it finishes the cutover and
+opens the box. Until then STATE says `quarantined`.
+
+It's every process of the original that counts, not the scope: one
+moved out of `-q` before the kill still holds the cutover back. And a
+newcomer that joins `-q` while the cutover waits doesn't stop it. The
+original is already dying and the copy is all that will be left, so
+the box opens anyway. The newcomer stays in `-q`, held and frozen,
+with `-q`'s drop rule kept, and the `box_cutover` entry names it in
+its `detail`.
 
 The original has had its kill by now, so you can't release it. You can
 kill the incident, which kills both scopes. The kill only counts once
