@@ -25,7 +25,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `incidents list` shows the new `boxed` state. A tree that isn't tried
   (too many boxes, too big, a process aegisd couldn't hold) gets v0.3's
   behaviour and says why. The criu dumping a tree for a migration
-  isn't scored while that migration runs; any other criu is.
+  isn't scored while that migration runs; any other criu is. To kill an
+  original that outlives its cutover, aegisd's unit keeps `CAP_KILL`
+  and its SELinux policy allows `sigkill` on every domain, nothing more.
 
 ### Security
 

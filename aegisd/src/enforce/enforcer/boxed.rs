@@ -1116,11 +1116,27 @@ impl Enforcer {
     /// SIGKILL to each of `alive` directly, by pid and start time, never
     /// through -q, which may hold a newcomer. A pid that's someone
     /// else's now is never signalled.
-    fn kill_alive(&self, id: &str, alive: &[ProcKey]) {
+    /// A failure is recorded on the incident, and goes to telemetry, once
+    /// per process and error; later ticks only log it.
+    fn kill_alive(&mut self, id: &str, alive: &[ProcKey]) {
+        let mut acts = Vec::new();
         for k in alive {
-            if let Err(e) = (self.reads.kill)(k.tgid, k.start_time_ns) {
-                eprintln!("aegisd: {id}: killing the original {}: {e}", k.tgid);
+            let Err(e) = (self.reads.kill)(k.tgid, k.start_time_ns) else {
+                continue;
+            };
+            eprintln!("aegisd: {id}: killing the original {}: {e}", k.tgid);
+            let detail = format!("original {} not killed", k.tgid);
+            let said = self.actions(id).iter().any(|a| {
+                !a.ok && a.detail.as_deref() == Some(&detail) && a.error.as_deref() == Some(&e)
+            });
+            if !said {
+                let mut a = act("box_cutover", None, vec![k.tgid], Err(anyhow!("{e}")));
+                a.detail = Some(detail);
+                acts.push(a);
             }
+        }
+        if !acts.is_empty() {
+            self.finish(id, acts, None);
         }
     }
 
@@ -3390,5 +3406,82 @@ pub(crate) mod tests {
         let esrch = |_: u32| Err(std::io::Error::from_raw_os_error(libc::ESRCH));
         let r = kill_checked(10, 110, &esrch, &|_, _| Some(true), &signal_counted);
         assert_eq!((r, signals()), (Ok(false), 0));
+    }
+
+    thread_local! {
+        static STEPS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn steps() -> Vec<&'static str> {
+        STEPS.with(|s| s.take())
+    }
+
+    #[test]
+    fn the_pidfd_is_held_before_the_check_and_the_check_before_the_signal() {
+        steps();
+        let open = |_: u32| {
+            STEPS.with(|s| s.borrow_mut().push("open"));
+            null_fd(0)
+        };
+        let same = |_: u32, _: u64| {
+            STEPS.with(|s| s.borrow_mut().push("read"));
+            Some(true)
+        };
+        let signal = |_: &std::os::fd::OwnedFd| {
+            STEPS.with(|s| s.borrow_mut().push("signal"));
+            Ok(())
+        };
+        assert_eq!(kill_checked(10, 110, &open, &same, &signal), Ok(true));
+        assert_eq!(steps(), ["open", "read", "signal"]);
+        // Gone between the check and the signal: nothing to kill.
+        let esrch = |_: &std::os::fd::OwnedFd| Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        assert_eq!(
+            kill_checked(10, 110, &null_fd, &|_, _| Some(true), &esrch),
+            Ok(false)
+        );
+        // An open that fails for another reason: an error, nothing signalled.
+        let eperm = |_: u32| Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        signals();
+        assert!(kill_checked(10, 110, &eperm, &|_, _| Some(true), &signal_counted).is_err());
+        assert_eq!(signals(), 0);
+    }
+
+    #[test]
+    fn a_real_child_is_killed_by_pid_and_a_reused_pid_is_not() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = crate::pipeline::proc_stat(pid).unwrap().1;
+        // Another process's start time at this pid: never signalled.
+        assert_eq!(kill_original(pid, start + 5_000_000_000), Ok(false));
+        assert!(child.try_wait().unwrap().is_none(), "still running");
+        assert_eq!(kill_original(pid, start), Ok(true));
+        let st = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(st.signal(), Some(libc::SIGKILL));
+        // Reaped: gone.
+        assert_eq!(kill_original(pid, start), Ok(false));
+    }
+
+    #[test]
+    fn a_failed_kill_of_an_original_is_recorded_once() {
+        let mut f = bx("box-kill-error");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        set(|w| w.kill = Kill::Errs);
+        f.e.run(EnforceJob::Reassert);
+        f.e.run(EnforceJob::Reassert);
+        let failed: Vec<_> = f
+            .incident()
+            .actions
+            .into_iter()
+            .filter(|a| a.detail.as_deref() == Some("original 10 not killed"))
+            .collect();
+        assert_eq!(failed.len(), 1, "once, however many ticks");
+        assert!(!failed[0].ok);
+        assert!(f.log().contains("Operation not permitted"));
+        assert!(f.e.pending.contains_key(&f.id));
     }
 }

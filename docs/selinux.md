@@ -70,6 +70,11 @@ labels `/usr/bin/aegisd`.
   has written the scope a unit file, on that file's label,
   `systemd_unit_file_t`. `nft` runs in its own domain,
   `iptables_t`, to add and remove the egress block.
+- **Kill an original that outlives its box's cutover,** with
+  `filesystem = "overlay"`: `sigkill`, and nothing else, on any domain,
+  with the `kill` capability for another user's process. aegisd sends
+  it through a pidfd, only after checking that the process is still the
+  one it dumped.
 - **Honeypot mode:** read `/proc/net/tcp` and `/proc/net/udp` to see
   whether the honeypot listens, write its settings into
   `/run/aegis-honeypot`, and read, list and delete in its spool. It

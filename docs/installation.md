@@ -114,7 +114,7 @@ allowlist the second kind.
 
 ## The systemd unit
 
-The unit runs aegisd as root with only six capabilities:
+The unit runs aegisd as root with only seven capabilities:
 
 | Capability            | Why                                             |
 | --------------------- | ----------------------------------------------- |
@@ -124,6 +124,7 @@ The unit runs aegisd as root with only six capabilities:
 | `CAP_SYS_PTRACE`      | read `/proc/<pid>/exe` and pid 1's root         |
 | `CAP_DAC_READ_SEARCH` | open and hash any executable, whatever its mode |
 | `CAP_NET_ADMIN`       | enforce mode: let `nft` add the egress block    |
+| `CAP_KILL`            | the box: kill an original outliving its cutover |
 
 In enforce mode aegisd asks systemd, over D-Bus, to move, freeze, thaw
 and kill a process tree, so it never writes to the cgroup tree itself

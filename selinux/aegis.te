@@ -123,6 +123,11 @@ manage_dirs_pattern(aegisd_t, aegis_log_t, aegis_log_t)
 manage_files_pattern(aegisd_t, aegis_log_t, aegis_log_t)
 logging_log_filetrans(aegisd_t, aegis_log_t, dir)
 
+# The box: SIGKILL, through a pidfd, to an original that outlives its
+# cutover, in whatever domain it runs. Nothing but sigkill, and the
+# capability for another user's process.
+domain_kill_all_domains(aegisd_t)
+
 # Enforce mode: busctl (bin_t) and systemctl, run in our domain.
 corecmd_exec_bin(aegisd_t)
 systemd_exec_systemctl(aegisd_t)

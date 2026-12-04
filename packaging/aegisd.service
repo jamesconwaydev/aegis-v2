@@ -24,7 +24,9 @@ ExecStopPost=/usr/libexec/aegis-v2/freeze-quarantine
 #                         users' included, and pid 1's root
 #   CAP_DAC_READ_SEARCH   open and hash any executable, whatever its mode
 #   CAP_NET_ADMIN         enforce mode: nft, the egress block
-CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SYS_ADMIN CAP_NET_ADMIN
+#   CAP_KILL              filesystem = "overlay": SIGKILL to an original
+#                         that outlives its cutover, whoever owns it
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SYS_ADMIN CAP_NET_ADMIN CAP_KILL
 NoNewPrivileges=yes
 # BPF memory is charged to the cgroup on 6.x; this covers older loaders
 # without handing out CAP_SYS_RESOURCE.
