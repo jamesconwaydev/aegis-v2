@@ -56,6 +56,16 @@ pub const READ_ONLY: [&str; 5] = [
 /// devpts, never the host's node.
 pub const DEV_SET: [&str; 7] = ["null", "zero", "full", "random", "urandom", "tty", "ptmx"];
 
+/// Present from the end of the check until the result is in place:
+/// the one sign a build of this run's is in progress.
+pub const BUILDING: &str = "building";
+/// Owner and mode of every node in the box's `/dev`.
+pub const DEV_UID: u32 = 0;
+pub const DEV_GID: u32 = 0;
+pub const DEV_MODE: u32 = 0o666;
+/// `F_SEAL_EXEC` (Linux 6.3): the mode can't change.
+const F_SEAL_EXEC: libc::c_int = 0x20;
+
 /// Where the box init builds the new root before it pivots into it.
 const STAGE: &str = "/mnt";
 
@@ -120,7 +130,17 @@ pub fn run_job(incidents: &Path, id: &str, host: &mut dyn Host) -> i32 {
         return finish(&dir, &r);
     }
     match job.op {
-        JobOp::Migrate => finish(&dir, &migrate(&dir, id, &job, host)),
+        JobOp::Migrate => {
+            let (r, marked) = migrate(&dir, id, &job, host);
+            let code = finish(&dir, &r);
+            // Only once the result is in place: until then a stop cleans up.
+            if marked && code == 0 {
+                if let Err(e) = std::fs::remove_file(dir.join(BUILDING)) {
+                    eprintln!("aegis-box: {BUILDING}: {e}");
+                }
+            }
+            code
+        }
         JobOp::Teardown => {
             let failed = host.teardown(&dir, id, job.keep_images);
             for f in &failed {
@@ -131,7 +151,16 @@ pub fn run_job(incidents: &Path, id: &str, host: &mut dyn Host) -> i32 {
     }
 }
 
+/// Writes the result, unless one is there already: that one may describe
+/// a live box, and a later run never speaks over it.
 fn finish(dir: &Path, r: &BoxResult) -> i32 {
+    if dir.join("result.json").exists() {
+        eprintln!(
+            "aegis-box: result.json is there already; not writing over it: {}",
+            r.error.as_deref().unwrap_or("ok")
+        );
+        return 1;
+    }
     if let Err(e) = write_json(dir, "result.json", serde_json::to_vec(r)) {
         eprintln!("aegis-box: {e}");
         return 1;
@@ -142,42 +171,37 @@ fn finish(dir: &Path, r: &BoxResult) -> i32 {
     0
 }
 
-/// The unit's `ExecStopPost`: when the helper didn't finish (timed out,
-/// killed, or couldn't answer), take down whatever a migrate built and
-/// say so in the result. `service_result` is systemd's `$SERVICE_RESULT`.
+/// The unit's `ExecStopPost`: when the helper stopped in the middle of a
+/// build (timed out, killed, or unable to answer), take down what it
+/// built and say so in the result. It acts only on this run's
+/// `building` marker, never on a box an earlier run built and answered
+/// for. `service_result` is systemd's `$SERVICE_RESULT`.
 pub fn stop_job(incidents: &Path, id: &str, service_result: &str, host: &mut dyn Host) -> i32 {
-    if service_result == "success" {
+    let dir = incidents.join(id).join("box");
+    let marker = dir.join(BUILDING);
+    if service_result == "success" || !marker.exists() {
         return 0;
     }
-    let dir = incidents.join(id).join("box");
-    let job = File::open(&dir)
-        .map_err(|e| e.to_string())
-        .and_then(|d| read_job(d.as_fd(), "job.json"));
-    let migrate = job
-        .as_ref()
-        .is_ok_and(|j| j.op == JobOp::Migrate && j.incident == id);
-    let failed = if migrate && !dir.join("result.json").exists() {
-        let left = cleanup(&dir, id, host);
-        let stage = if service_result == "timeout" {
-            Stage::Timeout
-        } else {
-            Stage::Build
-        };
-        let r = BoxResult::failure(
-            stage,
-            &format!("the helper stopped without answering ({service_result})"),
-        );
-        if let Err(e) = write_json(&dir, "result.json", serde_json::to_vec(&r)) {
-            eprintln!("aegis-box: {e}");
+    // A marker only ever exists with no result from an earlier run, so a
+    // result here is this run's answer: it got that far.
+    if dir.join("result.json").exists() {
+        return i32::from(std::fs::remove_file(&marker).is_err());
+    }
+    let left = cleanup(&dir, id, host);
+    let r = BoxResult::failure(
+        Stage::Build,
+        &format!("the helper stopped while building ({service_result})"),
+    );
+    match write_json(&dir, "result.json", serde_json::to_vec(&r)) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&marker);
         }
-        left
-    } else {
-        host.teardown(&dir, id, job.is_ok_and(|j| j.keep_images))
-    };
-    for f in &failed {
+        Err(e) => eprintln!("aegis-box: {e}"),
+    }
+    for f in &left {
         eprintln!("aegis-box: stop: {f}");
     }
-    i32::from(!failed.is_empty())
+    i32::from(!left.is_empty())
 }
 
 /// Writes `name` in `dir` whole or not at all: a temporary file, synced,
@@ -221,15 +245,45 @@ fn check(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> Result<Checked
     Ok((tree, plan, host_mounts))
 }
 
-fn migrate(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> BoxResult {
+fn migrate(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> (BoxResult, bool) {
     let t0 = Instant::now();
     let (tree, plan, host_mounts) = match check(dir, id, job, host) {
         Ok(c) => c,
-        Err(e) => return BoxResult::failure(Stage::Check, &e),
+        Err(e) => return (BoxResult::failure(Stage::Check, &e), false),
     };
+    // The marker, before anything is made; only this run can have made it.
+    let made = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(BUILDING));
+    if let Err(e) = made {
+        return (
+            BoxResult::failure(Stage::Check, &format!("{BUILDING}: {e}")),
+            false,
+        );
+    }
+    (
+        build_and_answer(dir, id, job, &tree, &plan, &host_mounts, host, t0),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_and_answer(
+    dir: &Path,
+    id: &str,
+    job: &Job,
+    tree: &Tree,
+    plan: &[(Mount, Planned)],
+    host_mounts: &[Mount],
+    host: &mut dyn Host,
+    t0: Instant,
+) -> BoxResult {
     let mut ms = BTreeMap::from([("check".to_string(), ms_since(t0))]);
     let t1 = Instant::now();
-    match build(dir, id, job, &tree, &plan, &host_mounts, host) {
+    match build(dir, id, job, tree, plan, host_mounts, host) {
         // The box is built and its init runs, holding nothing yet.
         Ok(s) => {
             ms.insert("build".into(), ms_since(t1));
@@ -485,16 +539,64 @@ pub(crate) fn sealed_copy(src: &mut File) -> Result<File, String> {
     }
     // SAFETY: a fresh descriptor nothing else owns.
     let mut m = unsafe { File::from_raw_fd(fd) };
-    std::io::copy(src, &mut m).map_err(|e| format!("copy the helper: {e}"))?;
+    let mut body = Vec::new();
+    src.read_to_end(&mut body)
+        .map_err(|e| format!("read the helper: {e}"))?;
+    // A dynamic init would load ld.so and libc from the box's root.
+    match has_interp(&body) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err("the helper is dynamically linked; the box init must be static".into())
+        }
+        Err(e) => return Err(format!("the helper: {e}")),
+    }
+    m.write_all(&body)
+        .map_err(|e| format!("copy the helper: {e}"))?;
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
     // SAFETY: fcntl on a descriptor we own.
-    if unsafe { libc::fcntl(m.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+    let add = |s: libc::c_int| unsafe { libc::fcntl(m.as_raw_fd(), libc::F_ADD_SEALS, s) };
+    // F_SEAL_EXEC where the kernel has it (6.3), so the mode is fixed too.
+    if add(seals | F_SEAL_EXEC) != 0
+        && (std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) || add(seals) != 0)
+    {
         return Err(errno("seal the copy"));
     }
     // exec refuses a file someone holds open for writing: keep a
     // read-only descriptor and drop the one that wrote it.
     File::open(format!("/proc/self/fd/{}", m.as_raw_fd()))
         .map_err(|e| format!("reopen the sealed copy: {e}"))
+}
+
+/// Whether an ELF64 little-endian file asks for a dynamic loader (a
+/// `PT_INTERP` program header). Anything else is an error.
+pub(crate) fn has_interp(elf: &[u8]) -> Result<bool, String> {
+    let at = |o: usize, n: usize| elf.get(o..o.checked_add(n)?);
+    let int = |o: usize, n: usize| -> Option<u64> {
+        Some(
+            at(o, n)?
+                .iter()
+                .rev()
+                .fold(0u64, |a, b| a << 8 | u64::from(*b)),
+        )
+    };
+    if at(0, 6) != Some(b"\x7fELF\x02\x01".as_slice()) {
+        return Err("not a 64-bit little-endian ELF file".into());
+    }
+    let (Some(off), Some(size), Some(n)) = (int(0x20, 8), int(0x36, 2), int(0x38, 2)) else {
+        return Err("truncated ELF header".into());
+    };
+    for i in 0..n {
+        let o = off
+            .checked_add(i * size)
+            .and_then(|o| usize::try_from(o).ok())
+            .ok_or("bad program header offset")?;
+        match int(o, 4) {
+            Some(3) => return Ok(true),
+            Some(_) => {}
+            None => return Err("truncated program headers".into()),
+        }
+    }
+    Ok(false)
 }
 
 const OPEN_TREE_CLONE: libc::c_uint = 1;
@@ -734,22 +836,15 @@ pub const DEV_NODES: [(&str, u32, u32); 6] = [
     ("tty", 5, 0),
 ];
 
-/// Owner, mode and label of a host `/dev` entry, read by the helper in
-/// the host's mount namespace before it forks.
+/// The SELinux label of a host `/dev` entry, read by the helper in the
+/// host's mount namespace before it forks: all the box takes from it.
 #[derive(Clone, Debug)]
 struct HostNode {
-    uid: u32,
-    gid: u32,
-    mode: u32,
     label: Option<Vec<u8>>,
 }
 
 fn host_node(p: &Path) -> Result<HostNode, String> {
-    let st = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
     Ok(HostNode {
-        uid: st.uid(),
-        gid: st.gid(),
-        mode: st.mode() & 0o7777,
         label: label_of(p)?,
     })
 }
@@ -1148,7 +1243,8 @@ fn dev(t: &OwnedFd, root: &OwnedFd, mp: &str, host: &[HostNode]) -> Result<(), S
         let n = cstr(name)?;
         let rdev = libc::makedev(*major, *minor);
         // SAFETY: a directory descriptor and a NUL-terminated name.
-        if unsafe { libc::mknodat(d.as_raw_fd(), n.as_ptr(), libc::S_IFCHR | h.mode, rdev) } != 0 {
+        if unsafe { libc::mknodat(d.as_raw_fd(), n.as_ptr(), libc::S_IFCHR | DEV_MODE, rdev) } != 0
+        {
             return Err(errno(&format!("mknod /dev/{name}")));
         }
         // SAFETY: as above; the node was just made, so it's no link.
@@ -1156,8 +1252,8 @@ fn dev(t: &OwnedFd, root: &OwnedFd, mp: &str, host: &[HostNode]) -> Result<(), S
             libc::fchownat(
                 d.as_raw_fd(),
                 n.as_ptr(),
-                h.uid,
-                h.gid,
+                DEV_UID,
+                DEV_GID,
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         } != 0
@@ -1313,6 +1409,7 @@ mod tests {
         fail_at: Option<u32>,
         created: bool,
         sys: PathBuf,
+        teardowns: u32,
     }
 
     impl Host for Fake {
@@ -1359,6 +1456,7 @@ mod tests {
             })
         }
         fn teardown(&mut self, dir: &Path, id: &str, keep: bool) -> Vec<String> {
+            self.teardowns += 1;
             crate::teardown::run_in(dir, id, keep, &self.sys)
         }
     }
@@ -1411,8 +1509,14 @@ mod tests {
                 leftover: found,
                 ..Fake::default()
             };
-            assert_eq!(run_job(&d, ID, &mut h), 0, "a written result is an answer");
-            assert_eq!(result(&b).stage, Some(Stage::Check), "{leftover}");
+            if leftover == "result.json" {
+                // Never written over: it may describe a live box.
+                assert_ne!(run_job(&d, ID, &mut h), 0);
+                assert_eq!(std::fs::read(b.join("result.json")).unwrap(), b"old");
+            } else {
+                assert_eq!(run_job(&d, ID, &mut h), 0, "a written result is an answer");
+                assert_eq!(result(&b).stage, Some(Stage::Check), "{leftover}");
+            }
             assert!(!h.created);
             let after: BTreeMap<_, _> = names(&b)
                 .into_iter()
@@ -1545,24 +1649,71 @@ mod tests {
             ("tty", 5, 0),
         ];
         assert_eq!(DEV_NODES, want);
+        // Owner and mode are fixed too: only the label comes from the host.
+        assert_eq!((DEV_UID, DEV_GID, DEV_MODE), (0, 0, 0o666));
         // With ptmx, which is a link into the box's own devpts, the set.
         let mut names: Vec<&str> = DEV_NODES.iter().map(|(n, ..)| *n).collect();
         names.push("ptmx");
         assert_eq!(names, DEV_SET);
     }
 
+    /// An ELF64 header with program headers of the given types.
+    fn elf(types: &[u32]) -> Vec<u8> {
+        let mut e = vec![0u8; 64 + 56 * types.len()];
+        e[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        e[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        e[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        e[0x38..0x3a].copy_from_slice(&(types.len() as u16).to_le_bytes());
+        for (i, t) in types.iter().enumerate() {
+            e[64 + 56 * i..68 + 56 * i].copy_from_slice(&t.to_le_bytes());
+        }
+        e
+    }
+
+    fn kernel_at_least(major: u32, minor: u32) -> bool {
+        let r = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        let mut v = r
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|x| x.parse::<u32>().unwrap_or(0));
+        (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (major, minor)
+    }
+
+    #[test]
+    fn a_dynamic_or_foreign_init_is_never_sealed_for_exec() {
+        let p = std::env::temp_dir().join(format!("aegis-box-dyn-{}", std::process::id()));
+        // PT_PHDR, PT_INTERP, PT_LOAD: it would load a libc from the box.
+        for bad in [
+            elf(&[6, 3, 1]),
+            b"#!/bin/sh\n".to_vec(),
+            b"\x7fELF".to_vec(),
+        ] {
+            std::fs::write(&p, &bad).unwrap();
+            assert!(sealed_copy(&mut File::open(&p).unwrap()).is_err());
+        }
+        std::fs::remove_file(&p).unwrap();
+    }
+
     #[test]
     fn the_init_runs_from_a_sealed_copy() {
         let p = std::env::temp_dir().join(format!("aegis-box-seal-{}", std::process::id()));
-        std::fs::write(&p, b"\x7fELF not really").unwrap();
+        std::fs::write(&p, elf(&[1, 2])).unwrap();
         let mut c = sealed_copy(&mut File::open(&p).unwrap()).unwrap();
         let mut got = Vec::new();
         c.read_to_end(&mut got).unwrap();
-        assert_eq!(got, b"\x7fELF not really");
+        assert_eq!(got, elf(&[1, 2]));
         // SAFETY: fcntl on a descriptor we own.
         let seals = unsafe { libc::fcntl(c.as_raw_fd(), libc::F_GET_SEALS) };
         let want = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
         assert_eq!(seals & want, want);
+        // From 6.3 the mode can't change either: no chmod through /proc/1/exe.
+        if kernel_at_least(6, 3) {
+            assert_ne!(seals & F_SEAL_EXEC, 0);
+            let r = std::fs::set_permissions(
+                format!("/proc/self/fd/{}", c.as_raw_fd()),
+                std::fs::Permissions::from_mode(0o644),
+            );
+            assert!(r.is_err());
+        }
         // Opened again for writing, as /proc/1/exe could be: no write lands.
         let w = OpenOptions::new()
             .write(true)
@@ -1601,9 +1752,10 @@ mod tests {
         assert!(root.join("inside/file").is_file());
         // An existing one is opened, not made again.
         target(&r, "/inside/made", false).unwrap();
-        // Magic links aren't followed.
-        std::os::unix::fs::symlink("/proc/self/root", root.join("magic")).unwrap();
-        assert!(openat2(&r, "magic/etc", libc::O_PATH).is_err());
+        // Magic links aren't followed, even where /proc is reachable.
+        let slash = open_dir(Path::new("/")).unwrap();
+        let e = openat2(&slash, "proc/self/root/etc", libc::O_PATH).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1623,43 +1775,136 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_stop_backstop_cleans_up_a_migrate_that_never_answered() {
-        // success: nothing to do.
-        let d = incidents("stop-ok", ID, &job(ID, JobOp::Migrate));
-        let b = d.join(ID).join("box");
+    /// Every file under `b` with its contents.
+    fn files(b: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![b.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            for e in std::fs::read_dir(&p).unwrap() {
+                let e = e.unwrap().path();
+                let k = e.strip_prefix(b).unwrap().to_string_lossy().into_owned();
+                if e.is_dir() {
+                    stack.push(e.clone());
+                    out.insert(k + "/", Vec::new());
+                } else {
+                    out.insert(k, std::fs::read(&e).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// A box built and answered for: what a live, armed box leaves.
+    fn a_live_box(b: &Path) {
         std::fs::write(b.join("upper.img"), "img").unwrap();
-        assert_eq!(stop_job(&d, ID, "success", &mut Fake::default()), 0);
-        assert!(b.join("upper.img").exists());
-        // timeout, no result: the build is removed and the result says so.
+        std::fs::write(b.join("mounts.json"), "{}").unwrap();
+        std::fs::create_dir_all(b.join("upper/u/0")).unwrap();
+        std::fs::create_dir_all(b.join("criu")).unwrap();
+        let ok = BoxResult {
+            ok: true,
+            init_pid: 5001,
+            init_start_time_ns: 12,
+            cgroup_id: 8812,
+            ..BoxResult::default()
+        };
+        std::fs::write(b.join("result.json"), serde_json::to_vec(&ok).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_failing_rerun_leaves_a_live_box_untouched() {
+        let d = incidents("live", ID, &job(ID, JobOp::Migrate));
+        let b = d.join(ID).join("box");
+        a_live_box(&b);
+        let before = files(&b);
         let sys = d.join("sys");
         std::fs::create_dir_all(&sys).unwrap();
-        std::fs::create_dir_all(b.join("criu")).unwrap();
         let mut h = Fake {
-            sys: sys.clone(),
+            leftover: leftover_in(&b, ID, &sys, ""),
+            sys,
             ..Fake::default()
         };
+        assert!(h.leftover.is_some());
+        // The re-run refuses without a word in result.json, and its unit's
+        // stop backstop does nothing either.
+        assert_ne!(run_job(&d, ID, &mut h), 0);
+        for r in ["exit-code", "timeout", "signal"] {
+            assert_eq!(stop_job(&d, ID, r, &mut h), 0);
+        }
+        assert_eq!(files(&b), before);
+        assert_eq!(h.teardowns, 0);
+        assert!(!h.created);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_helper_killed_after_its_result_leaves_the_box_untouched() {
+        let d = incidents("answered", ID, &job(ID, JobOp::Migrate));
+        let b = d.join(ID).join("box");
+        a_live_box(&b);
+        // Killed between the result's rename and the marker's removal.
+        std::fs::write(b.join(BUILDING), "").unwrap();
+        let mut before = files(&b);
+        before.remove(BUILDING);
+        let mut h = Fake::default();
+        assert_eq!(stop_job(&d, ID, "signal", &mut h), 0);
+        assert_eq!(files(&b), before);
+        assert_eq!(h.teardowns, 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_helper_killed_mid_build_is_cleaned_up_with_a_failure() {
+        let d = incidents("midbuild", ID, &job(ID, JobOp::Migrate));
+        let b = d.join(ID).join("box");
+        std::fs::write(b.join(BUILDING), "").unwrap();
+        std::fs::write(b.join("upper.img"), "img").unwrap();
+        std::fs::write(b.join("mounts.json"), "{}").unwrap();
+        std::fs::create_dir_all(b.join("upper")).unwrap();
+        std::fs::create_dir_all(b.join("criu")).unwrap();
+        let sys = d.join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        let mut h = Fake {
+            sys,
+            ..Fake::default()
+        };
+        // A clean stop is not a reason.
+        assert_eq!(stop_job(&d, ID, "success", &mut h), 0);
+        assert!(b.join("upper.img").exists());
         assert_eq!(stop_job(&d, ID, "timeout", &mut h), 0);
+        assert_eq!(h.teardowns, 1);
         assert_eq!(
             names(&b),
             BTreeSet::from(["job.json".to_string(), "result.json".to_string()])
         );
-        assert_eq!(result(&b).stage, Some(Stage::Timeout));
-        // A result already written is kept; the box is still taken down.
-        std::fs::create_dir_all(b.join("criu")).unwrap();
-        let before = std::fs::read(b.join("result.json")).unwrap();
-        assert_eq!(stop_job(&d, ID, "signal", &mut h), 0);
-        assert_eq!(std::fs::read(b.join("result.json")).unwrap(), before);
-        assert!(!b.join("criu").exists());
-        // A teardown job that failed keeps its image.
-        let d2 = incidents("stop-td", ID, &job(ID, JobOp::Teardown));
-        let b2 = d2.join(ID).join("box");
-        std::fs::write(b2.join("upper.img"), "img").unwrap();
-        assert_eq!(stop_job(&d2, ID, "exit-code", &mut h), 0);
-        assert!(b2.join("upper.img").exists());
-        assert!(!b2.join("result.json").exists());
+        let r = result(&b);
+        assert!(!r.ok);
+        assert_eq!(r.stage, Some(Stage::Build));
         std::fs::remove_dir_all(&d).unwrap();
-        std::fs::remove_dir_all(&d2).unwrap();
+    }
+
+    #[test]
+    fn a_finished_run_leaves_no_marker() {
+        for fail_at in [None, Some(0), Some(1)] {
+            let d = incidents("marker", ID, &job(ID, JobOp::Migrate));
+            let b = d.join(ID).join("box");
+            let sys = d.join("sys");
+            std::fs::create_dir_all(&sys).unwrap();
+            let mut h = Fake {
+                fail_at,
+                sys,
+                ..Fake::default()
+            };
+            assert_eq!(run_job(&d, ID, &mut h), 0);
+            assert!(!b.join(BUILDING).exists(), "{fail_at:?}");
+            assert!(b.join("result.json").exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        // A marker left by an earlier run is a leftover: refused, kept.
+        let d = incidents("marker2", ID, &job(ID, JobOp::Migrate));
+        let b = d.join(ID).join("box");
+        std::fs::write(b.join(BUILDING), "").unwrap();
+        assert!(leftover_in(&b, ID, &d, "").is_some());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
