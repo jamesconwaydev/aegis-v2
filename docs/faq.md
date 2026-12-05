@@ -29,6 +29,11 @@ Then allowlist what caught it, so it doesn't happen again. The process
 stays in its quarantine scope until it exits; see the
 [threat model](threat-model.md#a-released-process-stays-in-the-quarantine-slice).
 
+A boxed tree is different: its original was killed when the copy took
+over, so there's nothing on the host to give back. Kill the box, then
+merge what it wrote that you want to keep; see
+[merging and discarding a box](merge.md).
+
 ## How is it different from Falco or Tracee?
 
 Those emit an alert per rule match. Aegis adds signals up per process
@@ -50,8 +55,9 @@ all of these.
 
 aegisd runs on the host and sees processes inside containers too, since
 the probes are in the kernel. Binaries inside containers never verify,
-so allowlists don't apply to them. See the
-[threat model](threat-model.md#containers).
+so allowlists don't apply to them. A tree in a container is never
+copied into a [box](box.md); it's held and frozen like any other. See
+the [threat model](threat-model.md#containers).
 
 ## How much does it cost to run?
 
@@ -77,6 +83,27 @@ then keeps running for an hour by default, everything it sends goes to
 a local honeypot, and the incident fills up with the names it looked
 up, the logins it tried, the commands it ran and what it sent. [Honeypot mode](honeypot.md)
 covers it.
+
+## Can I see what a caught process would have written?
+
+Yes, from v0.4.0. Set `filesystem = "overlay"` under `[quarantine]`
+and reload aegisd. A quarantined tree is then frozen, copied into a box
+with criu, and the copy runs on. It reads your files, and everything it
+writes lands in an image in the incident directory.
+`aegisctl incidents diff <id>` lists the changes, and you discard them
+or merge back the ones you want. [The box](box.md) covers it, including
+which trees it can't take.
+
+## Is the box safe to run?
+
+Safer than letting the tree run, and less safe than freezing it. The
+copy runs in its own namespaces, over an overlay, under a kernel policy
+that refuses it mounts, devices, host processes and host sockets, and
+its writes never reach your files. But criu, which makes the copy, runs
+as root and unconfined while it reads the caught tree's state, so a
+criu bug the tree can trigger is root on your host. And a copy that
+runs has more of the kernel to attack than a frozen tree. The
+[threat model](threat-model.md#the-box) lists the rest.
 
 ## Is the honeypot safe to run?
 
@@ -119,9 +146,9 @@ never contacts anything else.
 ## Why does the package require `criu` and `nftables`?
 
 Enforce mode uses `nftables` to cut a quarantined tree off the network,
-and in honeypot mode to redirect it.
-`criu` is for live migration, planned for v0.4.0; nothing uses it
-yet.
+and in honeypot mode to redirect it. `criu` copies a quarantined tree
+into a box with `filesystem = "overlay"`. With the default, `"refuse"`,
+nothing runs it.
 
 ## Why is the eBPF code GPL?
 

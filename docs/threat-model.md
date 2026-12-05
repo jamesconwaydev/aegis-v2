@@ -1,10 +1,10 @@
 # Threat model
 
-Read this before you rely on Aegis v0.3.
+Read this before you rely on Aegis v0.4.
 
 ## What it's for
 
-Aegis v0.3 detects common post-exploitation behaviour on a Rocky Linux
+Aegis v0.4 detects common post-exploitation behaviour on a Rocky Linux
 10 host and records it as incidents:
 
 - running a dropped payload from a temp directory
@@ -24,7 +24,9 @@ which. With `network = "honeypot"` (from v0.3.0) the quarantined tree
 isn't frozen at once: it keeps running for an observation window with
 its network sent to a local honeypot, and is frozen when the window
 ends. [Honeypot mode](#honeypot-mode) below covers what that does and
-doesn't contain. It never
+doesn't contain. With `filesystem = "overlay"` (from v0.4.0) the frozen
+tree is copied into a box and the copy runs on there, its writes kept
+in an image; [the box](#the-box) below covers that. It never
 kills anything unless you run `aegisctl incidents kill`. It never acts
 on pid 1, on aegisd, or on any ancestor of the tree, so the shell or
 service a payload came from is left alone.
@@ -271,8 +273,9 @@ release it.
 Once held, a process can't write through any file descriptor. Whatever
 it wrote before that is on disk, and a shared writable memory mapping
 it already had isn't a write the hook sees, so data written through one
-before the freeze lands too. There's no overlay to throw those writes
-away yet; that's the box planned for v0.4.0.
+before the freeze lands too. The box doesn't change that: it copies a
+tree that's already frozen, so what it wrote before the hold is on
+disk, not in the box.
 
 ### A restart lifts the holds
 
@@ -449,6 +452,138 @@ frames everything here. The gaps:
   (KVM, vhost, VFIO) fire on an eventfd that's already readable when
   it's registered, and any process may create one that way, so the
   write gives the tree nothing it didn't already have.
+
+### The box
+
+`filesystem = "overlay"` lets a caught tree run on, as a copy, inside
+a box: its own mount, PID, network, IPC, UTS and cgroup namespaces, a
+root filesystem that overlays the host's, and a kernel policy keyed to
+its scope. [The box](box.md) describes what it does. This is what it
+costs and what it doesn't contain.
+
+None of it is a defence against root.
+[A root attacker can stop it](#a-root-attacker-can-stop-it): a kernel
+exploit, a bug in criu, or root on the host outside the box defeats
+the box, as each defeats the hold.
+
+**criu runs as root, unconfined, on a hostile tree's state.** To copy
+a tree, the helper runs criu with every capability, in `aegis_box_t`,
+an unconfined SELinux domain, with no seccomp filter and no
+`NoNewPrivileges`, since any of those would carry over into the
+restored tree for good. criu then reads and rebuilds everything the
+tree had: its memory, descriptors, sockets, credentials and labels.
+The tree is hostile by then. A bug in criu that the tree can trigger
+is root on the host. What stays tight is who can start the helper:
+only systemd, as `aegis-box@<id>.service`, and only `aegisd_t` and
+root may ask it to. aegisd itself gains no capability and never runs
+criu. [SELinux](selinux.md#the-box-helper-aegis_box_t) has the policy.
+
+**How it compares with the hold.** For a root tree, the box is
+stronger in some ways and weaker in others.
+
+- Stronger: a boxed process can't reach a host process, a host socket
+  or a cgroup file at all, and nothing depends on catching each fork,
+  since whatever is born in the box's scope is boxed. The PID
+  namespace is the first line: a host process isn't there to name, and
+  a pidfd for one, passed in, fails with `EINVAL` before the policy is
+  asked. The policy is the second line.
+- Weaker: a held tree is frozen or, in honeypot mode, can't fork
+  unheld or write. A boxed tree runs, forks and writes, so it has far
+  more of the kernel to attack.
+
+The policy refuses a boxed process mounts of every kind, `bpf()`,
+modules and kexec, keyrings, io_uring credentials and polling threads,
+new user namespaces, any socket but IPv4, IPv6 and unix, unix connects
+and sends to a socket made outside its box, block devices and every
+character device but the box's few, device nodes, ptrace and signals
+to anything outside its box, and `CLONE_INTO_CGROUP`. Root in the box
+keeps its capabilities on paper, but the policy refuses
+`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`,
+`CAP_SYS_TIME`, `CAP_SYS_PACCT`, `CAP_SYS_TTY_CONFIG`, `CAP_SYS_NICE`,
+`CAP_NET_ADMIN`, `CAP_MKNOD`, `CAP_SYSLOG`, `CAP_AUDIT_CONTROL`,
+`CAP_MAC_ADMIN`, `CAP_MAC_OVERRIDE`, `CAP_BPF`, `CAP_PERFMON`,
+`CAP_CHECKPOINT_RESTORE` and `CAP_WAKE_ALARM` whenever the process
+acts with its own credentials, and `CAP_DAC_READ_SEARCH` in the two
+calls that open a file by handle. The overlay acts with its mounter's
+credentials when it makes a whiteout or copies a file up, and the
+policy lets that through.
+
+What a boxed tree can still do, or what it costs you:
+
+- **It runs.** Until its window ends it can read whatever its user
+  could read on the host, root's files included for a root tree, and
+  use CPU and memory up to its limits.
+- **A dump can crash the original.** The tree was judged hostile
+  already; for a false positive, the cost is what `kill` would have
+  cost. While criu dumps the tree, its scope is thawed, because criu
+  needs it to be, for the length of the dump (under a second in
+  testing). The tasks stay stopped under ptrace and held throughout,
+  and run only criu's code.
+- **No hard memory limit.** Past its `memory.high` a box is slowed,
+  then frozen early; Aegis never OOM-kills it. If the whole host runs
+  out of memory, the kernel may still kill a boxed process, and that
+  process is lost.
+- **After a crash of aegisd, a moment without the policy.** The policy
+  lives in the kernel only while aegisd's programs are loaded.
+  `freeze-quarantine` freezes every box after any stop, but between
+  aegisd's exit and that freeze a box runs without its policy. An
+  unprivileged tree is still held by the namespaces and the overlay.
+  A root tree in that moment can mount or make a device node, which is
+  a way out. An observed tree in honeypot mode has the same moment, so
+  this is no worse; [a restart lifts the holds](#a-restart-lifts-the-holds)
+  describes it.
+- **Core dumps leave the box.** The kernel hands a crashing process's
+  core to the host's `core_pattern` helper, systemd-coredump on Rocky,
+  which runs on the host and writes the core there. A boxed process
+  that crashes, or makes itself crash, gets its memory written to the
+  host's coredump store.
+- **FIFOs on read-only mounts still open.** A mount the tree had
+  read-only stays in the box as it was, and writing to a FIFO doesn't
+  need a writable filesystem. If a host process reads a FIFO on such a
+  mount, a boxed process can write to it.
+- **Live files read stale.** The box overlays your live filesystem. A
+  file the host changes while the box runs may read old or
+  inconsistent inside it; `rpm` and `dnf` in a box can give wrong
+  answers after the host's next transaction. The host is never
+  touched by it.
+- **Some trees aren't boxed,** and stay frozen as in v0.2:
+  containers, sandboxed services, confined SELinux domains and the
+  rest of the list in [the box](box.md#what-doesnt). Processes that
+  left the tree before the freeze were never in it.
+- **A changed file on a filesystem only the tree had** can be read in
+  `diff` but not merged, and two views of one host directory become two
+  overlays that can disagree. Both need a mount namespace of the tree's
+  own, which v0.4.0 doesn't box, so neither happens yet.
+- **Connections and outside ends.** Established TCP connections come
+  back closed. Pipes, terminals and sockets to processes outside the
+  tree are replaced by a silent peer that takes writes and never
+  answers.
+- **Stealth is best effort, and worse than the hold's.** The
+  original's parent sees it killed at cutover. PID 1 in the box isn't
+  systemd, the host's other processes vanish from `ps`, `mountinfo`
+  shows overlays, and the interface and addresses aren't the host's.
+  A `SIGCONT` handler fires once, when the box opens. A capability the
+  policy refuses fails though `/proc/self/status` lists it. Host
+  daemons stop answering on their sockets. The pause while it moves is
+  long enough to measure: hundreds of milliseconds for a small tree,
+  more for a big one.
+- **A boxed service is restarted outside the box.** Killing a service's
+  main process at cutover looks to systemd like a crash, so it restarts
+  the unit under its `Restart=` policy, on the host. A unit with
+  `Restart=no` goes inactive.
+- **HTTPS with its own trust.** In honeypot mode the honeypot's CA is
+  added to the box's system bundle. Clients with a bundle of their own
+  (certifi, pinned certificates) still fail the handshake.
+- **Nothing watches the honeypot's box listeners.** If the honeypot is
+  down, a box talks to nothing. It stays contained; what it sent isn't
+  recorded.
+- **Merge trusts the clock.** A host change whose ctime is at or
+  before the incident's baseline, because the clock was stepped back,
+  isn't seen as a conflict. Hard links in the box merge as separate
+  files.
+- **Kept images hold secrets.** With `[box] keep_images = true`,
+  `box/criu/` keeps everything the tree had in memory. Box images and
+  incidents are never deleted for you.
 
 ### Devices and sockets a held tree can't use
 

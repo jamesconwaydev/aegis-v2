@@ -39,14 +39,14 @@ for you to decide.
 I built it for my own Rocky Linux servers. It's Rust, it ships as an RPM
 with its own SELinux policy, and it starts out only watching.
 
-![Aegis v2 running its lab on a Rocky Linux 10 test VM: a copy of bash in /tmp scans loopback, its child attaches strace to a throwaway service, and at a score of 110 enforce mode quarantines the tree in honeypot mode. It keeps running, looks up c2.example, sends it an HTTP request and writes to a raw port, and the incident lists all three sessions before the tree is killed.](assets/lab.gif)
+![Aegis v2 running its lab on a Rocky Linux 10 test VM: a copy of bash in /tmp scans loopback, its child attaches strace to a throwaway service, and at a score of 110 enforce mode quarantines the tree and copies it into a box. The copy writes a second stage and a login hook, neither of which reaches the host; incidents diff lists both, and the box is killed, dry-run merged and discarded.](assets/lab.gif)
 
 That's a real run of [`examples/lab/run.sh`](examples/lab) on a Rocky
 10 VM. It uses copies of the host's own bash and strace, never leaves
-the box, and cleans up after itself, so you can run it on a test VM and
-watch the same thing happen. This run is in enforce mode with the
-honeypot on, so the caught tree keeps talking and you see what it
-said. With the default `network = "drop"` the tree is frozen and cut
+the VM, and cleans up after itself, so you can run it on a test VM and
+watch the same thing happen. This run is in enforce mode with the box
+on: the caught tree carries on as a copy, and what it writes lands in
+the box instead of on your disk. By default the tree is frozen and cut
 off instead, and in audit mode you get the same incident with nothing
 touched.
 
@@ -114,6 +114,14 @@ a held tree waits for one of two commands: `aegisctl incidents release
   up, the passwords it tried, the commands it typed, a pcap, and a STIX
   bundle for your threat intel platform. Then it's frozen.
   [Honeypot mode](docs/honeypot.md) has the details.
+- **Or lets it write, to a copy of your disk.** Set
+  `filesystem = "overlay"` and criu copies the frozen tree into a box:
+  its own namespaces, your filesystem underneath, and an image in the
+  incident directory on top. The copy runs on and its writes land in
+  the image. `aegisctl incidents diff` shows you what it changed, and
+  you discard it or merge back what you trust. It costs something:
+  criu runs as root on the caught tree's state, and most packaged
+  services aren't boxed. [The box](docs/box.md) has both.
 - **Runs tight.** Six capabilities instead of all of them, a read-only
   filesystem outside its own state, socket and log directories, its own
   SELinux domain, and a control socket that answers root only. `/etc`
@@ -141,8 +149,8 @@ The [threat model][wiki-threat] lists every known gap and why it's there.
 ## Documentation
 
 Everything lives in the [wiki][wiki]: installation and uninstalling,
-configuration, scoring and baselining, honeypot mode, reading
-incidents, telemetry, `aegisctl`, SELinux, the threat model,
+configuration, scoring and baselining, honeypot mode, the box,
+reading incidents, telemetry, `aegisctl`, SELinux, the threat model,
 troubleshooting and the
 [roadmap](docs/roadmap.md). The same pages are in [`docs/`](docs),
 versioned with each release.

@@ -17,9 +17,9 @@ temp directory, a scan of the local network, an attach to a running
 service. Aegis adds the links of a chain together, per process and
 across a process tree, and only speaks up when the total is high.
 
-## What v0.3 is
+## What v0.4 is
 
-v0.3 has two modes. **Audit mode**, the default, computes every
+v0.4 has two modes. **Audit mode**, the default, computes every
 decision, records it, and acts on none of them. Its verdicts are
 `would_throttle` and `would_quarantine`: what enforce mode would do.
 
@@ -32,8 +32,14 @@ From v0.3.0 a quarantine can watch before it freezes. With
 `network = "honeypot"`, the caught tree keeps running, held, for an hour by default,
 with every connection it makes answered by a honeypot on loopback, and
 the incident collects what it tried. Then it's frozen. See
-[honeypot mode](honeypot.md). The overlay box comes later; see the
-[roadmap](roadmap.md).
+[honeypot mode](honeypot.md).
+
+From v0.4.0 a quarantine can also let the tree write. With
+`filesystem = "overlay"`, the frozen tree is copied into a box and the
+copy runs on there: it reads your files, and its writes land in an
+image in the incident directory instead. You read what it changed
+afterwards, and discard it or merge back what you trust. See
+[the box](box.md).
 
 ## Concepts
 
@@ -95,6 +101,14 @@ detail.
 In [honeypot mode](honeypot.md) the freeze waits. The held tree runs
 on with its network redirected to the honeypot until its window ends,
 and only then is frozen.
+
+In a [box](box.md) the freeze comes first. criu copies the frozen tree
+into its own namespaces, over an overlay of the host's filesystem, and
+once the copy is checked the original is killed and the copy let run.
+Its scope is `aegis-incident-<id>-b.scope`, and a kernel policy keyed
+to that scope keeps it off the host: no mounts, no signals or ptrace
+to a host process, no host unix sockets, no devices but a few, and no
+network but its own loopback or the honeypot.
 
 Both are transient systemd scopes, delegated (`Delegate=yes`) so
 systemd lets aegisd move later processes into them; the cgroups stay

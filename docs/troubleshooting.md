@@ -373,6 +373,78 @@ there. HTTPS clients that check certificates fail the handshake, and
 IPv6 goes nowhere. [Honeypot mode](honeypot.md#limits) lists what it
 can't do.
 
+## The box
+
+### A tree wasn't boxed
+
+With `filesystem = "overlay"`, `aegisctl incidents list` says
+`quarantined` where you expected `boxed`. The tree fell back, and the
+incident says why. Look at its actions:
+
+```sh
+sudo aegisctl incidents show <id>
+```
+
+The first failed one is the reason. A failed `box` means aegisd never
+started the helper, and the tree got what v0.3.0 would have given it
+for your `network` setting. A failed `box_check`, `box_build`,
+`box_dump`, `box_restore` or `box_verify` means the helper tried and
+stopped there, and the tree is back where it was before: held, frozen
+and cut off. The helper's own log has more, criu's last lines
+included:
+
+```sh
+sudo journalctl -u aegis-box@<id>
+```
+
+What the error tends to say:
+
+- `[box] max_incidents`: that many boxes are running already. Kill
+  one you're done with, or raise the setting.
+- `don't fit under [box] max_memory_mb`, or `the host has ... MiB
+  available`: the tree is too big for a box, or the host too short of
+  memory for a second copy right now.
+- `a process in the tree could not be held`: aegisd boxes only a tree
+  it holds all of.
+- `a member runs confined (httpd_t, pid ...)`: a process is in a
+  confined SELinux domain. Only `unconfined_t` and
+  `unconfined_service_t` trees are boxed.
+- `the tree has its own mount namespace, as a sandboxed service does`:
+  a service with `PrivateTmp=` or any other mount sandboxing. Not
+  boxed in v0.4.0.
+- `runs from a memfd`, `has an io_uring`, `is being traced`, `has SysV
+  shared memory mapped`, `runs in a container`: classes the box can't
+  take; [the box](box.md#what-doesnt) lists them all.
+- `tty: No task found with sid` at `box_restore`: the tree's controlling
+  terminal belongs to a shell outside it. A command started from an
+  interactive shell can't be boxed; one that detached itself can.
+- `there isn't room for the image, the dump and 1 GiB to spare`: free
+  space on `/var/lib/aegis-v2`.
+- `criu: No such file or directory`: criu is gone. `dnf install criu`.
+- An error naming `aegis-honeypot-netns.service`: honeypot mode needs
+  the box's namespace and socket; see
+  [turning on the box](installation.md#turning-on-the-box).
+
+Every one of these leaves the tree contained. Release it or kill it as
+you would any quarantine, unless the failed stage says
+`not resumable`: then criu had its hands on the original, and only
+kill works.
+
+### A box froze before its window ended
+
+Its `box_close` says why. `memory bound` means the tree grew to a
+quarter past its `memory.high`; if it's a tree you trust, give the
+next one more room with `[box] max_memory_mb`. `filesystem mode changed`
+or `audit mode` means a reload. Nothing in a frozen box was killed;
+`diff` still works.
+
+### Merge or discard says the image is still mounted
+
+Right after `aegisctl incidents kill`, the helper is still unmounting
+the box's image. Give it a second and run the command again. If it
+keeps saying so, `systemctl status aegis-box@<id>` shows whether the
+teardown failed.
+
 ## A tree is still frozen after uninstalling
 
 Removing the package while a tree was quarantined or throttled leaves

@@ -136,8 +136,9 @@ systemctl enable --now aegisd
 aegisctl status
 ```
 
-`status` shows `mode audit`, lists 24 programs (nine probes and the
-15 hold programs), and has an `events` counter that climbs. If it says
+`status` shows `mode audit`, lists 47 programs (nine probes, the 15
+hold programs and the 23 of the box policy), and has an `events`
+counter that climbs. If it says
 aegisd isn't running, see
 [troubleshooting](troubleshooting.md#aegisd-wont-start).
 

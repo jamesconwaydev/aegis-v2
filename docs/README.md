@@ -1,6 +1,6 @@
 # Aegis v2 documentation
 
-These pages describe v0.3 (currently v0.3.0). Where a page mentions
+These pages describe v0.4 (currently v0.4.0). Where a page mentions
 something later releases will add, it says so and links to the
 [roadmap](roadmap.md).
 
@@ -26,10 +26,12 @@ something later releases will add, it says so and links to the
 - [Telemetry](telemetry.md): the journald, JSON-lines and OTLP outputs,
   field by field.
 - [aegisctl](aegisctl.md): every command, flag and exit code.
+- [The box](box.md): letting a caught tree run on as a copy, its
+  writes kept off your disk, and what it costs.
 - [Merging and discarding a box](merge.md): putting what a boxed tree
   wrote back on the host, path by path, or deleting it.
-- [SELinux](selinux.md): the `aegisd_t` and `aegis_honeypot_t` domains
-  and the one boolean.
+- [SELinux](selinux.md): the `aegisd_t`, `aegis_honeypot_t` and
+  `aegis_box_t` domains and the one boolean.
 
 ## Knowing its limits
 

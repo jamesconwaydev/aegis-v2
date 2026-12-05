@@ -47,9 +47,9 @@ LSM is enabled and `nft` is installed. The
 v0.2.1 to v0.2.3 were fixes: the gaps an nftables reload opened, a TLS
 trust store update, and what the first fuzzing run found.
 
-## v0.3: the honeypot (current)
+## v0.3: the honeypot (shipped)
 
-v0.3.0 is the current release. It adds a second kind of quarantine,
+v0.3.0 added a second kind of quarantine,
 for when you'd rather watch a caught tree than freeze it on the spot.
 `network = "drop"` is still the default and still does exactly what
 v0.2 did. See [honeypot mode](honeypot.md) for the whole of it; in
@@ -71,20 +71,48 @@ short:
 - **A tighter hold, in both modes.** A held tree can no longer create
   packet or netlink sockets, or open tun, macvtap, kvm or vhost devices.
 
-What v0.3 doesn't do: give the tree a filesystem of its own. Writes are
+What v0.3 didn't do: give the tree a filesystem of its own. Writes are
 still refused, so a payload that writes before it calls out stops
-there, and whatever it wrote before the hold is on disk.
+there.
 
-## v0.4.0: live migration (planned)
+## v0.4: the box (current)
 
-- **CRIU live migration** of a flagged process tree into a box: a
-  disk-backed overlay filesystem and its own network namespace, so its
-  writes never reach the real disk.
-- **Containers quarantined in place.**
-- **Release & Merge:** discard a boxed process, or, for a false
-  positive, review its file changes and merge them back to the host.
-- **`aegisctl top`:** a live view of scores and incidents.
-- **Retention** for incident data.
+v0.4.0 is the current release. It adds a third thing a quarantine can
+do with a tree: copy it into a box and let the copy run. The default,
+`filesystem = "refuse"`, is v0.3.0 exactly. See [the box](box.md) for
+the whole of it; in short:
+
+- **The tree runs on, as a copy.** With `filesystem = "overlay"`,
+  criu copies the frozen tree into a box with its own namespaces and a
+  root filesystem that overlays the host's. The original is killed
+  only once the copy is checked and contained.
+- **Its writes stay in the box,** in a size-capped image in the
+  incident directory, which outlives the box, aegisd and a reboot.
+- **Its network is the honeypot, or nothing.** In honeypot mode the box
+  reaches the honeypot through a network namespace with no way out,
+  and trusts the honeypot's CA. Otherwise it has a loopback and nothing
+  else.
+- **You decide what it keeps.** `aegisctl incidents diff` lists what it
+  changed, `merge` puts back the changes you approve, path by path,
+  and `discard` deletes the rest.
+
+What v0.4 doesn't box: sandboxed services, which is most packaged
+ones, trees in a confined SELinux domain, and containers. Those are
+held, frozen and cut off, as a v0.2 quarantine is.
+
+## v0.5.0 (planned)
+
+- **Containers quarantined in place.** A tree inside a container is
+  never boxed: it's held and frozen like any other quarantined tree.
+  v0.5.0 is planned to act on the container itself.
+
+## Not scheduled
+
+- **`aegisctl top`,** a live view of scores and incidents. It isn't
+  small once the box exists, and nothing else waits on it.
+- **Retention** for incident data. It has to define when an incident is
+  closed and never prune changes nobody has merged or discarded, which
+  is a design of its own.
 
 ## v1.0.0 (planned)
 

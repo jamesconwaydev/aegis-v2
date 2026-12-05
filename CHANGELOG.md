@@ -4,7 +4,23 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - Unreleased
+
+A v0.3 quarantine refused every file write, so a payload that wrote
+before it called home died at the write, and you never saw either.
+v0.4.0 adds the box. With `filesystem = "overlay"`, aegisd freezes the
+caught tree as before, then a helper copies it with criu into a box of
+its own: its own namespaces, your filesystem underneath, and an image
+in the incident directory on top. The original is killed once the copy
+is checked, and the copy runs on, reading your files and writing to
+the image. Afterwards `aegisctl incidents diff` shows what it changed,
+and you discard it or merge back what you trust. It's opt-in:
+`filesystem = "refuse"` is the default and is v0.3.0 exactly.
+
+**Upgrading from 0.3.x.** Nothing to migrate. The package adds the box
+helper and three units and enables none of them. Your `config.toml` is
+kept, so `filesystem` stays `"refuse"` and `[box]` takes its defaults
+until you change them.
 
 ### Added
 
@@ -26,9 +42,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (too many boxes, too big, a process aegisd couldn't hold) gets v0.3's
   behaviour and says why. While a migration runs, its helper's own
   criu isn't scored, the one dumping the tree and the one restoring it
-  in the box; any other criu is. To kill an original that outlives its
+  in the box, and the `criu check` the helper runs first: only the
+  packaged criu, verified by rpm or a pin, with nothing preloaded or
+  attached, run by the helper in that migration's own unit or box
+  scope, matched by the kernel's cgroup id and not by name. Its forks,
+  the copies among them, are scored as usual, and so is any other
+  criu. Root that puts itself in one of those cgroups and runs criu
+  gets through; root can do worse already. To kill an original that outlives its
   cutover, aegisd's unit keeps `CAP_KILL` and its SELinux policy allows
   `sigkill` on every domain, nothing more.
+- What runs in a box belongs to its incident. aegisd knows each box by
+  its `-b` scope's cgroup, so a copy that scans or drops a payload is
+  scored and lands on the incident's timeline under its own pid. It's
+  recorded and nothing more: the box already contains it, so it is
+  never given a scope of its own.
 - A box now ends without killing anything: at the end of
   `auto_expire_seconds`, at its `memory.high` plus a quarter, or at the
   next tick after a reload to `filesystem = "refuse"` or audit mode,
@@ -37,7 +64,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   incident. aegisd freezes running boxes when it stops, and so does
   `freeze-quarantine` after a crash, which also freezes a tree criu is
   dumping and stops its helper; at start aegisd settles each box by
-  what is still alive, and never lets one run again.
+  what is still alive, and never lets one run again. A box that was
+  running when the host went down gets a `box_close` with `detail`
+  "host rebooted" at aegisd's next start; its image survives the
+  reboot.
 - In honeypot mode, a box now reaches the honeypot. Two new units, off
   until you enable them, give it the way: `aegis-honeypot-netns.service`
   makes the `aegis-hp` network namespace, and
@@ -99,7 +129,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `unconfined_service_t`. The helper refuses any other at its first
   check, before a dump, naming the domain and pid: criu restores a
   task's SELinux label before its credentials, so a confined tree can't
-  be restored. The tree stays quarantined as in v0.3.
+  be restored. The tree stays quarantined as in v0.3. So does a tree
+  with its own mount namespace (a sandboxed service, which most
+  packaged ones are), a container, a tree running from a memfd, one
+  holding an io_uring, and the rest of the classes
+  [the box](docs/box.md#what-doesnt) lists.
 - `aegis_box_t`, the box helper's unconfined domain, is never an
   exclusion: like `unconfined_t`, it's ignored in
   `excluded_selinux_domains`, and listing it prints a warning. Any
@@ -115,105 +149,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to follow a redirect, and any reply other than 2xx counts as a failed
   export and shows up as `http status 302` (or whichever code) in the
   log and the failure count.
-- A procfs, sysfs or other kernel filesystem mounted anywhere but its
-  usual place (a chroot's `/srv/jail/proc`, an rbind of `/proc`) came
-  into the box as a fresh, writable instance with none of the read-only
-  or masked paths a box's `/proc` and `/sys` get. A root tree in the box
-  could write `core_pattern` there and run a command as root on the
-  host. The box now leaves such a mount out, and a tree that has a file,
-  a mapping or its working directory on one is refused before the dump,
-  naming the mount. The same refusal ends a single procfs file bound
-  elsewhere, which used to fail every build on that host.
-- A boxed root tree could read `/etc/aegis-v2` (an OTLP token, a webhook
-  URL) and `/var/lib/aegis-honeypot` (the CA key, other incidents'
-  captured sessions). Both are now hidden in the box, as
-  `/var/lib/aegis-v2` already was.
 
 ### Fixed
 
-- While criu dumped a tree into its box, the memfd its parasite makes
-  inside each process was scored as the tree's own, raising the
-  incident's score by up to 20 for each member. aegisd now leaves a
-  member's `memfd_create` unscored while that incident's dump is armed,
-  and only then; everything else the tree does still scores.
-- `aegisctl incidents timeline` printed "pid null" for the line where a
-  box's first process joins the incident. It now names it, as
-  `aegis-box (<pid>) joined`.
-- A tree run from an interactive shell without `setsid` was dumped
-  whole, then failed criu's restore with "No task found with sid": its
-  controlling terminal belongs to the shell's session, and criu restores
-  a terminal only through its session's leader. The helper's first
-  check now refuses such a tree, naming the process, the terminal and
-  the session, so it stays quarantined as in v0.3 and criu never
-  touches it.
-- A box whose processes all exited was never noticed. The incident
-  stayed `boxed`, holding one of `[box] max_incidents` slots and its
-  honeypot address until you killed it, and at the end of its window
-  aegisd logged a failed freeze every 10 seconds. aegisd now sees the
-  empty box at the next tick, records a `box_close` "gone", and tears
-  the box down; its image stays.
-- A box built while another box was running kept that box's image
-  mounted, under an overlay of its own, until it ended. The first box
-  couldn't be merged meanwhile ("not unmounted cleanly"), `diff` could
-  miss its newest changes, and after `discard` its loop device and
-  blocks stayed allocated. A box now leaves out every mount under a path
-  it hides, Aegis's own state among them.
-- `aegis-honeypot-netns.service` failed to start on a stock Rocky 10
-  host, so a box couldn't reach the honeypot at all: `ip netns exec` and
-  `ip -n` mount a fresh sysfs over `/sys`, which SELinux refuses there.
-  It now brings up the namespace's loopback and sets its sysctls through
-  `nsenter`, which mounts nothing.
-- What a boxed tree did never reached its incident. aegisd linked a
-  process to its incident through its parents, and a copy's parent is
-  the criu that restored it, which exits; so a copy that scanned or
-  dropped a payload in its box opened nothing and showed on no
-  timeline. aegisd now knows each box by its `-b` scope's cgroup, and
-  every decision for a process in it lands in the incident the box was
-  made for. It's recorded and nothing more: the box already contains
-  it, so it is never given a scope of its own. Processes outside a box
-  are grouped exactly as before.
-- A tree running from a memfd was dumped whole before criu's restore
-  failed on it, with "No entry for reg-file-ID". The helper now refuses
-  such a tree at its first check, naming the pid, and it stays
-  quarantined as in v0.3.
-- A box running when the host went down kept `box_open` as the last
-  word on it. aegisd now records a `box_close` with `detail` "host
-  rebooted" at its next start.
-- With the disk full, a box's record could lose that criu had been let
-  run on the tree, and stopping the helper then removed the marker that
-  said so too, the one thing a restart reads. aegisd now keeps that
-  marker until the record is written.
-- aegisd scored the criu restoring a tree into its box as an attack.
-  The restore makes memfds and attaches to the copies it builds, which
-  came to 65, so in enforce mode aegisd opened an incident on criu
-  alone and tried to quarantine it. Only criu having exited already
-  kept it from being frozen mid-restore. Now, during a migration, the
-  process that execs `/usr/sbin/criu` in that migration's own helper
-  unit or box scope goes unscored, matched by the kernel's cgroup id,
-  not by name, so a cgroup merely named like one doesn't count. It
-  must be the packaged criu, verified by rpm or a pin, with nothing
-  preloaded and nothing attached to it, and its parent must be the
-  helper in the helper's own unit. Its forks, the copies among them,
-  are scored as usual, and so is a copy let run early that runs criu
-  itself. With `filesystem = "overlay"`, aegisd
-  verifies criu for this though no allowlist names it. Root that puts
-  itself in one of those two cgroups and runs criu still gets through;
-  root can do worse already.
-- The helper's own `criu check`, which runs before the dump, was still
-  scored. It runs before aegisd has read the helper unit's cgroup id,
-  so the rule above couldn't match it yet. On a host where criu probes
-  the kernel afresh (its memfds and an attach to a child of its own),
-  that came to 65 and aegisd tried to throttle criu mid-migration. aegisd
-  now reads the helper unit's id the moment it needs it. The same
-  conditions apply, and criu's forks are still scored.
-- A tree started as a systemd service was never boxed: "the tree's
-  resident size could not be read", and it stayed quarantined in the
-  v0.3 way. A process aegisd had counted in the tree could be gone by
-  the time the box was planned, and then its size couldn't be read, so
-  the whole tree was refused. A process that
-  has gone is now left out of the box and its job. One that is still
-  there and can't be read still keeps the tree out, and the reason
-  names its pid.
 - After a `systemctl daemon-reload`, aegisd could no longer kill or
   release a tree it had quarantined: both failed with "Access denied"
   and the scope stayed frozen. The reload gives the scope a unit file
@@ -238,9 +176,27 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to the wrong place. An OTLP endpoint with a query or fragment had
   `/v1/metrics` appended after it and sent metrics to the logs path.
   An unclosed or invalid `[IPv6]` host, or a host or path the HTTP
-  client can't parse, failed on every export. All of these are now
-  refused up front. An `@` in a webhook's query string is no longer
-  mistaken for credentials.
+
+### Known limits
+
+- criu runs as root, in an unconfined SELinux domain, on the caught
+  tree's state. A criu bug the tree can trigger is root on the host.
+- Sandboxed services, which is most packaged ones, trees in a confined
+  SELinux domain, and containers aren't boxed. They stay frozen, as in
+  v0.2.
+- A command started from an interactive shell, with that shell's
+  terminal as its controlling terminal, fails at restore and stays
+  frozen. One that detached itself from its terminal is boxed.
+- A boxed process's core dump goes to the host's systemd-coredump, and
+  a boxed process can write to a host FIFO on a mount it had read-only.
+- A box has no hard memory limit: past `memory.high` it's slowed, then
+  frozen. If the whole host runs out, the kernel may still kill a
+  boxed process.
+- After an aegisd crash, a box runs without its kernel policy until
+  `freeze-quarantine` freezes it, as an observed tree does.
+- Files the host changes while a box runs can read stale inside it,
+  and `rpm` and `dnf` in a box can give wrong answers after the host's
+  next transaction.
 
 ## [0.3.0] - 2026-12-02
 
@@ -697,7 +653,7 @@ the host is stopped, moved or rewritten yet; that starts in v0.2.0.
 
 The [threat model](docs/threat-model.md) has the full list.
 
-[Unreleased]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.3.0...HEAD
+[0.4.0]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.1...v0.2.2

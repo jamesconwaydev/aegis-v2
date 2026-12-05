@@ -14,12 +14,13 @@ their host.
 | `aegis-proto`    | The control-socket protocol.                       |
 | `aegisctl`       | The admin CLI.                                     |
 | `aegis-honeypot` | The honeypot for observed trees (from v0.3.0).     |
+| `aegis-box`      | The box helper, which runs criu (from v0.4.0).     |
 | `aegis-sim`      | Attack simulators for the e2e tests. Never shipped |
 | `xtask`          | Build, RPM and e2e automation.                     |
 
 The RPM installs `aegisd`, `aegisctl` and, in `/usr/libexec/aegis-v2`,
-`aegis-honeypot`. The eBPF object is compiled into `aegisd`, so there's
-nothing else to deploy.
+`aegis-honeypot` and `aegis-box`. The eBPF object is compiled into
+`aegisd`, so there's nothing else to deploy.
 
 ## Data flow
 
@@ -51,8 +52,9 @@ flowchart TD
 
 ## Kernel side
 
-At startup aegisd attaches nine probes and the fifteen
-[hold](#the-hold) programs, and fails to start unless all of them
+At startup aegisd attaches nine probes, the fifteen
+[hold](#the-hold) programs and the 23 of the
+[box policy](#the-box-policy), and fails to start unless all of them
 attach. It also loads the honeypot's egress guard, which it attaches
 later, one scope at a time. The last five probes are ordinary tracepoints; `aegisctl
 status` shows them with a `tracepoint/` prefix.
@@ -121,6 +123,45 @@ anything attaches.
 The exit tracepoint deletes a process's `HELD` entry, so a recycled pid
 starts unheld. aegisd refuses to hold tgids 0 to 2, itself, or a key
 with no start time.
+
+### The box policy
+
+From v0.4.0, 23 more BPF LSM programs contain a tree copied into a
+[box](box.md). They check one map, `BOXED`, keyed by the cgroup id of
+each armed `-b` scope, and a task is boxed if its cgroup's ancestor at
+that scope's depth is in it. So whatever is born in the box is boxed,
+a sub-cgroup changes nothing, and there's no per-process entry for a
+fork to race. Each program first reads a count of armed boxes, so with
+no box running each costs one array lookup.
+
+| Hook                          | Refused for a boxed task     |
+| ----------------------------- | ---------------------------- |
+| `capable`                     | a set of capabilities        |
+| `sb_mount`, `move_mount`      | mounts of every kind         |
+| `sb_umount`, `sb_remount`     | unmounts, remounts           |
+| `sb_pivotroot`                | `pivot_root`                 |
+| `bpf`                         | any `bpf()` call             |
+| `kernel_module_request`       | module loading               |
+| `kernel_read_file`            | modules, kexec images        |
+| `kernel_load_data`            | modules, kexec images        |
+| `key_alloc`, `key_permission` | keyrings                     |
+| `uring_override_creds`        | io_uring personalities       |
+| `uring_sqpoll`                | io_uring SQPOLL              |
+| `userns_create`               | new user namespaces          |
+| `socket_create`               | sockets but IPv4, IPv6, unix |
+| `unix_stream_connect`         | unix sockets from outside    |
+| `unix_may_send`               | unix sockets from outside    |
+| `file_open`                   | block, most char devices     |
+| `inode_mknod`                 | device nodes, but 0:0        |
+| `ptrace_access_check`         | anything outside the box     |
+| `task_kill`                   | anything outside the box     |
+| `task_alloc`                  | `CLONE_INTO_CGROUP`          |
+
+`capable` refuses only when the task acts with its own credentials.
+overlayfs makes whiteouts and opaque markers, and copies files up,
+with the mounter's credentials in the writing task's context, and a
+rule keyed only by cgroup would break unlink and rename in the box.
+The [threat model](threat-model.md#the-box) lists the capabilities.
 
 ### Exec
 
@@ -342,6 +383,26 @@ read those records back, so they work after a daemon restart and in
 audit mode. The verdict becomes `throttled` or `quarantined` only when
 the step it names worked, and then one record announces it to
 telemetry, with a reason starting `enforcement done:`.
+
+### The box helper
+
+aegisd never runs criu, and gains no capability to make a box. With
+`filesystem = "overlay"`, a quarantine first does everything a drop
+quarantine does, then writes `box/job.json` in the incident directory
+and starts `aegis-box@<id>.service` with `systemctl start --no-block`.
+The enforcer doesn't wait on it: a watcher thread polls for
+`box/result.json`, and stops the unit after 120 seconds.
+
+The helper runs as root in `aegis_box_t`, an unconfined domain, from a
+unit with no sandboxing, because whatever it set there would cross into
+the restored tree. It checks the tree from `/proc`, builds an XFS image
+and the box's mounts, runs `criu dump` on the frozen tree and
+`criu restore` inside the box's new namespaces, under a first process
+of its own, `aegis-box init`, that stays as the box's PID 1. It checks
+each copy against its original and writes the result. aegisd then
+arms the policy, kills the original, and sends the box `SIGCONT`.
+[The box](box.md#the-files-in-box) has the files' fields, and
+[incidents](incidents.md#the-box) the actions each step records.
 
 ### Control socket
 
