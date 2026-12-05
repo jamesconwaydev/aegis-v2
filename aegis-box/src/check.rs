@@ -448,6 +448,14 @@ pub fn qualify_in(
     for &t in procs.keys() {
         let d = base(t);
         let gone = Refusal::Gone { tgid: t };
+        // criu restores an open memfd, but not one that is only the
+        // executable: restore would fail late, with the tree dumped.
+        if link(&d.join("exe"))
+            .ok_or(gone.clone())?
+            .starts_with("/memfd:")
+        {
+            return Err(Refusal::MemfdExe { tgid: t });
+        }
         let statm = read(&d.join("statm")).ok_or(gone.clone())?;
         rss_pages += statm
             .split(' ')
@@ -1393,6 +1401,24 @@ mod tests {
         // A real memfd passes and is no external end.
         fx.fd(371836, 3, "/memfd:y (deleted)", "0100002", 1, 7);
         assert_eq!(fx.check().unwrap().external.len(), 3);
+    }
+
+    #[test]
+    fn a_member_running_from_a_memfd_is_refused() {
+        // criu dumps a memfd it finds open, but not one that is only the
+        // executable: restore fails late, with "No entry for reg-file-ID".
+        let fx = Fx::new("memfd-exe");
+        fx.link("371838/exe", "/memfd:aegis-sim (deleted)");
+        let r = fx.check().unwrap_err();
+        assert_eq!(r, Refusal::MemfdExe { tgid: 371838 });
+        let why = r.to_string();
+        assert!(why.contains("memfd") && why.contains("371838"), "{why}");
+        // Named like one but on disk: still not something criu restores.
+        fx.link("371838/exe", "/memfd:aegis-sim");
+        assert_eq!(fx.check().unwrap_err(), Refusal::MemfdExe { tgid: 371838 });
+        // An executable that can't be read refuses too.
+        std::fs::remove_file(fx.p("371838/exe")).unwrap();
+        assert_eq!(fx.check().unwrap_err(), Refusal::Gone { tgid: 371838 });
     }
 
     #[test]

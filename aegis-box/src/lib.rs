@@ -125,6 +125,9 @@ pub enum Refusal {
     IoUring {
         tgid: u32,
     },
+    MemfdExe {
+        tgid: u32,
+    },
     SysvShm {
         tgid: u32,
     },
@@ -211,6 +214,11 @@ impl fmt::Display for Refusal {
             ),
             Self::Traced { tgid } => write!(f, "process {tgid} is being traced"),
             Self::IoUring { tgid } => write!(f, "process {tgid} has an io_uring"),
+            Self::MemfdExe { tgid } => write!(
+                f,
+                "process {tgid} runs from a memfd, an executable with no file behind it, \
+                 which criu can't restore"
+            ),
             Self::SysvShm { tgid } => write!(f, "process {tgid} has SysV shared memory mapped"),
             Self::AbsentFs { tgid, fstype } => write!(
                 f,

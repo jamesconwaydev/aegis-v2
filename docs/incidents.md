@@ -300,6 +300,12 @@ domain and its pid. Such a tree stays at the floor, as a v0.3 drop-mode
 quarantine does. The check runs whether SELinux is enforcing or
 permissive, and is skipped only when SELinux is disabled.
 
+It refuses a tree with any process running from a memfd at
+`box_check` too, such as one that copied itself into memory and ran
+that. criu dumps a memfd a process holds open, but has nothing to
+restore an executable from when the memfd is only that, and the
+restore would fail after the whole dump. The error names the pid.
+
 The helper also checks for room on the incident filesystem: the dump,
 the image and 1 GiB to spare. Short of that, it's a failed `box_check`
 too, so such a tree stays frozen. In honeypot mode that means frozen,
