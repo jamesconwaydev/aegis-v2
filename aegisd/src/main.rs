@@ -309,6 +309,7 @@ async fn run(cli: &Cli, cfg: ConfigHandle) -> Result<()> {
             helper: Box::new(SystemdHelper(Systemd::new())),
             dumpers: pipe.dumpers.clone(),
             migrations: pipe.migrations.clone(),
+            joined: pipe.joined.clone(),
         },
     );
     let (call_tx, mut calls) = mpsc::channel::<ipc::Call>(16);

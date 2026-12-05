@@ -160,6 +160,8 @@ pub struct BoxParts {
     /// Shared with the pipeline: the migrations under way, with their
     /// helper unit's and box scope's cgroup ids.
     pub migrations: crate::pipeline::Migrations,
+    /// Shared with the pipeline: each box armed, by its cgroup id.
+    pub joined: crate::pipeline::Joined,
 }
 
 /// The box's `memory.high` for a tree of `rss_mb`: half as much again,
@@ -1474,6 +1476,10 @@ impl Enforcer {
         self.store
             .add_member(&IncidentId(id.into()), init)
             .context("adding the box init to the incident")?;
+        self.joined
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((cgroup_id, id.into()));
         self.sys
             .set_cpu_quota(&b, self.limits.cpu_quota_percent)
             .context("setting the box's CPU quota")
@@ -2913,6 +2919,11 @@ pub(crate) mod tests {
         assert!(
             tree.iter().any(|p| p.tgid == 5001),
             "the box init is a member"
+        );
+        assert_eq!(
+            *f.e.joined.lock().unwrap(),
+            [(99, f.id.clone())],
+            "and the pipeline is told its cgroup"
         );
         assert!(rules().unwrap().is_empty(), "the drop rule is gone");
         assert_eq!(summary(&f).as_deref(), Some("boxed"));

@@ -394,6 +394,8 @@ impl IncidentStore {
     /// picks it so telemetry can name the incident before the write is
     /// done. Ignored when the process already belongs to an incident; on
     /// the rare clash with an old directory a random id is used instead.
+    /// An id naming an incident already here is the event loop's own
+    /// grouping, a process in a box, and the decision joins it.
     pub fn record_as(
         &self,
         d: &Decision,
@@ -416,13 +418,24 @@ impl IncidentStore {
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let (existing, boot_id) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            // The process's own membership wins; then the nearest ancestor's.
-            let existing = g.index.get(&d.key).cloned().or_else(|| {
-                tree.iter()
-                    .filter(|p| p.key != d.key)
-                    .find_map(|p| g.index.get(&p.key))
-                    .cloned()
-            });
+            // The process's own membership wins; then the nearest
+            // ancestor's; then the incident the event loop put it in, if
+            // it is one: a process in a box belongs to the box's incident,
+            // and its parent, the restore's criu, has exited.
+            let existing = g
+                .index
+                .get(&d.key)
+                .cloned()
+                .or_else(|| {
+                    tree.iter()
+                        .filter(|p| p.key != d.key)
+                        .find_map(|p| g.index.get(&p.key))
+                        .cloned()
+                })
+                .or_else(|| {
+                    want.filter(|w| g.incidents.contains_key(*w))
+                        .map(String::from)
+                });
             let existing = existing.map(|id| g.incidents[&id].clone());
             (existing, g.boot_id.clone().unwrap_or_default())
         };

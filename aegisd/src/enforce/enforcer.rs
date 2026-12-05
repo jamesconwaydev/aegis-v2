@@ -311,6 +311,7 @@ pub fn spawn_enforcer(
         draining: HashMap::new(),
         dumpers: bx.dumpers,
         migrations: bx.migrations,
+        joined: bx.joined,
         jobs: Some(tx),
         closing: h.closing.clone(),
         cutover_wait: boxed::CUTOVER_WAIT,
@@ -598,6 +599,9 @@ pub struct Enforcer {
     /// Shared with the pipeline: the keys of `migrating`, whose verified
     /// criu go unscored.
     migrations: crate::pipeline::Migrations,
+    /// Shared with the pipeline: each box armed, by its cgroup id, so
+    /// what runs in a box scores into its incident.
+    joined: crate::pipeline::Joined,
     /// Where a migration's watcher sends its jobs; None in tests, which
     /// send them by hand.
     jobs: Option<SyncSender<EnforceJob>>,
@@ -1783,6 +1787,7 @@ mod tests {
             draining: HashMap::new(),
             dumpers: Arc::default(),
             migrations: Arc::default(),
+            joined: Arc::default(),
             jobs: None,
             closing: Arc::default(),
             cutover_wait: Duration::from_millis(30),
@@ -1870,6 +1875,7 @@ mod tests {
                 helper: Box::<boxed::tests::FakeHelper>::default(),
                 dumpers: Arc::default(),
                 migrations: Arc::default(),
+                joined: Arc::default(),
             },
         )
     }
@@ -2467,6 +2473,7 @@ mod tests {
             draining: HashMap::new(),
             dumpers: Arc::default(),
             migrations: Arc::default(),
+            joined: Arc::default(),
             jobs: None,
             closing: Arc::default(),
             cutover_wait: Duration::from_millis(30),

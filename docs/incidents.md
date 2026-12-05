@@ -258,11 +258,13 @@ then "off"), `box_build`, `box_dump`, `box_restore`, `box_verify`,
 `box_arm`, `nft_remove`, `unhold`, `box_cutover` and `box_open`, and
 in honeypot mode a `honeypot_open` with the box's address. STATE says
 `boxed`. The box's first process joins `process_tree` as
-`aegis-box`, with `verification` `box init`, so whatever starts in the
-box belongs to the incident. `box_arm` also puts the `[throttle]` CPU
-quota on the box. The dump under `box/criu/` holds the tree's whole
-memory, secrets included, so it's deleted once the original has gone,
-unless `[box] keep_images = true`.
+`aegis-box`, with `verification` `box init`, and whatever runs in the
+box's `-b` scope belongs to the incident: what it does is scored, and
+lands on the incident's timeline, as the original's would have.
+`box_arm` also puts the `[throttle]` CPU quota on the box. The dump
+under `box/criu/` holds the tree's whole memory, secrets included, so
+it's deleted once the original has gone, unless `[box] keep_images =
+true`.
 
 A tree that isn't tried gets what v0.3.0 would have done with your
 `network` setting, and a failed `box` entry says why: `[box]

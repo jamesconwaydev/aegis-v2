@@ -118,6 +118,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- What a boxed tree did never reached its incident. aegisd linked a
+  process to its incident through its parents, and a copy's parent is
+  the criu that restored it, which exits; so a copy that scanned or
+  dropped a payload in its box opened nothing and showed on no
+  timeline. aegisd now knows each box by its `-b` scope's cgroup, and
+  every decision for a process in it lands in the incident the box was
+  made for.
 - A tree running from a memfd was dumped whole before criu's restore
   failed on it, with "No entry for reg-file-ID". The helper now refuses
   such a tree at its first check, naming the pid, and it stays

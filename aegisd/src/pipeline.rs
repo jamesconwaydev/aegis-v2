@@ -174,6 +174,11 @@ pub type Dumpers = Arc<std::sync::Mutex<HashMap<u32, u64>>>;
 /// of their helper unit and box scope as the enforcer learns them.
 pub type Migrations = Arc<std::sync::Mutex<HashMap<String, BoxCgroups>>>;
 
+/// Each box the enforcer arms: its `-b` scope's kernel cgroup id and
+/// its incident. Whatever runs in that cgroup belongs to the incident,
+/// whoever its parents: the copies' parent, the restore's criu, exits.
+pub type Joined = Arc<std::sync::Mutex<Vec<(u64, String)>>>;
+
 /// A migration's kernel cgroup ids, None until read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoxCgroups {
@@ -261,6 +266,10 @@ pub struct Pipeline {
     /// same grouping rule the store applies, kept here so the incident
     /// score can be computed without waiting on the writer thread.
     groups: HashMap<ProcKey, String>,
+    /// Shared with the enforcer: boxes it armed, not yet in `boxes`.
+    pub joined: Joined,
+    /// Each armed box's cgroup id, with its incident.
+    boxes: HashMap<u64, String>,
     /// Exited processes whose deferred signals are still waiting. Their
     /// scorer and group state is kept until those are scored.
     exited: Vec<ProcKey>,
@@ -319,6 +328,8 @@ impl Pipeline {
             // before a restart keeps its members. After this the store is
             // never asked: its lock must stay off the event loop's path.
             groups,
+            joined: Joined::default(),
+            boxes: HashMap::new(),
             exited: Vec::new(),
             writer_gone_logged: false,
             to_verify: Vec::new(),
@@ -902,9 +913,19 @@ impl Pipeline {
         // ancestor's. An incident is opened only by a process that reaches
         // Throttle on its own score (inherited kinds included); a tree in
         // which no single process does opens none.
-        let group = std::iter::once(subject)
-            .chain(ancestors)
-            .find_map(|p| self.groups.get(&p.key).cloned());
+        let joined = std::mem::take(&mut *self.joined.lock().unwrap_or_else(|e| e.into_inner()));
+        self.boxes.extend(joined);
+        // Its own, then its box's, then its nearest ancestor's.
+        let group = self
+            .groups
+            .get(&subject.key)
+            .or_else(|| self.boxes.get(&subject.cgroup_id))
+            .cloned()
+            .or_else(|| {
+                ancestors
+                    .iter()
+                    .find_map(|p| self.groups.get(&p.key).cloned())
+            });
         if group.is_none() && verdict(d.tier).is_none() {
             self.debug_log(subject, &d);
             return;
@@ -2216,6 +2237,35 @@ mod tests {
         p.handle(&ev(EventKind::Exit, 61));
         assert!(!p.spoken[&g].seen.contains_key(&key(61)));
         assert!(p.spoken[&g].seen.contains_key(&key(60)));
+    }
+
+    #[test]
+    fn what_runs_in_a_box_scores_into_its_incident() {
+        let (mut p, _d) = pipeline("joined");
+        p.handle(&exec(60, "/tmp/x", 0));
+        p.handle(&ev(EventKind::MemfdCreate, 60));
+        p.handle(&exec(60, "/memfd:x (deleted)", EXEC_MEMFD | EXEC_FROM_TMP));
+        let g = p.groups[&key(60)].clone();
+        // A copy in the box's cgroup, its parent (the restore's criu)
+        // gone, whose own score alone would open nothing.
+        let mut e = exec(70, "/usr/sbin/criu", 0);
+        e.cgroup_id = 777;
+        p.handle(&e);
+        p.handle(&fork(70, 71));
+        p.handle(&ev(EventKind::Exit, 70));
+        p.joined.lock().unwrap().push((777, g.clone()));
+        p.handle(&ev(EventKind::MemfdCreate, 71));
+        assert_eq!(p.groups.get(&key(71)), Some(&g));
+        assert!(p.joined.lock().unwrap().is_empty());
+        // Filed into that incident, not a new one.
+        assert_eq!(p.store().list().len(), 1);
+        let id = crate::incident::IncidentId(g);
+        let tl = p.store().timeline(&id).unwrap();
+        assert!(tl.iter().any(|l| l["tgid"] == 71), "{tl:?}");
+        // Another cgroup is no member.
+        p.handle(&exec(80, "/usr/sbin/other", 0));
+        p.handle(&ev(EventKind::MemfdCreate, 80));
+        assert!(!p.groups.contains_key(&key(80)));
     }
 
     #[test]
