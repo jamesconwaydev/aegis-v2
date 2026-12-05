@@ -310,6 +310,7 @@ pub fn spawn_enforcer(
         killing: HashMap::new(),
         draining: HashMap::new(),
         dumpers: bx.dumpers,
+        migrations: bx.migrations,
         jobs: Some(tx),
         closing: h.closing.clone(),
         cutover_wait: boxed::CUTOVER_WAIT,
@@ -594,6 +595,9 @@ pub struct Enforcer {
     draining: HashMap<String, Armed>,
     /// Shared with the pipeline: the criu of each armed dump, unscored.
     dumpers: crate::pipeline::Dumpers,
+    /// Shared with the pipeline: the keys of `migrating`, whose verified
+    /// criu go unscored.
+    migrations: crate::pipeline::Migrations,
     /// Where a migration's watcher sends its jobs; None in tests, which
     /// send them by hand.
     jobs: Option<SyncSender<EnforceJob>>,
@@ -1700,6 +1704,7 @@ mod tests {
             env_taint: None,
             env_pending: false,
             ptraced: false,
+            execd: false,
         }
     }
 
@@ -1777,6 +1782,7 @@ mod tests {
             killing: HashMap::new(),
             draining: HashMap::new(),
             dumpers: Arc::default(),
+            migrations: Arc::default(),
             jobs: None,
             closing: Arc::default(),
             cutover_wait: Duration::from_millis(30),
@@ -1863,6 +1869,7 @@ mod tests {
                 settings: Arc::default(),
                 helper: Box::<boxed::tests::FakeHelper>::default(),
                 dumpers: Arc::default(),
+                migrations: Arc::default(),
             },
         )
     }
@@ -2459,6 +2466,7 @@ mod tests {
             killing: HashMap::new(),
             draining: HashMap::new(),
             dumpers: Arc::default(),
+            migrations: Arc::default(),
             jobs: None,
             closing: Arc::default(),
             cutover_wait: Duration::from_millis(30),

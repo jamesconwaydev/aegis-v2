@@ -193,13 +193,13 @@ impl Verifying {
         });
     }
 
-    /// Verifies every allowlisted path in the background so its verdict
+    /// Verifies every path worth it in the background so its verdict
     /// is a warm cache hit by the time a process execs it. Runs at start
     /// and on SIGHUP only. Without it, the first container start after
     /// either races its own verdict, and its memfd signals wait in the
     /// defer queue for it.
     fn warm(&self, cfg: &Config) {
-        for p in cfg.allowlist.verify_paths() {
+        for p in pipeline::verify_paths(cfg) {
             self.spawn_host(p);
         }
     }
@@ -305,6 +305,7 @@ async fn run(cli: &Cli, cfg: ConfigHandle) -> Result<()> {
             settings: boxing.clone(),
             helper: Box::new(SystemdHelper(Systemd::new())),
             dumpers: pipe.dumpers.clone(),
+            migrations: pipe.migrations.clone(),
         },
     );
     let (call_tx, mut calls) = mpsc::channel::<ipc::Call>(16);

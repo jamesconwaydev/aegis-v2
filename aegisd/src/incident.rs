@@ -757,6 +757,7 @@ mod tests {
             env_taint: None,
             env_pending: false,
             ptraced: false,
+            execd: false,
         }
     }
 

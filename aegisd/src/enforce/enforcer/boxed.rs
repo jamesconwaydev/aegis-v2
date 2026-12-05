@@ -134,6 +134,9 @@ pub struct BoxParts {
     pub helper: Box<dyn Helper>,
     /// Shared with the pipeline: the criu each armed dump names.
     pub dumpers: crate::pipeline::Dumpers,
+    /// Shared with the pipeline: the migrations under way, with their
+    /// helper unit's and box scope's cgroup ids.
+    pub migrations: crate::pipeline::Migrations,
 }
 
 /// The box's `memory.high` for a tree of `rss_mb`: half as much again,
@@ -166,6 +169,11 @@ pub fn admit(rss_mb: u64, max_mb: u64, avail_mb: u64) -> Result<u64, String> {
 /// The box's scope.
 pub fn b_unit(id: &str) -> String {
     format!("aegis-incident-{id}-b.scope")
+}
+
+/// The helper unit's cgroup directory.
+fn helper_cgroup(id: &str) -> String {
+    format!("/sys/fs/cgroup/system.slice/system-aegis\\x2dbox.slice/aegis-box@{id}.service")
 }
 
 /// What a migration reads from the host. Tests pass fakes.
@@ -618,6 +626,24 @@ impl Enforcer {
         self.dumpers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn migrations_mut(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, crate::pipeline::BoxCgroups>>
+    {
+        self.migrations.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends `id`'s migration for the pipeline too: its criu are scored
+    /// again from here.
+    fn end_migration(&mut self, id: &str) -> Option<Migration> {
+        self.migrations_mut().remove(id);
+        let m = self.migrating.remove(id)?;
+        if let Some(c) = m.criu {
+            self.dumpers_mut().remove(&c);
+        }
+        Some(m)
+    }
+
     /// `pids` less any running in a box (any incident's -b scope): a
     /// copy is never moved into a fresh -q or throttle scope. Looked up
     /// only while boxes may exist.
@@ -821,11 +847,11 @@ impl Enforcer {
             .mode(0o700)
             .create(&dir)
             .with_context(|| format!("creating {}", dir.display()))
-            .and_then(|()| write_job(&dir, &plan.job))
-            .and_then(|()| self.helper.start(id).context("starting the helper"));
+            .and_then(|()| write_job(&dir, &plan.job));
         if let Err(e) = r {
             return self.finish(id, vec![act("box", None, vec![], Err(e))], None);
         }
+        // Under way before the helper can run anything.
         self.migrating.insert(
             id.into(),
             Migration {
@@ -833,6 +859,11 @@ impl Enforcer {
                 criu: None,
             },
         );
+        self.migrations_mut().insert(id.into(), Default::default());
+        if let Err(e) = self.helper.start(id).context("starting the helper") {
+            self.end_migration(id);
+            return self.finish(id, vec![act("box", None, vec![], Err(e))], None);
+        }
         let Some(tx) = self.jobs.clone() else {
             return;
         };
@@ -932,6 +963,21 @@ impl Enforcer {
             // Unscored from before criu runs, which is once the helper
             // sees dump-armed.
             self.dumpers_mut().insert(pid, start);
+            // The box scope exists by now (the helper builds it before
+            // the dump) and the restore runs in it after: its id, and
+            // the helper unit's, read at their exact paths.
+            let read = |d: String| {
+                (self.cgroup_id)(&d)
+                    .map_err(|e| eprintln!("aegisd: {id}: {d}: {e}; its criu stays scored"))
+                    .ok()
+            };
+            let cgs = crate::pipeline::BoxCgroups {
+                helper: read(helper_cgroup(id)),
+                b: read(cgroup_dir(&b_unit(id))),
+            };
+            if let Some(v) = self.migrations_mut().get_mut(id) {
+                *v = cgs;
+            }
             match told {
                 Ok(()) => return Ok(pid),
                 Err(e) => {
@@ -1021,13 +1067,10 @@ impl Enforcer {
     /// The helper has answered, or not in time. An ok answer is checked
     /// and goes on to arm; anything else returns the tree to the floor.
     pub(super) fn box_result(&mut self, id: &str, timed_out: bool) {
-        let Some(m) = self.migrating.remove(id) else {
+        let Some(m) = self.end_migration(id) else {
             return eprintln!("aegisd: {id}: a box result with no migration under way; ignored");
         };
         let b = b_unit(id);
-        if let Some(c) = m.criu {
-            self.dumpers_mut().remove(&c);
-        }
         // Once criu was let run, the original may carry its code.
         let untouched = m.criu.is_none();
         let mut floor = Vec::new();
@@ -1817,12 +1860,9 @@ impl Enforcer {
     /// returns whether it may run again: only if criu was never let run,
     /// or the helper said it left the original as it was.
     pub(super) fn stop_migration(&mut self, id: &str) -> (Vec<ActionRecord>, bool) {
-        let Some(m) = self.migrating.remove(id) else {
+        let Some(m) = self.end_migration(id) else {
             return (Vec::new(), true);
         };
-        if let Some(c) = m.criu {
-            self.dumpers_mut().remove(&c);
-        }
         let mut acts = self.refreeze(id);
         acts.extend(self.stop_helper(id));
         acts.extend(self.refreeze(id));
@@ -1843,6 +1883,7 @@ impl Enforcer {
             if let Err(e) = self.helper.stop(&id) {
                 eprintln!("aegisd: {id}: stopping the helper at shutdown: {e:#}");
             }
+            self.migrations_mut().remove(&id);
             acts.extend(self.refreeze(&id));
             if !acts.is_empty() {
                 self.finish(&id, acts, None);
@@ -2119,6 +2160,12 @@ pub(crate) mod tests {
                 c.borrow_mut()
                     .push(["helper", "start", id].map(String::from).into())
             });
+            W.with(|w| {
+                let mut w = w.borrow_mut();
+                if let Some(m) = w.migrations.clone() {
+                    w.shared_at_start.push(m.lock().unwrap().contains_key(id));
+                }
+            });
             if self.fail {
                 bail!("systemctl start: exit Some(5): Unit aegis-box@{id}.service not found.")
             }
@@ -2226,6 +2273,11 @@ pub(crate) mod tests {
         unrecorded_at_stop: Vec<bool>,
         /// The box's `memory.current`, bytes.
         b_mem: u64,
+        /// The pipeline's view of the migrations, to note whether this
+        /// one was in it when the helper started, and to check it isn't
+        /// when the copies get SIGCONT.
+        migrations: Option<crate::pipeline::Migrations>,
+        shared_at_start: Vec<bool>,
     }
     impl Default for World {
         fn default() -> Self {
@@ -2244,6 +2296,8 @@ pub(crate) mod tests {
                 q_marked_at_stop: Vec::new(),
                 incident_dir: None,
                 unrecorded_at_stop: Vec::new(),
+                migrations: None,
+                shared_at_start: Vec::new(),
                 init_alive: true,
                 init_in_box: true,
                 extra: Vec::new(),
@@ -2361,7 +2415,13 @@ pub(crate) mod tests {
                 assert!(
                     w.orig_alive.is_empty(),
                     "never both: {b} let run while an original of {q} lives"
-                )
+                );
+                if let Some(m) = &w.migrations {
+                    assert!(
+                        !m.lock().unwrap().contains_key(&w.id),
+                        "{b} let run while its criu is still unscored"
+                    );
+                }
             }
             ["thaw", u] if u == q => assert!(
                 !w.helper_started,
@@ -3683,6 +3743,109 @@ pub(crate) mod tests {
         arm(&mut f);
         answer(&mut f, &BoxResult::failure(Stage::Restore, "x"));
         assert!(f.e.dumpers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_pipeline_sees_each_migration_from_the_helpers_start_to_each_end() {
+        let on = |f: &Fx| f.e.migrations.lock().unwrap().contains_key(&f.id);
+        let started = |name: &str| {
+            let mut f = bx(name);
+            assert!(!on(&f));
+            quarantine(&mut f);
+            assert!(on(&f), "{name}: added when the helper starts");
+            f
+        };
+        // Answered, ok and failed.
+        let mut f = started("box-mig-ok");
+        arm(&mut f);
+        answer(&mut f, &ok_result());
+        assert!(!on(&f));
+        let mut f = started("box-mig-fail");
+        arm(&mut f);
+        answer(&mut f, &BoxResult::failure(Stage::Restore, "x"));
+        assert!(!on(&f));
+        // Timed out.
+        let mut f = started("box-mig-timeout");
+        f.e.run(EnforceJob::BoxResult {
+            id: f.id.clone(),
+            timed_out: true,
+        });
+        assert!(!on(&f));
+        // Stopped: the box switched off.
+        let mut f = started("box-mig-stop");
+        *f.e.boxing.lock().unwrap() = None;
+        f.e.run(EnforceJob::Reassert);
+        assert!(!on(&f));
+        // Killed.
+        let mut f = started("box-mig-kill");
+        arm(&mut f);
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        assert!(!on(&f));
+        // Released, before criu was let run.
+        let mut f = started("box-mig-release");
+        set(|w| w.helper_started = false);
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply }).unwrap();
+        assert!(!on(&f));
+        // aegisd stopping.
+        let mut f = started("box-mig-exit");
+        arm(&mut f);
+        f.e.stop_at_exit();
+        assert!(!on(&f));
+    }
+
+    #[test]
+    fn a_migration_is_shared_before_its_helper_starts_and_until_its_copies_run() {
+        let mut f = bx("box-mig-order");
+        set(|w| w.migrations = Some(f.e.migrations.clone()));
+        quarantine(&mut f);
+        assert_eq!(w().shared_at_start, [true]);
+        assert_eq!(f.e.migrations.lock().unwrap()[&f.id], Default::default());
+        // At the arm, the helper unit's and the box scope's cgroup ids,
+        // read at their own paths (the fake gives 99 to -b scopes only).
+        arm(&mut f);
+        assert_eq!(
+            f.e.migrations.lock().unwrap()[&f.id],
+            crate::pipeline::BoxCgroups {
+                helper: Some(7),
+                b: Some(99)
+            }
+        );
+        // The world asserts it is gone by the SIGCONT.
+        answer(&mut f, &ok_result());
+        assert!(w().b_cont);
+        assert!(f.e.migrations.lock().unwrap().is_empty());
+        // A helper that fails to start takes it out again.
+        let mut f = bx("box-mig-fail-start");
+        set(|w| w.migrations = Some(f.e.migrations.clone()));
+        f.e.helper = Box::new(FakeHelper { fail: true });
+        quarantine(&mut f);
+        assert_eq!(w().shared_at_start, [true]);
+        assert!(f.e.migrations.lock().unwrap().is_empty());
+        assert!(f.e.migrating.is_empty());
+    }
+
+    #[test]
+    fn a_cgroup_id_that_cant_be_read_is_left_unknown_and_the_dump_still_armed() {
+        let mut f = bx("box-mig-unread");
+        f.e.cgroup_id = |d| {
+            if d.ends_with(".service") {
+                Err(std::io::Error::other("gone"))
+            } else {
+                Ok(99)
+            }
+        };
+        quarantine(&mut f);
+        arm(&mut f);
+        assert_eq!(
+            f.e.migrations.lock().unwrap()[&f.id],
+            crate::pipeline::BoxCgroups {
+                helper: None,
+                b: Some(99)
+            }
+        );
+        assert!(f.e.migrating[&f.id].criu.is_some());
     }
 
     #[test]

@@ -24,10 +24,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the original has gone. Each step is an action on the incident, and
   `incidents list` shows the new `boxed` state. A tree that isn't tried
   (too many boxes, too big, a process aegisd couldn't hold) gets v0.3's
-  behaviour and says why. The criu dumping a tree for a migration
-  isn't scored while that migration runs; any other criu is. To kill an
-  original that outlives its cutover, aegisd's unit keeps `CAP_KILL`
-  and its SELinux policy allows `sigkill` on every domain, nothing more.
+  behaviour and says why. While a migration runs, its helper's own
+  criu isn't scored, the one dumping the tree and the one restoring it
+  in the box; any other criu is. To kill an original that outlives its
+  cutover, aegisd's unit keeps `CAP_KILL` and its SELinux policy allows
+  `sigkill` on every domain, nothing more.
 - A box now ends without killing anything: at the end of
   `auto_expire_seconds`, at its `memory.high` plus a quarter, or at the
   next tick after a reload to `filesystem = "refuse"` or audit mode,
@@ -51,6 +52,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- aegisd scored the criu restoring a tree into its box as an attack.
+  The restore makes memfds and attaches to the copies it builds, which
+  came to 65, so in enforce mode aegisd opened an incident on criu
+  alone and tried to quarantine it. Only criu having exited already
+  kept it from being frozen mid-restore. Now, during a migration, the
+  process that execs `/usr/sbin/criu` in that migration's own helper
+  unit or box scope goes unscored, matched by the kernel's cgroup id,
+  not by name, so a cgroup merely named like one doesn't count. It
+  must be the packaged criu, verified by rpm or a pin, with nothing
+  preloaded and nothing attached to it, and its parent must be the
+  helper in the helper's own unit. Its forks, the copies among them,
+  are scored as usual, and so is a copy let run early that runs criu
+  itself. With `filesystem = "overlay"`, aegisd
+  verifies criu for this though no allowlist names it. Root that puts
+  itself in one of those two cgroups and runs criu still gets through;
+  root can do worse already.
 - After a `systemctl daemon-reload`, aegisd could no longer kill or
   release a tree it had quarantined: both failed with "Access denied"
   and the scope stayed frozen. The reload gives the scope a unit file

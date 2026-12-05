@@ -41,6 +41,9 @@ pub struct ProcInfo {
     /// It was the target of a ptrace attach or seize. Inherited at
     /// fork, cleared at exec.
     pub ptraced: bool,
+    /// It exec'd its exe itself. A fork child runs its parent's image
+    /// without having exec'd it, so never inherits this.
+    pub execd: bool,
 }
 
 impl ProcInfo {
@@ -66,6 +69,7 @@ impl ProcInfo {
         self.env_pending = false;
         // A tracer's hold on the old image doesn't carry over.
         self.ptraced = false;
+        self.execd = true;
         self.exe = Some(PathBuf::from(OsStr::from_bytes(&ev.path[..n])));
         self.exe_id = Some(exe_id(ev));
         self.comm = comm_str(&ev.comm);
@@ -280,6 +284,7 @@ impl ProcTable {
                     exe_id: parent.exe_id,
                     selinux_domain: parent.selinux_domain,
                     verification: parent.verification,
+                    execd: false,
                     ..parent
                 });
             }
@@ -348,6 +353,7 @@ impl ProcTable {
                 env_taint: (ev.kind == EventKind::Exec as u32).then_some(UNREADABLE),
                 env_pending: false,
                 ptraced: false,
+                execd: false,
             },
         );
         true

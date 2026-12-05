@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use aegis_common::{Event, EventKind, EXEC_MEMFD, PATH_TRUNCATED};
 
-use crate::config::{Config, Mode};
+use crate::config::{Config, FilesystemMode, Mode};
 use crate::enforce::enforcer::{target_set, EnforceJob};
 use crate::incident::{new_incident_id, verdict, IncidentStore};
 use crate::proctable::{env_taint, ProcInfo, ProcKey, ProcTable, UNREADABLE};
@@ -170,6 +170,33 @@ struct Enforced {
 /// migration has armed a dump for.
 pub type Dumpers = Arc<std::sync::Mutex<HashMap<u32, u64>>>;
 
+/// The migrations under way, by incident id, with the kernel cgroup ids
+/// of their helper unit and box scope as the enforcer learns them.
+pub type Migrations = Arc<std::sync::Mutex<HashMap<String, BoxCgroups>>>;
+
+/// A migration's kernel cgroup ids, None until read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoxCgroups {
+    pub helper: Option<u64>,
+    pub b: Option<u64>,
+}
+
+/// The criu the box helper runs.
+const CRIU: &str = "/usr/sbin/criu";
+/// The box helper.
+const HELPER_EXE: &str = "/usr/libexec/aegis-v2/aegis-box";
+
+/// The executables worth verifying: those the allowlist names, and criu,
+/// whose verdict decides whether a migration's criu goes unscored.
+pub fn verify_paths(cfg: &Config) -> BTreeSet<PathBuf> {
+    let mut v = cfg.allowlist.verify_paths();
+    // Only with the box on: with filesystem = "refuse" no new path is read.
+    if cfg.quarantine.filesystem == FilesystemMode::Overlay {
+        v.insert(CRIU.into());
+    }
+    v
+}
+
 pub struct Pipeline {
     pub table: ProcTable,
     scorer: Scorer,
@@ -187,6 +214,10 @@ pub struct Pipeline {
     /// it arms a dump and removes it when the helper answers. Nothing
     /// they do is scored.
     pub dumpers: Dumpers,
+    /// The migrations under way, which the enforcer keeps in step with
+    /// its own. A verified criu exec'd in the helper's unit or the box's
+    /// scope of one of these is the helper's: nothing it does is scored.
+    pub migrations: Migrations,
     /// Verifications in flight, by what is being verified: who is
     /// waiting, and the exe each had when it asked.
     pending: HashMap<ExeKey, Vec<(ProcKey, PathBuf)>>,
@@ -209,7 +240,7 @@ pub struct Pipeline {
     /// worker would.
     #[cfg(test)]
     env_auto: Option<fn(ProcKey) -> Option<EnvBytes>>,
-    /// The executables worth verifying: `Allowlist::verify_paths`.
+    /// The executables worth verifying: `verify_paths`.
     verify_paths: BTreeSet<PathBuf>,
     /// Per incident id, what it has recorded so far.
     // One entry per incident for the daemon's life, like the
@@ -238,6 +269,8 @@ pub struct Pipeline {
     pub incident_dropped: u64,
     pub verify_skipped: u64,
     pub deferred_overflow: u64,
+    /// Signals not scored as a migration's own criu's.
+    pub criu_unscored: u64,
     /// Incident decisions not recorded, as they added nothing new.
     pub incident_suppressed: u64,
     debug: bool,
@@ -262,6 +295,7 @@ impl Pipeline {
             mode: cfg.general.mode,
             enforcing: Arc::new((cfg.general.mode == Mode::Enforce).into()),
             dumpers: Dumpers::default(),
+            migrations: Migrations::default(),
             pending: HashMap::new(),
             deferred: HashMap::new(),
             next_id: 0,
@@ -273,7 +307,7 @@ impl Pipeline {
             to_read_env: Vec::new(),
             #[cfg(test)]
             env_auto: None,
-            verify_paths: cfg.allowlist.verify_paths(),
+            verify_paths: verify_paths(cfg),
             spoken: HashMap::new(),
             enforced: HashMap::new(),
             to_enforce: Vec::new(),
@@ -288,6 +322,7 @@ impl Pipeline {
             incident_dropped: 0,
             verify_skipped: 0,
             deferred_overflow: 0,
+            criu_unscored: 0,
             incident_suppressed: 0,
             debug,
         }
@@ -308,7 +343,7 @@ impl Pipeline {
         self.mode = cfg.general.mode;
         self.enforcing
             .store(self.mode == Mode::Enforce, Ordering::Relaxed);
-        self.verify_paths = cfg.allowlist.verify_paths();
+        self.verify_paths = verify_paths(cfg);
     }
 
     /// Pins may have changed on reload, so a `Pinned` verdict no longer
@@ -780,6 +815,44 @@ impl Pipeline {
             .is_some_and(|s| s.abs_diff(k.start_time_ns) <= SLACK_NS)
     }
 
+    /// Whether `p` is the helper's criu for a migration under way: a
+    /// process that itself exec'd the verified, untainted criu in the
+    /// helper's unit (the dump) or the box's scope (the restore), going
+    /// by the cgroup id the kernel gave at exec, and whose parent is the
+    /// helper in its unit (the restore's parent is a fork of the helper
+    /// that never exec'd, so it keeps the helper's). The parent's exe is
+    /// only a path; its cgroup id is what proves it. Not its forks, which
+    /// become the copies, nor a copy let run early that execs criu: its
+    /// parent is criu or a copy, in -b. Needs no live process, so a
+    /// signal scored late is judged the same.
+    // Root that puts itself in one of those very cgroups and execs the
+    // host's criu passes too. Accepted: root can already do worse.
+    // A signal scored once the migration has ended (a late verdict, a
+    // backlog) is scored as any other and may open an incident on criu:
+    // that fails closed.
+    fn box_criu(&self, p: &ProcInfo, parent: Option<&ProcInfo>) -> bool {
+        let trusted = matches!(
+            p.verification,
+            Verification::RpmOwned { .. } | Verification::Pinned
+        );
+        if !p.execd || p.exe.as_deref() != Some(Path::new(CRIU)) || !trusted || p.taint().is_some()
+        {
+            return false;
+        }
+        let Some(parent) = parent.filter(|a| a.exe.as_deref() == Some(Path::new(HELPER_EXE)))
+        else {
+            return false;
+        };
+        self.migrations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|m| {
+                m.helper == Some(parent.cgroup_id)
+                    && (m.helper == Some(p.cgroup_id) || m.b == Some(p.cgroup_id))
+            })
+    }
+
     fn score(
         &mut self,
         subject: &ProcInfo,
@@ -793,6 +866,19 @@ impl Pipeline {
         // makes memfds for its parasite: none of that is the tree's
         // doing, nor an attack.
         if self.dumping(subject.key) {
+            return;
+        }
+        // The same for the helper's other criu: the restore ptraces the
+        // copies it makes and makes memfds for them too.
+        if self.box_criu(subject, ancestors.first()) {
+            self.criu_unscored += 1;
+            if self.debug {
+                eprintln!(
+                    "aegisd: debug: tgid {} criu of a migration: {} not scored",
+                    subject.key.tgid,
+                    sig.name()
+                );
+            }
             return;
         }
         let refs: Vec<&ProcInfo> = ancestors.iter().collect();
@@ -1435,6 +1521,227 @@ mod tests {
             .insert(60, key(60).start_time_ns + 500_000_000);
         runc_self_clone(&mut p, None);
         assert_eq!(p.store().open_count(), 1);
+    }
+
+    /// Kernel cgroup ids for the box tests: m1's helper unit and box
+    /// scope, which the enforcer has shared; sshd's unit; m2's helper
+    /// unit, m2 not migrating; a lookalike `.../aegis-incident-m1-b.scope`
+    /// made somewhere else.
+    const HELPER: u64 = 7;
+    const BOX: u64 = 99;
+    const SSHD: u64 = 5;
+    const M2: u64 = 8;
+    const LOOKALIKE: u64 = 123;
+
+    /// A pipeline with migration m1 under way.
+    fn box_pipeline(name: &str) -> (Pipeline, Dir) {
+        let (mut p, d) = pipeline(name);
+        p.verify_paths.insert(CRIU.into());
+        p.migrations.lock().unwrap().insert(
+            "m1".into(),
+            BoxCgroups {
+                helper: Some(HELPER),
+                b: Some(BOX),
+            },
+        );
+        (p, d)
+    }
+
+    /// 50 execs `parent` in `parent_cg` and forks `tgid`, which execs
+    /// `exe` in `cg`.
+    fn exec_under(p: &mut Pipeline, parent: (&str, u64), tgid: u32, exe: &str, cg: u64) {
+        let mut e = exec(50, parent.0, 0);
+        e.cgroup_id = parent.1;
+        p.handle(&e);
+        p.verified(&exe_key(parent.0), rpm("x"));
+        p.handle(&fork(50, tgid));
+        let mut e = exec(tgid, exe, 0);
+        e.cgroup_id = cg;
+        p.handle(&e);
+    }
+
+    /// The helper, in its unit, forks `tgid`, which execs `exe` in `cg`:
+    /// the shape of the dump (`cg` the unit) and the restore (-b).
+    fn exec_in(p: &mut Pipeline, tgid: u32, exe: &str, cg: u64) {
+        exec_under(p, (HELPER_EXE, HELPER), tgid, exe, cg);
+    }
+
+    /// Two memfds and an attach to pid 1, as the box's criu restore
+    /// makes: 65 if scored.
+    fn restore_signals(p: &mut Pipeline, tgid: u32) {
+        p.handle(&ev(EventKind::MemfdCreate, tgid));
+        p.handle(&ev(EventKind::MemfdCreate, tgid));
+        p.handle(&ptrace_pid1(tgid));
+    }
+
+    /// `tgid` execs `exe` in `cg`, verified as `v`, then does what the
+    /// restore does.
+    fn criu_restore(p: &mut Pipeline, tgid: u32, exe: &str, cg: u64, v: Verification) {
+        exec_in(p, tgid, exe, cg);
+        p.verified(&exe_key(exe), v);
+        p.to_verify.clear();
+        restore_signals(p, tgid);
+        assert_eq!(p.deferred.len(), 0);
+    }
+
+    fn unscored(p: &Pipeline, tgid: u32) -> bool {
+        p.store().open_count() == 0
+            && p.scorer
+                .components(&key(tgid), 1_000_000_000)
+                .iter()
+                .all(|c| *c == 0.0)
+    }
+
+    fn score_of(p: &Pipeline, tgid: u32) -> f64 {
+        p.scorer.components(&key(tgid), 1_000_000_000).iter().sum()
+    }
+
+    #[test]
+    fn criu_is_verified_though_no_allowlist_names_it() {
+        let mut cfg = Config::default();
+        assert!(
+            !verify_paths(&cfg).contains(Path::new(CRIU)),
+            "refuse reads no new path"
+        );
+        cfg.quarantine.filesystem = FilesystemMode::Overlay;
+        assert!(verify_paths(&cfg).contains(Path::new(CRIU)));
+        let (mut p, _d) = pipeline("criu-verified");
+        p.verify_paths.insert(CRIU.into());
+        p.handle(&exec(70, CRIU, 0));
+        assert_eq!(lookups(&p.to_verify), paths(&[CRIU]));
+    }
+
+    #[test]
+    fn the_helpers_criu_during_its_migration_is_not_scored() {
+        // The restore, in the box's scope, and criu in the helper's unit;
+        // by rpm or by a pin.
+        for (i, (cg, v)) in [
+            (BOX, rpm("criu")),
+            (HELPER, rpm("criu")),
+            (BOX, Verification::Pinned),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut p, _d) = box_pipeline(&format!("box-criu-{i}"));
+            criu_restore(&mut p, 71, CRIU, cg, v);
+            assert!(unscored(&p, 71), "{cg}: {:?}", p.store().list());
+            assert_eq!(p.criu_unscored, 3);
+        }
+    }
+
+    #[test]
+    fn the_helpers_criu_is_scored_once_the_migration_ends() {
+        let (mut p, _d) = box_pipeline("box-criu-ended");
+        criu_restore(&mut p, 71, CRIU, BOX, rpm("criu"));
+        assert!(unscored(&p, 71));
+        p.migrations.lock().unwrap().clear();
+        p.handle(&ev(EventKind::MemfdCreate, 71));
+        p.handle(&ptrace_pid1(71));
+        let l = p.store().list();
+        assert_eq!((l.len(), l[0].max_score), (1, 65.0), "{l:?}");
+    }
+
+    #[test]
+    fn a_deferred_signal_of_the_helpers_criu_is_judged_after_it_exits() {
+        // The verdict lands only after criu has gone: nothing to read in
+        // /proc, and the cgroup id from its exec still decides.
+        let (mut p, _d) = box_pipeline("box-criu-deferred");
+        exec_in(&mut p, 71, CRIU, BOX);
+        restore_signals(&mut p, 71);
+        assert_eq!(p.deferred.len(), 3);
+        p.handle(&ev(EventKind::Exit, 71));
+        p.verified(&exe_key(CRIU), rpm("criu"));
+        assert_eq!(p.deferred.len(), 0);
+        assert_eq!((p.store().open_count(), p.criu_unscored), (0, 3));
+    }
+
+    #[test]
+    fn a_fork_of_the_helpers_criu_is_scored_during_the_migration() {
+        // criu's forks become the copies: same image, same verdict, same
+        // cgroup, but they never exec'd criu themselves.
+        let (mut p, _d) = box_pipeline("box-criu-copy");
+        criu_restore(&mut p, 71, CRIU, BOX, rpm("criu"));
+        p.handle(&fork(71, 90));
+        restore_signals(&mut p, 90);
+        assert_eq!(score_of(&p, 71), 0.0);
+        assert_eq!(score_of(&p, 90), 65.0);
+        assert_eq!(p.store().open_count(), 1);
+    }
+
+    #[test]
+    fn only_a_criu_the_helper_started_from_its_unit_goes_unscored() {
+        // A copy let run early (a SIGCONT from outside) that execs criu
+        // in -b: a fresh exec, verified, in the box's cgroup.
+        let (mut p, _d) = box_pipeline("box-copy-execs-criu");
+        criu_restore(&mut p, 71, CRIU, BOX, rpm("criu"));
+        p.handle(&fork(71, 90));
+        let mut e = exec(90, CRIU, 0);
+        e.cgroup_id = BOX;
+        p.handle(&e);
+        p.verified(&exe_key(CRIU), rpm("criu"));
+        restore_signals(&mut p, 90);
+        assert_eq!(score_of(&p, 71), 0.0);
+        assert_eq!(score_of(&p, 90), 65.0);
+        // The parent: the helper's exe in -b, another exe in the helper's
+        // unit, none known at all.
+        for (i, parent) in [(HELPER_EXE, BOX), ("/usr/bin/bash", HELPER)]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut p, _d) = box_pipeline(&format!("box-criu-parent-{i}"));
+            exec_under(&mut p, parent, 71, CRIU, BOX);
+            p.verified(&exe_key(CRIU), rpm("criu"));
+            restore_signals(&mut p, 71);
+            assert_eq!(score_of(&p, 71), 65.0, "{parent:?}");
+        }
+        let (mut p, _d) = box_pipeline("box-criu-orphan");
+        let mut e = exec(71, CRIU, 0);
+        e.cgroup_id = BOX;
+        p.handle(&e);
+        p.verified(&exe_key(CRIU), rpm("criu"));
+        restore_signals(&mut p, 71);
+        assert_eq!(score_of(&p, 71), 65.0);
+    }
+
+    #[test]
+    fn only_a_verified_untainted_criu_in_a_migrations_cgroup_goes_unscored() {
+        let scored = |name: &str, exe: &str, cg: u64, v: Verification| {
+            let (mut p, _d) = box_pipeline(name);
+            criu_restore(&mut p, 71, exe, cg, v);
+            let l = p.store().list();
+            assert_eq!(l.len(), 1, "{name}: {l:?}");
+            assert_eq!(l[0].max_score, 65.0, "{name}");
+        };
+        // Another exe in the helper's unit and in the box's scope.
+        scored("box-not-criu", "/usr/bin/x", HELPER, rpm("x"));
+        scored("box-not-criu-b", "/usr/bin/x", BOX, rpm("x"));
+        // criu elsewhere: another unit, the unit of an id not migrating,
+        // a cgroup at a lookalike path, no cgroup id at all.
+        scored("box-criu-sshd", CRIU, SSHD, rpm("criu"));
+        scored("box-criu-m2", CRIU, M2, rpm("criu"));
+        scored("box-criu-lookalike", CRIU, LOOKALIKE, rpm("criu"));
+        scored("box-criu-no-cg", CRIU, 0, rpm("criu"));
+        // A criu unproven: no verdict, or another file.
+        scored("box-criu-unverified", CRIU, BOX, Verification::Unverified);
+        scored("box-criu-modified", CRIU, BOX, Verification::Modified);
+        // A criu with a loader variable in its environment.
+        let (mut p, _d) = box_pipeline("box-criu-preload");
+        exec_in(&mut p, 71, CRIU, BOX);
+        p.handle(&exec_env(71, ENV_LOADER_VAR));
+        p.verified(&exe_key(CRIU), rpm("criu"));
+        restore_signals(&mut p, 71);
+        assert_eq!(score_of(&p, 71), 65.0);
+        // A criu something else has attached to.
+        let (mut p, _d) = box_pipeline("box-criu-traced");
+        exec_in(&mut p, 71, CRIU, BOX);
+        p.verified(&exe_key(CRIU), rpm("criu"));
+        let mut a = ev(EventKind::Ptrace, 95);
+        a.ptrace_request = 16;
+        a.target_tgid = 71;
+        p.handle(&a);
+        restore_signals(&mut p, 71);
+        assert_eq!(score_of(&p, 71), 65.0);
     }
 
     #[test]
