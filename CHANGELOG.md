@@ -56,7 +56,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   image itself, read-only, in a mount namespace of its own, so it works
   while the box runs, after a kill, after a reboot and with aegisd
   stopped. `incidents show` gains a box section (its state, how full
-  its image is, the change counts, the merge log), and `aegisctl`
+  its image is, how many paths changed, the merge log), and `aegisctl`
   gains `--config` to say where the incidents are.
 
 ### Security

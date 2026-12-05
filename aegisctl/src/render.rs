@@ -5,7 +5,8 @@ use std::io::IsTerminal;
 
 use aegis_proto::honeypot::{ShowHoneypot, MAX_SHOWN};
 use aegis_proto::{IncidentSummary, Response};
-use aegisctl::boxfs::{BoxView, Kind, Walk, MAX_DEPTH, MAX_ENTRIES};
+use aegisctl::boxfs::BoxView;
+use aegisctl::table;
 use serde_json::Value;
 
 use crate::preflight::{Check, Status};
@@ -23,43 +24,6 @@ fn paint(s: &str, code: &str, on: bool) -> String {
 }
 
 pub use aegis_proto::clean;
-
-/// Rows of cells as left-aligned columns, two spaces apart. The last
-/// column is not padded.
-fn table(rows: &[Vec<String>]) -> String {
-    let rows: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| r.iter().map(|c| clean(c)).collect())
-        .collect();
-    let rows = &rows[..];
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let w: Vec<usize> = (0..cols)
-        .map(|i| {
-            rows.iter()
-                .filter_map(|r| r.get(i))
-                .map(|c| c.chars().count())
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let mut out = String::new();
-    for r in rows {
-        let line: Vec<String> = r
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                if i + 1 == r.len() {
-                    c.clone()
-                } else {
-                    format!("{c:<0$}", w[i])
-                }
-            })
-            .collect();
-        out += line.join("  ").trim_end();
-        out.push('\n');
-    }
-    out
-}
 
 fn duration(s: u64) -> String {
     let (d, h, m) = (s / 86400, s % 86400 / 3600, s % 3600 / 60);
@@ -514,23 +478,17 @@ fn mib(n: u64) -> String {
 }
 
 /// `incidents show`'s box section: the box's state, how full its image
-/// is, what it changed, and how much of that was merged.
-pub fn box_section(b: &BoxView) -> String {
+/// is, how many paths it changed, and how much of that was merged. No
+/// file is compared here; `incidents diff` says what each change is.
+pub fn box_section(id: &str, b: &BoxView) -> String {
     let image = match &b.image {
         Ok((used, size)) => format!("{} used of {}", mib(*used), mib(*size)),
         Err(e) => e.clone(),
     };
     let changes = match &b.changes {
         Ok(w) => {
-            let n = |k: Kind| w.changes.iter().filter(|c| c.kind == k).count();
-            let mut s = format!(
-                "{} added, {} modified, {} deleted, {} replaced, {} metadata only",
-                n(Kind::Added),
-                n(Kind::Modified),
-                n(Kind::Deleted),
-                n(Kind::Replaced),
-                n(Kind::Meta)
-            );
+            let n = w.changes.len();
+            let mut s = format!("{n} path{}", if n == 1 { "" } else { "s" });
             if w.unread > 0 {
                 s += &format!(", {} unreadable", w.unread);
             }
@@ -539,6 +497,9 @@ pub fn box_section(b: &BoxView) -> String {
             }
             if w.stale {
                 s += "; the image's log wasn't replayed, so the newest may be missing";
+            }
+            if n > 0 || w.cut {
+                s += &format!("; `aegisctl incidents diff {id}` lists them");
             }
             s
         }
@@ -558,72 +519,6 @@ pub fn box_section(b: &BoxView) -> String {
     ]
     .map(|(k, v)| vec![String::new(), k.to_string(), v]);
     format!("\nbox\n{}", table(&rows))
-}
-
-/// A path from the upper layer, for a terminal: bytes that aren't UTF-8
-/// as `\xNN`, then `clean`.
-fn shown(b: &[u8]) -> String {
-    let mut o = String::new();
-    for c in b.utf8_chunks() {
-        o += c.valid();
-        for x in c.invalid() {
-            o += &format!("\\x{x:02x}");
-        }
-    }
-    clean(&o)
-}
-
-/// `incidents diff`: one line per change. The path is the tree's; the
-/// host path follows an arrow when it differs, and a filesystem only the
-/// box had is marked so.
-pub fn diff(w: &Walk) -> String {
-    let mut o = if w.changes.is_empty() {
-        "No changes.\n".to_string()
-    } else {
-        let mut rows = vec![["KIND", "TYPE", "FLAGS", "PATH"].map(String::from).to_vec()];
-        for c in &w.changes {
-            let kind = match c.kind {
-                Kind::Added => "added",
-                Kind::Modified => "modified",
-                Kind::Deleted => "deleted",
-                Kind::Replaced => "replaced",
-                Kind::Meta => "metadata",
-            };
-            let flags: Vec<&str> = [(c.device, "device"), (c.setid, "setid"), (c.fcaps, "fcaps")]
-                .into_iter()
-                .filter_map(|(on, f)| on.then_some(f))
-                .collect();
-            let t = shown(&c.tree_path);
-            let path = match &c.host_path {
-                None => format!("{t} (box only)"),
-                Some(h) if *h == c.tree_path => t,
-                Some(h) => format!("{t} -> {}", shown(h)),
-            };
-            rows.push(vec![
-                kind.into(),
-                format!("{:?}", c.file_type).to_lowercase(),
-                if flags.is_empty() {
-                    "-".into()
-                } else {
-                    flags.join(",")
-                },
-                path,
-            ]);
-        }
-        table(&rows)
-    };
-    if w.unread > 0 {
-        o += &format!("{} entries couldn't be read and aren't listed\n", w.unread);
-    }
-    if w.stale {
-        o += "the image wasn't unmounted cleanly and its log wasn't replayed: the newest changes may be missing\n";
-    }
-    if w.cut {
-        o += &format!(
-            "stopped at {MAX_ENTRIES} entries or {MAX_DEPTH} levels deep: there are more changes than these\n"
-        );
-    }
-    o
 }
 
 pub fn preflight(checks: &[Check], colour: bool) -> String {
@@ -648,7 +543,7 @@ pub fn preflight(checks: &[Check], colour: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aegisctl::boxfs::{Change, FileType};
+    use aegisctl::boxfs::{Change, FileType, Kind, Walk, MAX_ENTRIES};
     use serde_json::json;
 
     #[test]
@@ -717,9 +612,7 @@ mod tests {
                 change(Kind::Modified, "/c", Some("/c")),
                 change(Kind::Meta, "/d", Some("/d")),
             ],
-            cut: false,
-            unread: 0,
-            stale: false,
+            ..Walk::default()
         };
         let b = BoxView {
             state: "running",
@@ -727,11 +620,11 @@ mod tests {
             changes: Ok(w.clone()),
             merge_log: Ok(Some(3)),
         };
-        let o = box_section(&b);
+        let o = box_section("AEG-1", &b);
         assert_eq!(
             o,
             "\nbox\n  state      running\n  image      12.0 MiB used of 512.0 MiB\n  \
-             changes    2 added, 1 modified, 0 deleted, 0 replaced, 1 metadata only\n  \
+             changes    4 paths; `aegisctl incidents diff AEG-1` lists them\n  \
              merge log  3 entries\n"
         );
         let cut = BoxView {
@@ -744,13 +637,13 @@ mod tests {
             }),
             merge_log: Ok(None),
         };
-        let o = box_section(&cut);
+        let o = box_section("AEG-1", &cut);
         assert!(
             o.contains("  state      ended\n  image      no box image\n"),
             "{o}"
         );
         assert!(
-            o.contains("1 metadata only, 2 unreadable, and more not counted"),
+            o.contains("4 paths, 2 unreadable, and more not counted; `aegisctl"),
             "{o}"
         );
         assert!(o.ends_with("  merge log  none\n"), "{o}");
@@ -761,7 +654,7 @@ mod tests {
     fn a_non_root_show_says_how_to_see_the_changes() {
         let id = "AEG-20261204-101500-0123456789abcdef";
         let v = aegisctl::boxfs::view(std::path::Path::new("/nonexistent"), id, 1000);
-        let o = box_section(&v);
+        let o = box_section(id, &v);
         assert!(
             o.contains(&format!("sudo aegisctl incidents diff {id}")),
             "{o}"
@@ -816,7 +709,7 @@ mod tests {
             std::fs::write(b.join("img/u/0").join(std::ffi::OsStr::from_bytes(n)), "").unwrap();
         }
         let w = walk_fx(&b);
-        let t = diff(&w);
+        let t = aegisctl::boxfs::text(&w);
         assert_inert(&t);
         // A header and one line a name: nothing smuggled in.
         assert_eq!(t.lines().count(), 5, "{t}");
@@ -837,6 +730,69 @@ mod tests {
     }
 
     #[test]
+    fn show_counts_paths_and_compares_nothing() {
+        let b = upper_fx("count");
+        std::fs::write(b.join("host/same"), "s").unwrap();
+        std::fs::write(b.join("img/u/0/same"), "s").unwrap();
+        std::fs::write(b.join("img/u/0/new"), "n").unwrap();
+        let m = aegis_proto::boxed::Mounts {
+            uppers: vec![aegis_proto::boxed::UpperMount {
+                n: 0,
+                mount_point: "/".into(),
+                dev: "253:0".into(),
+                fs_root: "/".into(),
+                host_path: Some("/".into()),
+            }],
+        };
+        let u = aegisctl::boxfs::Upper::at(&b.join("img")).unwrap();
+        let w = aegisctl::boxfs::walk_paths(&u, &m, &Default::default(), &b.join("host"));
+        // Never read, so never found to be the same bytes.
+        assert!(w.changes.iter().all(|c| c.kind != Kind::Meta), "{w:?}");
+        assert!(!w.compare_capped);
+        let v = BoxView {
+            state: "ended",
+            image: Ok((1, 2)),
+            changes: Ok(w),
+            merge_log: Ok(None),
+        };
+        let o = box_section("AEG-1", &v);
+        assert!(
+            o.contains("changes    2 paths; `aegisctl incidents diff AEG-1` lists them"),
+            "{o}"
+        );
+        assert!(!o.contains("added") && !o.contains("modified"), "{o}");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_name_cannot_pass_for_the_host_path_or_an_escape() {
+        use std::os::unix::ffi::OsStrExt;
+        let b = upper_fx("ambig");
+        let names: [&[u8]; 5] = [
+            b"x -> fake",
+            b"y (box only)",
+            b"lit\\x1bb",
+            b"esc\x1bb",
+            b"q\"uote",
+        ];
+        for n in names {
+            std::fs::write(b.join("img/u/0").join(std::ffi::OsStr::from_bytes(n)), "").unwrap();
+        }
+        let t = aegisctl::boxfs::text(&walk_fx(&b));
+        assert_inert(&t);
+        let col = t.lines().next().unwrap().find("PATH").unwrap();
+        let paths: Vec<&str> = t.lines().skip(1).map(|l| &l[col..]).collect();
+        assert!(paths.contains(&"\"/x -> fake\""), "{t}");
+        assert!(paths.contains(&"\"/y (box only)\""), "{t}");
+        // A backslash in the name is doubled; a real ESC is \x1b.
+        assert!(paths.contains(&"/lit\\\\x1bb"), "{t}");
+        assert!(paths.contains(&"/esc\\x1bb"), "{t}");
+        // No space, no quotes: a quote stands as itself.
+        assert!(paths.contains(&"/q\"uote"), "{t}");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
     fn the_entry_cap_cuts_and_says_so() {
         let b = upper_fx("cap");
         let u = b.join("img/u/0");
@@ -846,7 +802,7 @@ mod tests {
         let w = walk_fx(&b);
         assert!(w.cut);
         assert_eq!(w.changes.len(), MAX_ENTRIES);
-        let t = diff(&w);
+        let t = aegisctl::boxfs::text(&w);
         let last = t.lines().last().unwrap();
         assert!(
             last.contains(&format!("stopped at {MAX_ENTRIES} entries")),

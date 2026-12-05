@@ -258,15 +258,21 @@ aegisd:
 box
   state      running
   image      14.2 MiB used of 499.6 MiB
-  changes    3 added, 1 modified, 1 deleted, 0 replaced, 1 metadata only
+  changes    6 paths; `aegisctl incidents diff <id>` lists them
   merge log  none
 ```
 
 `state` is the box scope's own word: `running`, `frozen` (its run
 ended and aegisd froze it), or `ended` (nothing left in it). `image` is
 the space used inside the box's image against the size of its
-filesystem. `changes` counts what [`incidents diff`](#incidents-diff-id)
-would list, and says when that walk was cut short. `merge log` is the
+filesystem, as the filesystem reports it. It reads higher while the
+box runs: XFS holds space in reserve while the image is mounted
+read-write, and gives it back once the box is gone and aegisctl reads
+the image read-only. `changes` counts the paths
+[`incidents diff`](#incidents-diff-id) would list, and says when that
+walk was cut short. It reads no file to get there, so it can't tell a
+modified file from one whose bytes are the same; `diff` does that.
+`merge log` is the
 number of lines in `box/merge.log`, or `none`. A migration that failed
 before the box existed shows `no box image`. The section is text only:
 `--json` is `incident.json` as before.
@@ -421,11 +427,17 @@ and `fcaps` (a file with capabilities).
 
 `PATH` is the path as the tree saw it. Where the host path it maps to
 is different, it follows after `->`, and a filesystem only the tree's
-own mount namespace had is marked `(box only)`. A directory that only
+own mount namespace had is marked `(box only)`. Both happen only to a
+tree with a mount namespace of its own, such as a service with
+`PrivateTmp=`, and v0.4.0 doesn't box those, so for now the two paths
+are always the same. A path with a space
+in it is shown in double quotes, a `"` in it as `\"`, so no name can
+pass for that arrow or that mark. A directory that only
 holds a changed file isn't listed itself, and the files the box was
 seeded with (the honeypot's CA, in honeypot mode) are left out. The
-order is the same every time: name order, a directory before what's in
-it.
+order is the same every time: grouped by mount, in the order
+`mounts.json` numbers them, then by name within each, a directory
+before what's in it.
 
 `diff` doesn't ask aegisd anything, so it works while the box runs,
 after you kill it, after a reboot, and with aegisd stopped. While the
@@ -440,9 +452,19 @@ says so on its last line, since the newest changes may be missing.
 The tree that wrote the image is hostile, and diff reads it that way.
 It never follows a link: a link is listed, and what it points to is
 neither read nor walked. Names are escaped as in
-[Text from processes](#text-from-processes). It stops after 100,000
-entries or 128 directories deep, and its last line says so. Entries it
-couldn't read are counted on a line of their own.
+[Text from processes](#text-from-processes). It stops at 100,000
+entries, at 128 directories deep, at a path over 4,096 bytes, or once
+it holds 64 MiB of paths, and its last line says which. Past 4 GiB of
+comparing in all, a file the same size as the host's is counted as
+modified without being read, and a line says so. Entries it couldn't
+read are counted on a line of their own.
+
+A few things get a line of their own instead of a guess. A host
+directory diff can't open, for any reason but its not being there (a
+link, say), means nothing below it can be told apart from the host's,
+so none of it is listed and the line names the directory. And
+`mounts.json` naming one upper twice, or an upper in the image it
+doesn't name at all, is said, never walked as if it meant something.
 
 With `--json`:
 
@@ -461,21 +483,30 @@ With `--json`:
     }
   ],
   "cut": false,
+  "cut_why": [],
   "unread": 0,
-  "stale": false
+  "stale": false,
+  "compare_capped": false,
+  "notes": []
 }
 ```
 
 `kind` is `added`, `modified`, `deleted`, `replaced` or `meta`.
 `host_path` is `null` for a box-only path. Paths are exact: a string
 when the name is UTF-8, with control characters as `\u` escapes, and
-otherwise an array of its bytes. `cut` and `stale` are the last-line
-notes above; `unread` is the count of entries it couldn't read.
+otherwise an array of its bytes. `cut`, `stale` and `compare_capped`
+are the trailing lines above; `cut_why` lists `entries`, `depth`,
+`path_length` or `path_bytes`; `unread` is the count of entries it
+couldn't read. Each of `notes` has a `note` of `duplicate_upper` (with
+`n`), `stray_upper` (with `name`) or `host_unreadable` (with
+`host_path` and `error`).
 
 `diff` refuses a bad id before it reads anything, then any user but
 root: `incidents diff must run as root: it reads the box's image
 itself`. An incident that was never boxed, or whose migration failed
-before the box was built, gets `<id> has no box`.
+before the box was built, gets `<id> has no box`. An image that isn't
+a regular file owned by root, or that group or others can write, isn't
+mounted.
 
 ## `incidents release <id>`
 
@@ -553,7 +584,9 @@ controls both, as do the names in a box's image. Before printing them,
 `aegisctl` turns control characters and bidirectional or zero-width
 marks into visible escapes such as `\x1b` or `\u{202e}`, so a crafted
 name can't rewrite your terminal. A name that isn't UTF-8 shows its
-odd bytes as `\xff`. The same goes for everything the honeypot recorded, which
+odd bytes as `\xff`. In `incidents diff`, a backslash in a name shows
+as `\\`, so a name spelled `a\x1bb` can't pass for one holding a real
+escape. The same goes for everything the honeypot recorded, which
 the observed tree controls. JSON output, `--json` and `incidents stix`,
 writes those characters as `\u` escapes, which parse back to the same
 string.

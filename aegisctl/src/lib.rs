@@ -4,6 +4,8 @@
 
 pub mod boxfs;
 
+use aegis_proto::clean;
+
 /// The value of `key` in `[section]`, unquoted. Line-based and lenient:
 /// preflight must work on a file aegisd would reject.
 pub fn config_value(src: &str, section: &str, key: &str) -> Option<String> {
@@ -21,4 +23,41 @@ pub fn config_value(src: &str, section: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Rows of cells as left-aligned columns, two spaces apart. The last
+/// column is not padded.
+pub fn table(rows: &[Vec<String>]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| r.iter().map(|c| clean(c)).collect())
+        .collect();
+    let rows = &rows[..];
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let w: Vec<usize> = (0..cols)
+        .map(|i| {
+            rows.iter()
+                .filter_map(|r| r.get(i))
+                .map(|c| c.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    for r in rows {
+        let line: Vec<String> = r
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i + 1 == r.len() {
+                    c.clone()
+                } else {
+                    format!("{c:<0$}", w[i])
+                }
+            })
+            .collect();
+        out += line.join("  ").trim_end();
+        out.push('\n');
+    }
+    out
 }

@@ -228,13 +228,11 @@ fn diff(config: &Path, id: &str, euid: u32, json: bool) -> Result<String, String
         }
     })?;
     let w = boxfs::walk(&up, &mounts, &seeded, Path::new("/"));
-    if json {
-        Ok(json_text(
-            &serde_json::to_value(&w).map_err(|e| e.to_string())?,
-        ))
+    Ok(if json {
+        boxfs::json(&w)
     } else {
-        Ok(render::diff(&w))
-    }
+        boxfs::text(&w)
+    })
 }
 
 /// JSON for stdout: pretty, and with nothing a terminal would act on.
@@ -328,7 +326,7 @@ fn run(cli: &Cli) -> Result<(String, u8), String> {
             if render::tried_box(v) {
                 // SAFETY: no arguments, no memory.
                 let euid = unsafe { libc::geteuid() };
-                o += &render::box_section(&boxfs::view(&cli.config, &id, euid));
+                o += &render::box_section(&id, &boxfs::view(&cli.config, &id, euid));
             }
             o
         }
