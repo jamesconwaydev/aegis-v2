@@ -5,8 +5,11 @@
 # The network namespace boxes reach the honeypot through, with
 # filesystem = "overlay" and network = "honeypot". It has a loopback and
 # nothing else: each box adds a veth of its own and an nft table that
-# sends its traffic to the honeypot and drops the rest. Nothing in it
-# leads anywhere, so with every rule gone a box reaches nothing.
+# sends its traffic to the honeypot and drops the rest. Forwarding is
+# off here whatever the host's is, so one box never reaches another,
+# and nothing in it leads anywhere. With every rule gone, a box reaches
+# only the honeypot's sockets at its gateway, which close at once on an
+# address that isn't an incident's.
 [Unit]
 Description=Aegis v2 network namespace for boxes to reach the honeypot
 Documentation=https://github.com/jamesconwaydev/aegis-v2
@@ -16,6 +19,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/ip netns add aegis-hp
 ExecStart=/usr/sbin/ip -n aegis-hp link set lo up
+ExecStart=/usr/sbin/ip netns exec aegis-hp sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0
 ExecStop=/usr/sbin/ip netns delete aegis-hp
 
 [Install]

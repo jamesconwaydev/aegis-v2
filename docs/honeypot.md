@@ -411,11 +411,18 @@ box, with the address `10.77.x.y` and a default route through
 `aegis_aeb…` (one `ip`, one `ip6`), sends every TCP connection from
 that interface, to any address and port, to `tcp_port`, and UDP to
 port 53 to `dns_port`, with the source rewritten to the incident's
-address in `127.77.0.0/16`. Everything else that arrives on it is
-dropped: other UDP, ICMP (a ping to the gateway included) and IPv6.
-Nothing is forwarded, and `aegis-hp` has no route out, so with every
-rule gone a box reaches nothing at all. `systemctl reload nftables`
-doesn't touch another namespace's rules.
+address in `127.77.0.0/16`. Only the box's own `10.77.x.y` is
+accepted as a source, so one box can't pass itself off as another.
+Everything else that arrives on it is dropped: other UDP, ICMP (a ping
+to the gateway included) and IPv6.
+
+`aegis-honeypot-netns.service` turns forwarding off inside `aegis-hp`,
+whatever the host's setting, and `aegis-hp` has no route out. So if
+every rule there is flushed, a box reaches no other box and nothing
+outside. All it can reach is the honeypot's sockets at its gateway,
+and the honeypot closes a connection, or ignores a datagram, whose
+address isn't an incident's, without recording it. `systemctl reload
+nftables` doesn't touch another namespace's rules.
 
 The honeypot answers as it does for an observed tree, and sessions
 file by address in the same way. The box opens its address at

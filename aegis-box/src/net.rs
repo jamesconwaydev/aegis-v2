@@ -8,6 +8,7 @@
 //! has its loopback and nothing else.
 
 use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use aegis_proto::boxed::Job;
@@ -43,9 +44,13 @@ pub fn table(ifname: &str) -> String {
 }
 
 /// The nft text loaded inside `aegis-hp` for one box: its own tables,
-/// which touch only traffic in on `ifname`, so boxes don't meet.
+/// which touch only traffic in on `ifname`, so boxes don't meet. Only
+/// the box's own source address is accepted: a packet another box's
+/// address is forged on is dropped before its conntrack entry is
+/// confirmed, so it can't land in that box's sessions.
 pub fn hp_rules(ifname: &str, addr: Ipv4Addr, tcp: u16, dns: u16) -> String {
     let t = table(ifname);
+    let own = box_addr(addr);
     format!(
         "table ip {t} {{
 \tchain hp_pre {{
@@ -59,8 +64,8 @@ pub fn hp_rules(ifname: &str, addr: Ipv4Addr, tcp: u16, dns: u16) -> String {
 \t}}
 \tchain hp_in {{
 \t\ttype filter hook input priority filter; policy accept;
-\t\tiifname \"{ifname}\" ip daddr {addr} tcp dport {tcp} counter accept
-\t\tiifname \"{ifname}\" ip daddr {addr} udp dport {dns} counter accept
+\t\tiifname \"{ifname}\" ip saddr {own} ip daddr {addr} tcp dport {tcp} counter accept
+\t\tiifname \"{ifname}\" ip saddr {own} ip daddr {addr} udp dport {dns} counter accept
 \t\tiifname \"{ifname}\" counter drop
 \t}}
 \tchain hp_fwd {{
@@ -91,10 +96,38 @@ pub fn honeypot(job: &Job) -> Result<Option<(Ipv4Addr, u16, u16)>, String> {
     }
 }
 
-/// The veth for the box whose init is `init_pid`, and its table in
-/// `aegis-hp` (whose path is `netns`). A missing namespace fails before
-/// anything is made.
-pub fn setup(netns: &Path, id: &str, init_pid: u32, job: &Job) -> Result<(), String> {
+/// Runs a program: its name, its arguments and its stdin, if any.
+pub(crate) type Run<'a> =
+    &'a mut dyn FnMut(&str, &[String], Option<&[u8]>) -> Result<String, String>;
+
+fn real(prog: &str, args: &[String], input: Option<&[u8]>) -> Result<String, String> {
+    match input {
+        Some(i) => run_prog_with(prog, args, i),
+        None => run_prog(prog, args),
+    }
+}
+
+/// The veth for the box whose init is `init_pid`, started at
+/// `init_start_ns`, and its table in `aegis-hp` (whose path is `netns`).
+/// A missing namespace fails before anything is made.
+pub fn setup(
+    netns: &Path,
+    id: &str,
+    init_pid: u32,
+    init_start_ns: u64,
+    job: &Job,
+) -> Result<(), String> {
+    setup_with(netns, id, init_pid, init_start_ns, job, &mut real)
+}
+
+pub(crate) fn setup_with(
+    netns: &Path,
+    id: &str,
+    init_pid: u32,
+    init_start_ns: u64,
+    job: &Job,
+    run: Run,
+) -> Result<(), String> {
     let Some((addr, tcp, dns)) = honeypot(job)? else {
         return Ok(());
     };
@@ -105,19 +138,27 @@ pub fn setup(netns: &Path, id: &str, init_pid: u32, job: &Job) -> Result<(), Str
             netns.display()
         ));
     }
+    // The box's namespace held open, then the pid checked to be the init
+    // still: a pid used again can't stand in for it after this.
+    let ns = std::fs::File::open(format!("/proc/{init_pid}/ns/net"))
+        .map_err(|e| format!("the box's network namespace: {e}"))?;
+    if crate::build::start_time_ns(init_pid)? != init_start_ns {
+        return Err(format!("process {init_pid} isn't the box init any more"));
+    }
+    let box_ns = format!("/proc/{}/fd/{}", std::process::id(), ns.as_raw_fd());
     let v = veth_name(id);
-    let pid = init_pid.to_string();
     let own = box_addr(addr);
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     // Made straight into the two namespaces: no end is ever on the host.
-    run_prog(
+    run(
         "ip",
         &s(&[
             "link", "add", "name", &v, "netns", NETNS, "type", "veth", "peer", "name", BOX_IF,
-            "netns", &pid,
+            "netns", &box_ns,
         ]),
+        None,
     )?;
-    let hp_ip = |a: &[&str]| run_prog("ip", &s(&[&["-n", NETNS], a].concat()));
+    let mut hp_ip = |a: &[&str]| run("ip", &s(&[&["-n", NETNS], a].concat()), None);
     hp_ip(&[
         "addr",
         "add",
@@ -127,18 +168,16 @@ pub fn setup(netns: &Path, id: &str, init_pid: u32, job: &Job) -> Result<(), Str
         "dev",
         &v,
     ])?;
-    let sysctl = format!("net.ipv4.conf.{v}.route_localnet=1");
-    run_prog(
-        "ip",
-        &s(&["netns", "exec", NETNS, "sysctl", "-qw", &sysctl]),
-    )?;
-    run_prog_with(
-        "ip",
-        &s(&["netns", "exec", NETNS, "nft", "-f", "-"]),
-        hp_rules(&v, addr, tcp, dns).as_bytes(),
-    )?;
-    hp_ip(&["link", "set", &v, "up"])?;
-    let in_box = |a: &[&str]| run_prog("nsenter", &s(&[&["-t", &pid, "-n", "ip"], a].concat()));
+    let localnet = format!("net.ipv4.conf.{v}.route_localnet=1");
+    let rp = format!("net.ipv4.conf.{v}.rp_filter=1");
+    let sysctl = ["netns", "exec", NETNS, "sysctl", "-qw", &localnet, &rp];
+    run("ip", &s(&sysctl), None)?;
+    let rules = hp_rules(&v, addr, tcp, dns);
+    let nft = ["netns", "exec", NETNS, "nft", "-f", "-"];
+    run("ip", &s(&nft), Some(rules.as_bytes()))?;
+    run("ip", &s(&["-n", NETNS, "link", "set", &v, "up"]), None)?;
+    let net = format!("--net={box_ns}");
+    let mut in_box = |a: &[&str]| run("nsenter", &s(&[&[net.as_str(), "ip"], a].concat()), None);
     in_box(&[
         "addr",
         "add",
@@ -158,6 +197,7 @@ pub fn setup(netns: &Path, id: &str, init_pid: u32, job: &Job) -> Result<(), Str
         "dev",
         BOX_IF,
     ])?;
+    drop(ns);
     Ok(())
 }
 
@@ -178,14 +218,27 @@ fn tables_in(listing: &str, ifname: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn link_in_hp(v: &str) -> bool {
-    let a = ["-n", NETNS, "-o", "link", "show", "dev", v].map(String::from);
-    run_prog("ip", &a).is_ok()
+/// Whether link `v` is in `aegis-hp`. Not being able to look counts as
+/// yes: fail closed.
+fn link_in_hp(v: &str, run: Run) -> bool {
+    let a = ["-n", NETNS, "-o", "link", "show"].map(String::from);
+    match run("ip", &a, None) {
+        Ok(out) => links_in(&out).any(|l| l == v),
+        Err(_) => true,
+    }
 }
 
-fn hp_tables(v: &str) -> Result<Vec<(String, String)>, String> {
+/// The link names in `ip -o link show` output (`<n>: <name>[@peer]: ...`).
+fn links_in(out: &str) -> impl Iterator<Item = &str> {
+    out.lines().filter_map(|l| {
+        let name = l.split(": ").nth(1)?;
+        Some(name.split('@').next().unwrap_or(name))
+    })
+}
+
+fn hp_tables(v: &str, run: Run) -> Result<Vec<(String, String)>, String> {
     let a = ["netns", "exec", NETNS, "nft", "list", "tables"].map(String::from);
-    run_prog("ip", &a).map(|l| tables_in(&l, v))
+    run("ip", &a, None).map(|l| tables_in(&l, v))
 }
 
 /// What of incident `id`'s network is left in `aegis-hp`, if anything.
@@ -194,10 +247,10 @@ pub fn leftover(netns: &Path, id: &str) -> Option<String> {
         return None;
     }
     let v = veth_name(id);
-    if link_in_hp(&v) {
+    if link_in_hp(&v, &mut real) {
         return Some(format!("veth {v} in {NETNS}"));
     }
-    match hp_tables(&v) {
+    match hp_tables(&v, &mut real) {
         Ok(t) if t.is_empty() => None,
         Ok(_) => Some(format!("table {} in {NETNS}", table(&v))),
         // Unreadable counts as there: fail closed.
@@ -209,24 +262,33 @@ pub fn leftover(netns: &Path, id: &str) -> Option<String> {
 /// with the box's namespace anyway; this is for a box half made. Looks
 /// first, so a second run does nothing. Returns what it couldn't do.
 pub fn teardown(netns: &Path, id: &str) -> Vec<String> {
+    teardown_with(netns, id, &mut real)
+}
+
+pub(crate) fn teardown_with(netns: &Path, id: &str, run: Run) -> Vec<String> {
     let mut failed = Vec::new();
     if !netns.exists() {
         return failed;
     }
     let v = veth_name(id);
-    if link_in_hp(&v) {
+    if link_in_hp(&v, run) {
         let a = ["-n", NETNS, "link", "del", "dev", &v].map(String::from);
-        if let Err(e) = run_prog("ip", &a) {
-            if link_in_hp(&v) {
-                failed.push(e);
-            }
+        let r = run("ip", &a, None);
+        if link_in_hp(&v, run) {
+            // Its tables are all that filter it: they stay while it does.
+            failed.push(
+                r.err()
+                    .unwrap_or_else(|| format!("veth {v} is still in {NETNS}")),
+            );
+            failed.push(format!("the tables of {v} kept while it is there"));
+            return failed;
         }
     }
-    match hp_tables(&v) {
+    match hp_tables(&v, run) {
         Ok(ts) => {
             for (fam, t) in ts {
                 let a = ["netns", "exec", NETNS, "nft", "delete", "table", &fam, &t];
-                if let Err(e) = run_prog("ip", &a.map(String::from)) {
+                if let Err(e) = run("ip", &a.map(String::from), None) {
                     failed.push(e);
                 }
             }
@@ -260,8 +322,8 @@ mod tests {
 \t}
 \tchain hp_in {
 \t\ttype filter hook input priority filter; policy accept;
-\t\tiifname \"aeb456789abcdef\" ip daddr 127.77.0.5 tcp dport 2580 counter accept
-\t\tiifname \"aeb456789abcdef\" ip daddr 127.77.0.5 udp dport 2553 counter accept
+\t\tiifname \"aeb456789abcdef\" ip saddr 10.77.0.5 ip daddr 127.77.0.5 tcp dport 2580 counter accept
+\t\tiifname \"aeb456789abcdef\" ip saddr 10.77.0.5 ip daddr 127.77.0.5 udp dport 2553 counter accept
 \t\tiifname \"aeb456789abcdef\" counter drop
 \t}
 \tchain hp_fwd {
@@ -357,5 +419,153 @@ table ip6 aegis_aeb456789abcdef {
                 ("ip6".to_string(), "aegis_aeb456789abcdef".to_string())
             ]
         );
+    }
+
+    /// Whether every accept in `rules` is for `own` as the source only.
+    fn accepts_only_from(rules: &str, own: Ipv4Addr) -> bool {
+        let accepts: Vec<&str> = rules.lines().filter(|l| l.ends_with("accept")).collect();
+        !accepts.is_empty()
+            && accepts
+                .iter()
+                .all(|l| l.contains(&format!(" ip saddr {own} ")))
+    }
+
+    #[test]
+    fn only_the_boxs_own_source_is_accepted() {
+        let addr = Ipv4Addr::new(127, 77, 1, 2);
+        let r = hp_rules(&veth_name(ID), addr, 2580, 2553);
+        assert!(accepts_only_from(&r, Ipv4Addr::new(10, 77, 1, 2)), "{r}");
+        // Another box's address is no source here.
+        assert!(!accepts_only_from(&r, Ipv4Addr::new(10, 77, 1, 3)));
+        // A rule set without the match fails the check.
+        let open = r.replace(" ip saddr 10.77.1.2", "");
+        assert!(!accepts_only_from(&open, Ipv4Addr::new(10, 77, 1, 2)));
+    }
+
+    /// A runner that records each call as one line and answers with
+    /// `answer`.
+    fn recorder<'a>(
+        calls: &'a mut Vec<String>,
+        answer: impl Fn(&str) -> Result<String, String> + 'a,
+    ) -> impl FnMut(&str, &[String], Option<&[u8]>) -> Result<String, String> + 'a {
+        move |prog, args, _| {
+            let line = format!("{prog} {}", args.join(" "));
+            let r = answer(&line);
+            calls.push(line);
+            r
+        }
+    }
+
+    fn hp_job() -> Job {
+        let mut j: Job = serde_json::from_str(
+            r#"{"op":"migrate","incident":"AEG-20261203-101500-0123456789abcdef",
+            "root":{"tgid":1,"start_time_ns":1},"procs":[],"scope":"x","network":"honeypot",
+            "addr":"127.77.0.5","tcp_port":2580,"dns_port":2553,"overlay_mb":512,
+            "memory_high_mb":1,"max_tasks":1,"keep_images":false,"baseline_unix_ns":1}"#,
+        )
+        .unwrap();
+        j.incident = ID.into();
+        j
+    }
+
+    #[test]
+    fn setup_checks_the_init_then_reaches_the_box_by_its_namespace() {
+        let ns = std::env::temp_dir().join(format!("aegis-box-netns-{}", std::process::id()));
+        std::fs::write(&ns, "").unwrap();
+        let me = std::process::id();
+        let start = crate::build::start_time_ns(me).unwrap();
+        let mut calls = Vec::new();
+        setup_with(
+            &ns,
+            ID,
+            me,
+            start,
+            &hp_job(),
+            &mut recorder(&mut calls, |_| Ok(String::new())),
+        )
+        .unwrap();
+        let fd = format!("/proc/{me}/fd/");
+        let add = &calls[0];
+        assert!(
+            add.starts_with("ip link add name aeb456789abcdef netns aegis-hp"),
+            "{add}"
+        );
+        assert!(add.contains(&format!("peer name eth0 netns {fd}")), "{add}");
+        let sysctl = calls.iter().find(|c| c.contains("sysctl")).unwrap();
+        assert!(
+            sysctl.contains("net.ipv4.conf.aeb456789abcdef.rp_filter=1"),
+            "{sysctl}"
+        );
+        assert!(sysctl.contains("net.ipv4.conf.aeb456789abcdef.route_localnet=1"));
+        let entered: Vec<&String> = calls.iter().filter(|c| c.starts_with("nsenter")).collect();
+        assert_eq!(entered.len(), 3);
+        for c in entered {
+            assert!(c.starts_with(&format!("nsenter --net={fd}")), "{c}");
+            assert!(!c.contains(" -t "), "{c}");
+        }
+        // A pid that isn't the init started then: nothing is run.
+        let mut calls = Vec::new();
+        let r = setup_with(
+            &ns,
+            ID,
+            me,
+            start + 1,
+            &hp_job(),
+            &mut recorder(&mut calls, |_| Ok(String::new())),
+        );
+        assert!(r.unwrap_err().contains("isn't the box init"));
+        assert!(calls.is_empty(), "{calls:?}");
+        std::fs::remove_file(&ns).unwrap();
+    }
+
+    #[test]
+    fn a_veth_that_wont_go_keeps_its_tables() {
+        let ns = std::env::temp_dir().join(format!("aegis-box-netns-td-{}", std::process::id()));
+        std::fs::write(&ns, "").unwrap();
+        let tables = "table ip aegis_aeb456789abcdef\ntable ip6 aegis_aeb456789abcdef\n";
+        let there = "1: lo: <LOOPBACK,UP>\n7: aeb456789abcdef@if2: <BROADCAST>\n";
+        let deleted = |calls: &[String]| calls.iter().any(|c| c.contains("delete table"));
+        // The link stays after its delete: the tables stay too.
+        let mut calls = Vec::new();
+        let failed = teardown_with(
+            &ns,
+            ID,
+            &mut recorder(&mut calls, |c| match c {
+                c if c.ends_with("link show") => Ok(there.into()),
+                c if c.contains("link del") => Err("ip: busy".into()),
+                _ => Ok(tables.into()),
+            }),
+        );
+        assert!(!failed.is_empty());
+        assert!(!deleted(&calls), "{calls:?}");
+        // Not being able to look counts as there.
+        let mut calls = Vec::new();
+        let failed = teardown_with(
+            &ns,
+            ID,
+            &mut recorder(&mut calls, |c| match c {
+                c if c.ends_with("link show") => Err("ip: cannot open netns".into()),
+                _ => Ok(tables.into()),
+            }),
+        );
+        assert!(!failed.is_empty());
+        assert!(!deleted(&calls), "{calls:?}");
+        // Gone, or never there: the tables go.
+        let mut calls = Vec::new();
+        let failed = teardown_with(
+            &ns,
+            ID,
+            &mut recorder(&mut calls, |c| match c {
+                c if c.ends_with("link show") => Ok("1: lo: <LOOPBACK,UP>\n".into()),
+                _ => Ok(tables.into()),
+            }),
+        );
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(
+            calls.iter().filter(|c| c.contains("delete table")).count(),
+            2
+        );
+        assert!(!calls.iter().any(|c| c.contains("link del")));
+        std::fs::remove_file(&ns).unwrap();
     }
 }

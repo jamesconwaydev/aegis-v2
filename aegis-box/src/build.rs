@@ -104,6 +104,8 @@ pub fn overlay(lower_fd: RawFd, n: u32) -> (libc::c_ulong, String) {
 /// What the build needs from the host. `System` is the real one.
 pub trait Host {
     fn leftover(&mut self, dir: &Path, id: &str) -> Option<String>;
+    /// Honeypot mode: what an earlier attempt left in `aegis-hp`.
+    fn net_leftover(&mut self, id: &str) -> Option<String>;
     fn qualify(&mut self, job: &Job) -> Result<Tree, Refusal>;
     fn free_space_ok(&mut self, dir: &Path, rss: u64, cap_mb: u32) -> bool;
     fn criu_ok(&mut self) -> Result<(), String>;
@@ -308,7 +310,12 @@ fn check(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> Result<Checked
     if let Some(what) = host.leftover(dir, id) {
         return Err(format!("{what} is left from an earlier attempt"));
     }
-    net::honeypot(job)?;
+    // Drop mode doesn't depend on aegis-hp, so it isn't looked at.
+    if net::honeypot(job)?.is_some() {
+        if let Some(what) = host.net_leftover(id) {
+            return Err(format!("{what} is left from an earlier attempt"));
+        }
+    }
     let tree = host.qualify(job).map_err(|r| r.to_string())?;
     // Its stand-in would be the file opened in the box, which has no such
     // mount; only a sandboxed unit's tree has one, and those aren't boxed.
@@ -572,8 +579,7 @@ struct BoxCtl {
 impl Host for System {
     fn leftover(&mut self, dir: &Path, id: &str) -> Option<String> {
         match std::fs::read_to_string("/proc/self/mountinfo") {
-            Ok(info) => leftover_in(dir, id, Path::new("/sys"), &info)
-                .or_else(|| net::leftover(Path::new(net::NETNS_PATH), id)),
+            Ok(info) => leftover_in(dir, id, Path::new("/sys"), &info),
             Err(e) => Some(format!("an unreadable mount table ({e})")),
         }
     }
@@ -632,8 +638,18 @@ impl Host for System {
             .ok()
     }
 
+    fn net_leftover(&mut self, id: &str) -> Option<String> {
+        net::leftover(Path::new(net::NETNS_PATH), id)
+    }
+
     fn network(&mut self, id: &str, job: &Job, s: &Started) -> Result<(), String> {
-        net::setup(Path::new(net::NETNS_PATH), id, s.init_pid, job)
+        net::setup(
+            Path::new(net::NETNS_PATH),
+            id,
+            s.init_pid,
+            s.init_start_time_ns,
+            job,
+        )
     }
 
     fn exe_sha256(&mut self, tgid: u32) -> Result<String, String> {
@@ -1282,7 +1298,7 @@ pub(crate) fn read_until(f: &mut File, limit: Duration) -> Result<String, String
 
 /// A process's start time as the job states it: boot-relative, without
 /// time spent suspended, at clock-tick granularity.
-fn start_time_ns(pid: u32) -> Result<u64, String> {
+pub(crate) fn start_time_ns(pid: u32) -> Result<u64, String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .map_err(|e| format!("process {pid}: {e}"))?;
     let ticks: u64 = stat
@@ -1495,11 +1511,21 @@ struct OpenHow {
 /// Opens `path` below `root` as if `root` were `/`: no symlink or `..`
 /// leaves it, and no magic link is followed.
 pub(crate) fn openat2(root: &OwnedFd, path: &str, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    openat2_resolve(root, path, flags, 0)
+}
+
+/// `openat2`, with more `RESOLVE_` flags.
+pub(crate) fn openat2_resolve(
+    root: &OwnedFd,
+    path: &str,
+    flags: libc::c_int,
+    resolve: u64,
+) -> std::io::Result<OwnedFd> {
     let c = CString::new(if path.is_empty() { "." } else { path })?;
     let how = OpenHow {
         flags: (flags | libc::O_CLOEXEC) as u64,
         mode: 0,
-        resolve: libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS,
+        resolve: libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS | resolve,
     };
     // SAFETY: a descriptor, a NUL-terminated path and an open_how we own,
     // passed with its size.
@@ -2372,6 +2398,8 @@ mod tests {
         hp: Vec<String>,
         /// Where `network` looks for aegis-hp; None: it's there.
         netns: Option<PathBuf>,
+        /// What `net_leftover` finds.
+        net_left: Option<String>,
     }
 
     const SHA: &str = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
@@ -2379,6 +2407,10 @@ mod tests {
     impl Host for Fake {
         fn leftover(&mut self, _: &Path, _: &str) -> Option<String> {
             self.leftover.clone()
+        }
+        fn net_leftover(&mut self, _: &str) -> Option<String> {
+            self.hp.push("net-leftover".into());
+            self.net_left.clone()
         }
         fn qualify(&mut self, _: &Job) -> Result<Tree, Refusal> {
             Ok(Tree {
@@ -2438,7 +2470,7 @@ mod tests {
         fn network(&mut self, id: &str, job: &Job, s: &Started) -> Result<(), String> {
             self.hp.push("net".into());
             match &self.netns {
-                Some(p) => net::setup(p, id, s.init_pid, job),
+                Some(p) => net::setup(p, id, s.init_pid, s.init_start_time_ns, job),
                 None => Ok(()),
             }
         }
@@ -3173,7 +3205,15 @@ mod tests {
         assert_eq!(run_job(&d, ID, &mut h), 0);
         let b = d.join(ID).join("box");
         assert!(result(&b).ok);
-        assert_eq!(h.hp, ["ca", &format!("seed {}", seed::BUNDLE), "net"]);
+        assert_eq!(
+            h.hp,
+            [
+                "net-leftover",
+                "ca",
+                &format!("seed {}", seed::BUNDLE),
+                "net"
+            ]
+        );
         let f = File::open(&b).unwrap();
         let s: Seeded = aegis_proto::boxed::read_capped(f.as_fd(), "seeded.json").unwrap();
         assert_eq!(s.paths, [seed::BUNDLE]);
@@ -3220,5 +3260,29 @@ mod tests {
             BTreeSet::from(["job.json".to_string(), "result.json".to_string()])
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_honeypot_mode_looks_for_leftovers_in_aegis_hp() {
+        let left = || Fake {
+            net_left: Some("veth aeb456789abcdef in aegis-hp".into()),
+            ..Fake::default()
+        };
+        // Drop mode: aegis-hp isn't looked at, whatever is in it.
+        let d = incidents("left-drop", ID, &job(ID, JobOp::Migrate));
+        let mut h = left();
+        run_job(&d, ID, &mut h);
+        assert!(result(&d.join(ID).join("box")).ok);
+        assert!(h.hp.is_empty(), "{:?}", h.hp);
+        // Honeypot mode: refused at check, nothing made.
+        let d2 = incidents("left-hp", ID, &hp_job(ID));
+        let mut h = left();
+        run_job(&d2, ID, &mut h);
+        let r = result(&d2.join(ID).join("box"));
+        assert_eq!(r.stage, Some(Stage::Check));
+        assert!(r.error.unwrap().contains("aegis-hp is left"));
+        assert!(!h.created);
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
     }
 }

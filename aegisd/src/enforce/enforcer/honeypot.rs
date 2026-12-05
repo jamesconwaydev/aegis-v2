@@ -492,9 +492,11 @@ impl Enforcer {
         // At start the record alone says it was observed, and where.
         let (was, addr) = match self.observing.remove(id) {
             Some(o) => (true, Some(o.addr)),
+            // A box's address is the box's to close (`kill_armed`).
             None => {
                 let rec = self.actions(id);
-                (super::observing(&rec), open_addr(&rec))
+                let boxed = super::boxed::was_cut_over(&rec);
+                (super::observing(&rec) && !boxed, open_addr(&rec))
             }
         };
         if let (true, Some(a)) = (was, addr) {

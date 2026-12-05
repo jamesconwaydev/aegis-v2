@@ -523,6 +523,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_box_reaching_its_gateway_after_a_flush_gets_nothing() {
+        // With aegis-hp's rules flushed, a box's connection lands on the
+        // box socket at its gateway: closed, nothing filed.
+        assert!(!incident_addr(Ipv4Addr::new(169, 254, 77, 1)));
+        let srv = server("hgateway", 1000, Duration::from_secs(5));
+        refused(&srv, Ipv4Addr::new(127, 0, 0, 2)).await;
+        assert_eq!(std::fs::read_dir(&srv.spool).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
     async fn a_full_address_gets_no_session() {
         let srv = server("hfull", 1000, Duration::from_secs(5));
         let _held: Vec<_> = std::iter::from_fn(|| srv.slots.take(INCIDENT)).collect();

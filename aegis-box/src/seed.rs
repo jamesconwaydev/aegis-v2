@@ -15,7 +15,12 @@ use std::path::Path;
 use aegis_proto::boxed::Seeded;
 use sha1::{Digest, Sha1};
 
-use crate::build::openat2;
+use crate::build::openat2_resolve;
+
+/// Seeding follows no link, so what is written is the path recorded.
+fn openat2(root: &OwnedFd, path: &str, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    openat2_resolve(root, path, flags, libc::RESOLVE_NO_SYMLINKS)
+}
 
 /// The honeypot's certificate.
 pub const CA_PEM: &str = "/var/lib/aegis-honeypot/ca.pem";
@@ -92,7 +97,14 @@ pub fn parse(data: &[u8]) -> Result<Ca, String> {
     let body = body.filter(|_| !inside).ok_or("no PEM certificate")?;
     let der = unbase64(&body.concat()).ok_or("bad base64")?;
     let hash = subject_hash(&der)?;
-    let pem = format!("{BEGIN}\n{}\n{END}\n", body.join("\n"));
+    // Re-wrapped at 64 columns, as PEM is written.
+    let b64 = body.concat();
+    let lines: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+        .collect();
+    let pem = format!("{BEGIN}\n{}\n{END}\n", lines.join("\n"));
     Ok(Ca { pem, hash })
 }
 
@@ -283,7 +295,8 @@ pub fn plan(root: &OwnedFd, ca: &Ca) -> Seeded {
         let free = (0..10)
             .map(|n| format!("{HASH_DIR}/{:08x}.{n}", ca.hash))
             .find(|p| {
-                openat2(root, &rel(p), libc::O_PATH)
+                // A link, dangling or not, is there: not free.
+                openat2(root, &rel(p), libc::O_PATH | libc::O_NOFOLLOW)
                     .is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT))
             });
         paths.extend(free);
@@ -496,5 +509,40 @@ mod tests {
         assert_eq!(unbase64("aGk="), Some(b"hi".to_vec()));
         assert_eq!(unbase64("aG=k"), None);
         assert_eq!(unbase64("aGk"), None);
+    }
+
+    #[test]
+    fn a_link_in_the_box_is_never_followed() {
+        let ca = parse(&fixture("one.pem")).unwrap();
+        // The bundle a link to another file in the box: nothing written.
+        let r = root("link-bundle", false);
+        let b = r.0.join(&BUNDLE[1..]);
+        std::fs::remove_file(&b).unwrap();
+        std::fs::write(r.0.join("etc/other"), "other").unwrap();
+        std::os::unix::fs::symlink("../../../../other", &b).unwrap();
+        let fd = crate::build::open_dir(&r.0).unwrap();
+        let s = plan(&fd, &ca);
+        assert!(write(&fd, &ca, &s).is_err());
+        assert_eq!(
+            std::fs::read_to_string(r.0.join("etc/other")).unwrap(),
+            "other"
+        );
+        // A dangling hashed link isn't a free name.
+        let r = root("link-hash", true);
+        let h = r.0.join(&HASH_DIR[1..]);
+        std::fs::remove_file(h.join("d42bcbbd.0")).unwrap();
+        std::os::unix::fs::symlink("/nowhere", h.join("d42bcbbd.0")).unwrap();
+        let fd = crate::build::open_dir(&r.0).unwrap();
+        assert_eq!(plan(&fd, &ca).paths[1], format!("{HASH_DIR}/d42bcbbd.1"));
+    }
+
+    #[test]
+    fn the_certificate_is_rewrapped_at_64_columns() {
+        let one = String::from_utf8(fixture("one.pem")).unwrap();
+        let body: String = one.lines().filter(|l| !l.starts_with("-----")).collect();
+        let long = format!("{BEGIN}\n{body}\n{END}\n");
+        let ca = parse(long.as_bytes()).unwrap();
+        assert!(ca.pem.lines().all(|l| l.len() <= 64), "{}", ca.pem);
+        assert_eq!(ca.pem, one);
     }
 }

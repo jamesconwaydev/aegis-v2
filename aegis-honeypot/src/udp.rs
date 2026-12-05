@@ -592,4 +592,21 @@ mod tests {
         assert_eq!((n, &buf[..1], local), (1, &b"y"[..], Ipv4Addr::LOCALHOST));
         assert_eq!(std::net::SocketAddr::from(from), c.local_addr().unwrap());
     }
+
+    #[test]
+    fn a_box_asking_its_gateway_after_a_flush_gets_nothing() {
+        // With aegis-hp's rules flushed, a box's datagram reaches the box
+        // socket at its gateway, not at its incident address.
+        let srv = server("ugateway", 10_000, Duration::from_secs(300));
+        let mut g = Groups::default();
+        let q = query(1, "a.example.", A);
+        for ip in [Ipv4Addr::new(169, 254, 77, 1), Ipv4Addr::new(10, 77, 0, 5)] {
+            assert_eq!(
+                g.datagram(&srv, &q, cli(4000), at(ip), Instant::now()),
+                None
+            );
+        }
+        assert_eq!(std::fs::read_dir(&srv.spool).unwrap().count(), 0);
+        std::fs::remove_dir_all(&srv.spool).unwrap();
+    }
 }

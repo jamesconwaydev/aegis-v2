@@ -1190,7 +1190,7 @@ impl Enforcer {
         let mut acts = Vec::new();
         let live = !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false));
         let r = if live { Some(self.sys.kill(&b)) } else { None };
-        if let Some(Ok(())) = r {
+        if r.as_ref().is_none_or(Result::is_ok) {
             acts.extend(self.honeypot_closed(id, "killed"));
         }
         let empty = self.wait_empty(&b);
@@ -1658,13 +1658,19 @@ impl Enforcer {
             .or_else(|| self.draining.remove(id))?;
         let (q, b) = (q_unit(id), b_unit(id));
         let mut acts = Vec::new();
+        let mut killed = true;
         if !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false)) {
             let r = self.sys.kill(&b);
+            killed = r.is_ok();
             let mut k = act("box_close", Some(&b), vec![], r.map(|()| None));
             k.detail = Some("killed".into());
             acts.push(k);
         }
-        acts.extend(self.honeypot_closed(id, "killed"));
+        // A box the kill didn't reach may still talk: its address stays
+        // its own until a later kill lands or it empties (take_down).
+        if killed {
+            acts.extend(self.honeypot_closed(id, "killed"));
+        }
         // An original outside -q (one that left it) is killed by pid.
         let alive = self.alive_originals(&a.job);
         self.kill_alive(id, &alive);
@@ -2292,6 +2298,8 @@ pub(crate) mod tests {
         /// when the copies get SIGCONT.
         migrations: Option<crate::pipeline::Migrations>,
         shared_at_start: Vec<bool>,
+        /// `systemctl kill` of the box fails.
+        fail_b_kill: bool,
     }
     impl Default for World {
         fn default() -> Self {
@@ -2331,6 +2339,7 @@ pub(crate) mod tests {
                 b_cont: false,
                 fail_b_freeze: false,
                 b_mem: 0,
+                fail_b_kill: false,
             }
         }
     }
@@ -2454,6 +2463,9 @@ pub(crate) mod tests {
                 Kill::Slow => {}
                 Kill::Errs => bail!("systemctl kill: exit Some(1): Access denied"),
             },
+            ["kill", "--signal=SIGKILL", u] if u == b && w.fail_b_kill => {
+                bail!("systemctl kill: exit Some(1): Access denied")
+            }
             ["kill", "--signal=SIGKILL", u] if u == b && !w.b_kill_slow => set(|w| w.b_pop = false),
             ["kill", "--signal=SIGCONT", u] if u == b && w.fail_cont => {
                 bail!("systemctl kill: exit Some(1): Access denied")
@@ -5378,5 +5390,26 @@ pub(crate) mod tests {
         at_the_floor(&f);
         assert_eq!(count(&f, "honeypot_open"), 0);
         assert!(!f.e.box_addrs().contains(&addr));
+    }
+
+    #[test]
+    fn a_box_whose_kill_failed_keeps_its_address_open() {
+        let mut f = bx_hp("box-hp-kill-fails");
+        migrate(&mut f);
+        let addr = job(&f).addr.unwrap();
+        set(|w| w.fail_b_kill = true);
+        let id = f.id.clone();
+        let _ = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        assert_eq!(count(&f, "honeypot_close"), 0, "{:?}", names(&f));
+        assert!(!f.e.closed.contains_key(&addr));
+        // Once a later kill lands and the box empties, it closes, once:
+        // a tick to kill it again, the next to find it empty.
+        set(|w| w.fail_b_kill = false);
+        f.e.run(EnforceJob::Reassert);
+        f.e.run(EnforceJob::Reassert);
+        let c = act_of(&f, "honeypot_close");
+        assert_eq!((c.ok, c.detail.as_deref()), (true, Some("killed")));
+        assert_eq!(count(&f, "honeypot_close"), 1);
+        assert_eq!(f.e.closed[&addr].0, f.id);
     }
 }
