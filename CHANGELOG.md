@@ -115,6 +115,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to follow a redirect, and any reply other than 2xx counts as a failed
   export and shows up as `http status 302` (or whichever code) in the
   log and the failure count.
+- A boxed root tree could read `/etc/aegis-v2` (an OTLP token, a webhook
+  URL) and `/var/lib/aegis-honeypot` (the CA key, other incidents'
+  captured sessions). Both are now hidden in the box, as
+  `/var/lib/aegis-v2` already was.
 
 ### Fixed
 
