@@ -772,8 +772,21 @@ impl Enforcer {
         if let Some(d) = &self.marks {
             for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                let live = n.ends_with("-b.scope")
-                    && !matches!(self.sys.is_populated(QUARANTINE_SLICE, &n), Ok(false));
+                // A -q marker whose helper wouldn't stop stays: criu may
+                // still run, and ExecStopPost stops it.
+                let live = if n.ends_with("-b.scope") {
+                    !matches!(self.sys.is_populated(QUARANTINE_SLICE, &n), Ok(false))
+                } else {
+                    n.strip_prefix("aegis-incident-")
+                        .and_then(|r| r.strip_suffix("-q.scope"))
+                        .is_some_and(|id| {
+                            self.actions(id)
+                                .iter()
+                                .rev()
+                                .find(|a| a.kind == "box_helper")
+                                .is_some_and(|a| !a.ok)
+                        })
+                };
                 if !live {
                     let _ = std::fs::remove_file(e.path());
                 }
@@ -835,6 +848,10 @@ impl Enforcer {
         std::fs::create_dir_all(d)
             .and_then(|()| std::fs::write(d.join(unit), ""))
             .with_context(|| format!("marking {unit} in {}", d.display()))
+    }
+
+    pub(super) fn marked(&self, unit: &str) -> bool {
+        self.marks.as_ref().is_some_and(|d| d.join(unit).exists())
     }
 
     pub(super) fn unmark(&self, unit: &str) {

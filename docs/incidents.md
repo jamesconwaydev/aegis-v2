@@ -242,6 +242,7 @@ tree ends up back there.
 | `box_restore` | the copy restored in the box, stopped                       |
 | `box_verify`  | each copy checked against its original                      |
 | `box_timeout` | the helper didn't answer within 120 seconds and was stopped |
+| `box_helper`  | the helper wouldn't stop; criu may still be running         |
 | `box_arm`     | the box contained in the kernel; the copies still stopped   |
 | `box_cutover` | the original killed, its drop rule and holds gone           |
 | `box_open`    | the copies let run                                          |

@@ -1104,15 +1104,24 @@ impl Enforcer {
         }
     }
 
+    /// Its failure is never a return to the floor (`box_live`), and the -q
+    /// marker stays for ExecStopPost until a stop lands: criu may live on.
     fn stop_helper(&mut self, id: &str) -> Vec<ActionRecord> {
+        let q = q_unit(id);
         match self.helper.stop(id) {
-            Ok(()) => Vec::new(),
-            Err(e) => vec![act(
-                "box",
-                None,
-                vec![],
-                Err(e.context("stopping the helper")),
-            )],
+            Ok(()) => {
+                self.unmark(&q);
+                Vec::new()
+            }
+            Err(e) => {
+                let _ = self.mark(&q);
+                vec![act(
+                    "box_helper",
+                    None,
+                    vec![],
+                    Err(e.context("stopping the helper")),
+                )]
+            }
         }
     }
 
@@ -1430,9 +1439,7 @@ impl Enforcer {
         match armed.stay.or_else(|| self.switched_off()) {
             Some(why) => {
                 let c = self.close_acts(id, &armed.job, why);
-                if !c[0].ok {
-                    armed.must_freeze = Some(why);
-                }
+                armed.must_freeze = (!c[0].ok).then_some(why);
                 acts.extend(c);
             }
             None => {
@@ -1730,7 +1737,7 @@ impl Enforcer {
     /// again every tick. A failure goes on the record once.
     fn keep_frozen(&mut self, id: &str, a: &mut Armed) -> Vec<ActionRecord> {
         let b = b_unit(id);
-        let why = a.stay.unwrap_or(RESTARTED);
+        let why = a.must_freeze.or(a.stay).unwrap_or(RESTARTED);
         match self.freeze_box(id) {
             Ok(()) => {
                 self.unmark(&b);
@@ -1739,6 +1746,7 @@ impl Enforcer {
             }
             Err(e) => {
                 a.must_freeze = Some(why);
+                let _ = self.mark(&b);
                 let said = self
                     .actions(id)
                     .iter()
@@ -1812,9 +1820,6 @@ impl Enforcer {
         acts.extend(self.refreeze(id));
         let resumable =
             m.criu.is_none() || self.read_answer(id).is_ok_and(|r| !r.ok && r.resumable);
-        // The helper is stopped and the scope frozen: ExecStopPost has
-        // nothing left to do for it.
-        self.unmark(&q_unit(id));
         acts.extend(self.dump_off(&m));
         acts.extend(self.take_down(id, &m.job, None, m.job.keep_images));
         (acts, resumable)
@@ -1929,6 +1934,10 @@ impl Enforcer {
             let job = self.job_of(&id, &prior);
             let b = b_unit(&id);
             let (sent, cut) = (kill_sent(&prior), was_cut_over(&prior));
+            // The -q marker goes down before dump-armed, so a crash before
+            // the record says "dumping" still counts as criu let run. Read
+            // before the helper's stop takes the marker.
+            let q_marked = self.marked(&q_unit(&id));
             let mut acts = Vec::new();
             if !sent && !cut {
                 // The helper may still be at work, criu with it.
@@ -1938,9 +1947,10 @@ impl Enforcer {
             }
             let alive = !cut && !self.alive_originals(&job).is_empty();
             let in_box = !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false));
-            let criu_ran = prior
-                .iter()
-                .any(|a| a.ok && a.kind == "dumping" && a.detail.as_deref() != Some("off"));
+            let criu_ran = q_marked
+                || prior
+                    .iter()
+                    .any(|a| a.ok && a.kind == "dumping" && a.detail.as_deref() != Some("off"));
             match (alive, in_box) {
                 // Rows 1 and 3: the original was never sent its kill, so
                 // the box never ran: it goes, the original stays. Or the
@@ -2115,6 +2125,9 @@ pub(crate) mod tests {
                 c.borrow_mut()
                     .push(["helper", "stop", id].map(String::from).into())
             });
+            if w().fail_helper_stop {
+                bail!("systemctl stop failed");
+            }
             Ok(())
         }
     }
@@ -2173,6 +2186,8 @@ pub(crate) mod tests {
         b_cont: bool,
         /// systemctl fails to freeze the box.
         fail_b_freeze: bool,
+        /// systemctl fails to stop the helper.
+        fail_helper_stop: bool,
         /// The box's `memory.current`, bytes.
         b_mem: u64,
     }
@@ -2188,6 +2203,7 @@ pub(crate) mod tests {
                 kill: Kill::Lands,
                 fail_quota: false,
                 fail_cont: false,
+                fail_helper_stop: false,
                 init_alive: true,
                 init_in_box: true,
                 extra: Vec::new(),
@@ -4883,5 +4899,85 @@ pub(crate) mod tests {
         let r = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
         assert!(!r.unwrap().contains("earlier boot"));
         assert!(calls(&take()).contains(&format!("systemctl kill {b}")));
+    }
+    #[test]
+    fn a_crash_between_dump_armed_and_its_record_still_counts_criu_as_run() {
+        let mut f = bx("box-start-unrecorded-dump");
+        quarantine(&mut f);
+        // Marked and told, then aegisd died before "dumping" went down.
+        std::fs::create_dir_all(f.dir.join("observing")).unwrap();
+        std::fs::write(f.dir.join("observing").join(q_unit(&f.id)), "").unwrap();
+        restart(&mut f);
+        assert_eq!(act_of(&f, "box").detail.as_deref(), Some(NOT_RESUMABLE));
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply });
+        assert!(r.unwrap_err().contains("can't run again"));
+    }
+
+    #[test]
+    fn a_helper_that_wont_stop_never_ends_an_unverified_box() {
+        let mut f = bx("box-start-unverified-stop-fails");
+        let (q, b) = (q_unit(&f.id), b_unit(&f.id));
+        let m = f.dir.join("observing");
+        quarantine(&mut f);
+        arm(&mut f);
+        set(|w| {
+            w.b_pop = true;
+            w.orig_alive.clear();
+            w.q_pop = false;
+            w.fail_helper_stop = true;
+        });
+        restart(&mut f);
+        let a = act_of(&f, "box_helper");
+        assert!(!a.ok, "{a:?}");
+        assert_eq!(
+            act_of(&f, "box_cutover").detail.as_deref(),
+            Some(UNVERIFIED)
+        );
+        assert!(box_live(&f.incident().actions));
+        f.e.close_observing();
+        assert!(m.join(&q).exists(), "ExecStopPost still stops the helper");
+        // The next start keeps the only copy, frozen.
+        let c = restart(&mut f);
+        assert!(!c.contains(&format!("systemctl kill {b}")), "{c:?}");
+        assert!(f.e.boxed.contains_key(&f.id) && w().b_frozen);
+        // Once a stop lands, the marker goes.
+        set(|w| w.fail_helper_stop = false);
+        restart(&mut f);
+        f.e.close_observing();
+        assert!(!m.join(&q).exists());
+    }
+
+    #[test]
+    fn a_never_armed_box_whose_freeze_fails_at_start_is_marked() {
+        let mut f = bx("box-start-unverified-freeze-fails");
+        let b = b_unit(&f.id);
+        quarantine(&mut f);
+        arm(&mut f);
+        set(|w| {
+            w.b_pop = true;
+            w.orig_alive.clear();
+            w.q_pop = false;
+            w.fail_b_freeze = true;
+        });
+        restart_unsound(&mut f);
+        assert!(
+            f.dir.join("observing").join(&b).exists(),
+            "kept for ExecStopPost"
+        );
+    }
+
+    #[test]
+    fn a_retried_freeze_keeps_the_reason_it_was_owed() {
+        let mut f = opened("box-refreeze-reason");
+        set(|w| w.fail_b_freeze = true);
+        let mut a = f.e.boxed.remove(&f.id).unwrap();
+        a.must_freeze = Some("window ended");
+        a.stay = None;
+        f.e.boxed.insert(f.id.clone(), a);
+        f.e.run(EnforceJob::Reassert);
+        let a = act_of(&f, "box_close");
+        assert!(!a.ok);
+        assert_eq!(a.detail.as_deref(), Some("window ended"));
     }
 }
