@@ -89,7 +89,8 @@ enum Cmd {
         #[arg(long)]
         tap: Option<String>,
     },
-    /// Box mode (`filesystem = "overlay"`): get quarantined from /tmp,
+    /// Box mode (`filesystem = "overlay"`; e2e hosts only, as inside a
+    /// container it would take itself for boxed): get quarantined from /tmp,
     /// then, once boxed, drop and run a payload in /tmp, append to
     /// /etc/crontab, append through `--preopened` and write through a
     /// shared mapping of `--mapped` (both opened before), look up a name,

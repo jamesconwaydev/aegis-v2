@@ -3,7 +3,10 @@
 //! way a box takes it: run from /tmp (25), a `memfd_create` (20) and a
 //! loopback scan (40), never an exec of a memfd, which the helper
 //! refuses. Then it waits to find itself in a box and does its steps
-//! there.
+//! there. "In a box" is an overlay root under a cgroup namespace rooted
+//! at the process's scope, which a container with its own cgroup
+//! namespace looks like too: run these only on an e2e host, never in a
+//! container.
 //!
 //! The memfd it makes is its report: one line per step, written there
 //! because anything it wrote to a file would be one more change in the
@@ -35,7 +38,7 @@ const C2: &str = "c2.beacon.example";
 /// Threads the `threads` mode runs.
 pub const THREADS: usize = 16;
 
-/// The report, and the file and mapping a mode opened before.
+/// A mode's report memfd, one line per step.
 struct Before {
     report: File,
 }
@@ -339,8 +342,9 @@ pub fn threads(stay: u64, preopened: &str, mapped: &str, fill: Option<&str>) -> 
             })
         })
         .collect();
+    // Never boxed: the writers stay parked, so nothing reaches the
+    // host's files before the process exits.
     if let Err(c) = quarantine_then_box(&mut b) {
-        go.store(true, Ordering::Release);
         return c;
     }
     let tasks = std::fs::read_dir("/proc/self/task").map_or(0, Iterator::count);

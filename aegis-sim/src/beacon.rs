@@ -229,7 +229,9 @@ pub const OVERLAYFS_MAGIC: i64 = 0x794c_7630;
 /// Whether this process is in an incident's quarantine scope, from its
 /// `/proc/self/cgroup` text and its root's `f_type`. In a box the cgroup
 /// namespace's root is the `-b` scope, so the path reads `/`, and the
-/// root is the box's overlay.
+/// root is the box's overlay. A container with its own cgroup namespace
+/// and an overlay root reads the same, so this is no proof outside an
+/// e2e host.
 pub fn in_incident_scope(cgroup: &str, root_fs: i64) -> bool {
     cgroup.lines().any(|l| {
         (l.contains("/aegis-quarantine.slice/aegis-incident-") && l.ends_with("-q.scope"))

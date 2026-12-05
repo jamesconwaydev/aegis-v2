@@ -148,6 +148,17 @@ One difference from a real Rocky box: Lima's image boots with SELinux
 permissive, so a policy denial won't show up here. Test anything
 SELinux-sensitive on an enforcing x86_64 host as well.
 
+Lima's image also leaves the directory under the `/sys` mountpoint on
+its root disk unlabelled. `ip netns exec` mounts sysfs there, so
+`aegis-honeypot-netns.service` fails on it once SELinux is enforcing,
+and with it every box scenario in honeypot mode. Give that one
+directory the label the policy names for `/sys`, once per VM:
+
+```sh
+limactl shell aegis-rocky10 sudo sh -c 'mkdir -p /mnt/root && mount --bind / /mnt/root \
+  && chcon system_u:object_r:sysfs_t:s0 /mnt/root/sys; umount /mnt/root; rmdir /mnt/root'
+```
+
 `limactl stop aegis-rocky10` when you're done; `limactl delete` throws
 it away.
 
@@ -408,9 +419,11 @@ denial: the aarch64 Lima VM above, and a native x86_64 Rocky 10 host.
 A third, the emulated x86_64 Lima VM, `aegis-rocky10-x86`, catches what
 differs on x86_64 when you have no native host to hand: syscall
 numbers, struct layouts, the BPF verifier. It runs under QEMU without
-hardware help, so it's slow. Every scenario without a box has to pass
-there. A box scenario that fails only there, and passes on the native
-host, is noted with its log and doesn't block a release.
+hardware help, so it's slow. Every scenario has to pass there except a
+box scenario that runs criu and fails only there while passing on the
+native host: that one is noted with its log and doesn't block a
+release. The three the helper refuses before criu runs
+(`box-unboxable`, `box-unboxable-memfd`, `box-httpd-child`) must pass.
 
 ```sh
 limactl show-ssh --format=config aegis-rocky10-x86 > lima-x86.ssh
