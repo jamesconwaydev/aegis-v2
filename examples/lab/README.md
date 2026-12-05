@@ -5,7 +5,7 @@ turns it into one incident. Nothing in it is malware. The "payload" is a
 copy of the host's own bash and strace, run from a temp directory, and
 nothing leaves the host.
 
-![The lab running on a Rocky Linux 10 test VM in honeypot mode](../../assets/lab.gif)
+![The lab running on a Rocky Linux 10 test VM with the box on](../../assets/lab.gif)
 
 ## Run it
 
@@ -21,9 +21,10 @@ run Rocky Linux 10 with Aegis installed and running in audit mode (see
 It takes about 15 seconds. `PACE=0` drops the pauses between steps. The
 script reads like a shell script because it is one, so read it first.
 To watch enforce mode do it for real, see
-[in enforce mode](#in-enforce-mode), and to watch the caught tree call
-home, [in honeypot mode](#in-honeypot-mode). The GIF above is that
-last one.
+[in enforce mode](#in-enforce-mode); to watch the caught tree call
+home, [in honeypot mode](#in-honeypot-mode); and to watch it write to
+a copy of the disk, [in a box](#in-a-box). The GIF above is that last
+one.
 
 ## What it does
 
@@ -117,6 +118,45 @@ incident on exit. Those network steps only run in honeypot mode, and
 each checks first that the bash copy is in its quarantine scope. In
 audit mode the payload ends after the attach, and in drop mode it's
 frozen before it gets there.
+
+## In a box
+
+This time the quarantine copies the tree into a box and lets the copy
+run, and what it writes never reaches the host. You need enforce mode
+with `filesystem = "overlay"` under `[quarantine]`, `network` left at
+`"drop"`, and aegisd reloaded (see [the box](../../docs/box.md)):
+
+```console
+# systemctl reload aegisd
+# MODE=enforce FILESYSTEM=overlay examples/lab/run.sh
+```
+
+The script refuses if aegisd's filesystem mode doesn't match
+`FILESYSTEM`. The scan and the attach go as before, and at 110 the
+tree is held, frozen and cut off. Then the helper copies it with criu
+into `aegis-incident-<id>-b.scope`, aegisd kills the original, and the
+copy runs on: `STATE` says `boxed`, and the box's `FreezerState` reads
+`running`. The script shows the box's processes, the box's first
+process among them.
+
+Once the bash copy finds itself in the box, it writes two files, from
+inside itself, no new process:
+
+- `stage2.sh`, a second stage, in the script's temp directory;
+- `/etc/profile.d/aegis-lab.sh`, a login hook that would run it.
+
+The script prints `aegisctl incidents diff`, which lists both as
+`added`, then looks for them on the host and finds neither. The
+incident follows as before, with a box section at the end of `show`.
+Then it does what you would: kills the box, runs
+`aegisctl incidents merge --dry-run`, which prints the two writes a
+merge would make and makes none, and deletes the box with
+`aegisctl incidents discard`.
+
+In this mode the payload starts in a session of its own, as a payload
+that detaches from its terminal does. A tree whose terminal session is
+led by a shell outside it, such as this script, can't be restored in a
+box; [the box](../../docs/box.md#what-doesnt) says why.
 
 ## A captured run
 
