@@ -1,11 +1,12 @@
 # aegisctl
 
 `aegisctl` asks a running aegisd what it has seen, and checks whether a
-host can run aegisd at all. Every command except `preflight` talks to
-the daemon over its control socket, which only root can use.
+host can run aegisd at all. Every command except `preflight` and
+`incidents diff` talks to the daemon over its control socket, which
+only root can use.
 
 ```text
-aegisctl [--socket <path>] [--json] <command>
+aegisctl [--socket <path>] [--config <path>] [--json] <command>
 ```
 
 ## Global flags
@@ -13,6 +14,10 @@ aegisctl [--socket <path>] [--json] <command>
 - `--socket <path>`: the control socket. Default
   `/run/aegis-v2/aegisd.sock`.
 - `--json`: print JSON instead of a table.
+- `--config <path>` (from v0.4.0): aegisd's config, read only for
+  `[incidents] dir`, which `incidents diff` and the box section of
+  `incidents show` need. Default `/etc/aegis-v2/config.toml`; without
+  one, the default directory, `/var/lib/aegis-v2/incidents`.
 - `--help`, `--version`.
 
 `--json` works on every command and can go before or after it.
@@ -154,6 +159,7 @@ AEG-20261020-141500-fedcba9876543210  quarantined       released  92.5   5150   
 | `throttled`   | the tree runs in its CPU- and memory-limited scope         |
 | `quarantined` | the tree is in its quarantine scope, frozen                |
 | `observing`   | quarantined and running in [honeypot mode](honeypot.md)    |
+| `boxed`       | from v0.4.0: its copy runs in a box, and nothing ended it  |
 | `held`        | kernel holds only: the move or the freeze failed           |
 | `released`    | you ended it with `incidents release`                      |
 | `killed`      | you ended it with `incidents kill`                         |
@@ -243,6 +249,27 @@ own: `and 12 more sessions not read`.
 
 An incident with no sessions, such as any drop-mode quarantine, has no
 `honeypot` section at all.
+
+From v0.4.0, an incident aegisd tried to box ends with a box section,
+read straight from the kernel and the box's image rather than from
+aegisd:
+
+```text
+box
+  state      running
+  image      14.2 MiB used of 499.6 MiB
+  changes    3 added, 1 modified, 1 deleted, 0 replaced, 1 metadata only
+  merge log  none
+```
+
+`state` is the box scope's own word: `running`, `frozen` (its run
+ended and aegisd froze it), or `ended` (nothing left in it). `image` is
+the space used inside the box's image against the size of its
+filesystem. `changes` counts what [`incidents diff`](#incidents-diff-id)
+would list, and says when that walk was cut short. `merge log` is the
+number of lines in `box/merge.log`, or `none`. A migration that failed
+before the box existed shows `no box image`. The section is text only:
+`--json` is `incident.json` as before.
 
 With `--json`, you get `incident.json`; see
 [incidents](incidents.md#incidentjson). Sessions add one key to it, a
@@ -354,6 +381,102 @@ either, or that couldn't be read, are left out, and `observed-data`
 gets `"x_aegis_truncated": true`. When filing stopped at its cap,
 `observed-data` also says so in `x_aegis_note`.
 
+## `incidents diff <id>`
+
+From v0.4.0. Root only.
+
+```sh
+sudo aegisctl incidents diff AEG-20261019-093000-0123456789abcdef
+```
+
+What a boxed tree changed, one line per path. You read it before you
+decide what, if anything, to keep:
+
+```text
+KIND      TYPE     FLAGS  PATH
+added     file     setid  /usr/local/bin/.u
+modified  file     -      /etc/crontab
+deleted   file     -      /var/log/secure
+replaced  dir      -      /root/.ssh
+metadata  file     -      /etc/passwd
+added     symlink  -      /tmp/s
+```
+
+| `KIND`     | What the tree did                                         |
+| ---------- | --------------------------------------------------------- |
+| `added`    | made something where the host has nothing                 |
+| `modified` | changed the bytes, or a link's target                     |
+| `deleted`  | deleted it; the box hides the host's copy                 |
+| `replaced` | swapped out a whole directory, or a file for another type |
+| `metadata` | kept the bytes, changed the owner, mode, times or xattrs  |
+
+`modified` is decided by the bytes, never the timestamps, so a file
+put back with its old mtime still shows. A file over 64 MiB isn't
+compared and always counts as modified. `TYPE` is the box's entry
+(`file`, `dir`, `symlink`, `char`, `block`, `fifo`, `socket`); for a
+deletion it's what the host has at that path, or `unknown` if nothing.
+`FLAGS` marks the three you most want to see before anything leaves
+the box: `device` (a device node), `setid` (a setuid or setgid file)
+and `fcaps` (a file with capabilities).
+
+`PATH` is the path as the tree saw it. Where the host path it maps to
+is different, it follows after `->`, and a filesystem only the tree's
+own mount namespace had is marked `(box only)`. A directory that only
+holds a changed file isn't listed itself, and the files the box was
+seeded with (the honeypot's CA, in honeypot mode) are left out. The
+order is the same every time: name order, a directory before what's in
+it.
+
+`diff` doesn't ask aegisd anything, so it works while the box runs,
+after you kill it, after a reboot, and with aegisd stopped. While the
+box is up its image is mounted at `box/upper`, and diff reads it there.
+Otherwise diff mounts `upper.img` itself: read-only, `nosuid`, `nodev`,
+`noexec`, in a mount namespace of its own that goes when diff exits.
+Nothing shows up in your mount table and nothing is written to the
+image. If the host went down with the box running, the image's log
+wasn't closed cleanly; diff reads it without replaying the log and
+says so on its last line, since the newest changes may be missing.
+
+The tree that wrote the image is hostile, and diff reads it that way.
+It never follows a link: a link is listed, and what it points to is
+neither read nor walked. Names are escaped as in
+[Text from processes](#text-from-processes). It stops after 100,000
+entries or 128 directories deep, and its last line says so. Entries it
+couldn't read are counted on a line of their own.
+
+With `--json`:
+
+```json
+{
+  "changes": [
+    {
+      "kind": "modified",
+      "tree_path": "/etc/crontab",
+      "host_path": "/etc/crontab",
+      "file_type": "file",
+      "size": 451,
+      "device": false,
+      "setid": false,
+      "fcaps": false
+    }
+  ],
+  "cut": false,
+  "unread": 0,
+  "stale": false
+}
+```
+
+`kind` is `added`, `modified`, `deleted`, `replaced` or `meta`.
+`host_path` is `null` for a box-only path. Paths are exact: a string
+when the name is UTF-8, with control characters as `\u` escapes, and
+otherwise an array of its bytes. `cut` and `stale` are the last-line
+notes above; `unread` is the count of entries it couldn't read.
+
+`diff` refuses a bad id before it reads anything, then any user but
+root: `incidents diff must run as root: it reads the box's image
+itself`. An incident that was never boxed, or whose migration failed
+before the box was built, gets `<id> has no box`.
+
 ## `incidents release <id>`
 
 From v0.2.0.
@@ -426,10 +549,11 @@ With `--json`, you get `{"done": "killed <id>"}`.
 ## Text from processes
 
 Paths and process names come from whatever ran, and an attacker
-controls both. Before printing them, `aegisctl` turns control
-characters and bidirectional or zero-width marks into visible escapes
-such as `\x1b` or `\u{202e}`, so a crafted name can't rewrite your
-terminal. The same goes for everything the honeypot recorded, which
+controls both, as do the names in a box's image. Before printing them,
+`aegisctl` turns control characters and bidirectional or zero-width
+marks into visible escapes such as `\x1b` or `\u{202e}`, so a crafted
+name can't rewrite your terminal. A name that isn't UTF-8 shows its
+odd bytes as `\xff`. The same goes for everything the honeypot recorded, which
 the observed tree controls. JSON output, `--json` and `incidents stix`,
 writes those characters as `\u` escapes, which parse back to the same
 string.

@@ -84,6 +84,7 @@ dependencies = [
  "aegis-proto",
  "clap",
  "libc",
+ "serde",
  "serde_json",
 ]
 

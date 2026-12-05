@@ -7,6 +7,7 @@ use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+use aegisctl::config_value;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,25 +101,6 @@ fn kernel_ok(rel: &str) -> bool {
     let major: u32 = n.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor: u32 = n.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     (major, minor) >= (6, 12)
-}
-
-/// The value of `key` in `[section]`, unquoted. Line-based and lenient:
-/// preflight must work on a file aegisd would reject.
-fn config_value(src: &str, section: &str, key: &str) -> Option<String> {
-    let mut inside = false;
-    for l in src.lines() {
-        let l = l.split('#').next().unwrap_or("").trim();
-        if l.starts_with('[') {
-            inside = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) == Some(section);
-        } else if inside {
-            if let Some((k, v)) = l.split_once('=') {
-                if k.trim() == key {
-                    return Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Whether `[general]` sets `mode = "enforce"`.

@@ -49,6 +49,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   incident as an observed tree's do. The honeypot's CA is added to the
   box's own CA bundle, never the host's. Without `aegis-hp`, a
   migration in honeypot mode fails and the tree stays frozen.
+- `aegisctl incidents diff <id>` lists what a boxed tree changed, one
+  line per path: added, modified, deleted, replaced or metadata only,
+  with device nodes, setuid and setgid files and file capabilities
+  flagged, and `--json` for scripts. It's root only and reads the
+  image itself, read-only, in a mount namespace of its own, so it works
+  while the box runs, after a kill, after a reboot and with aegisd
+  stopped. `incidents show` gains a box section (its state, how full
+  its image is, the change counts, the merge log), and `aegisctl`
+  gains `--config` to say where the incidents are.
 
 ### Security
 

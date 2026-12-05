@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use aegis_proto::{Request, Response};
+use aegisctl::boxfs;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -24,6 +25,10 @@ struct Cli {
     /// Print JSON instead of a table.
     #[arg(long, global = true)]
     json: bool,
+    /// aegisd's config, where `incidents diff` and `show` find the
+    /// incidents directory.
+    #[arg(long, global = true, default_value = boxfs::CONFIG)]
+    config: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -58,6 +63,9 @@ enum Inc {
     Pcap { id: String },
     /// Print a STIX 2.1 bundle of what the incident saw. From v0.3.0.
     Stix { id: String },
+    /// List what a boxed tree changed, one line per path. Root only;
+    /// works with aegisd stopped. From v0.4.0.
+    Diff { id: String },
 }
 
 const MAX_REPLY: usize = 16 * 1024 * 1024;
@@ -197,6 +205,38 @@ fn pcap(socket: &Path, id: &str, out: &mut impl Write) -> Result<Vec<String>, St
     Ok(notes)
 }
 
+/// `incidents diff`: what the box of incident `id` changed, as text or
+/// JSON, for a caller whose effective uid is `euid`.
+fn diff(config: &Path, id: &str, euid: u32, json: bool) -> Result<String, String> {
+    if !aegis_proto::is_incident_id(id) {
+        return Err(format!(
+            "{id} is not an incident id (AEG-YYYYMMDD-HHMMSS- and 16 hex digits)"
+        ));
+    }
+    if euid != 0 {
+        return Err("incidents diff must run as root: it reads the box's image itself".into());
+    }
+    let dir = boxfs::incident_dir(config, id)?;
+    if std::fs::symlink_metadata(&dir).is_err() {
+        return Err(format!("no incident {id} in {}", dir.display()));
+    }
+    let (up, mounts, seeded) = boxfs::load(&dir.join("box")).map_err(|e| {
+        if e == "has no box" {
+            format!("{id} has no box")
+        } else {
+            e
+        }
+    })?;
+    let w = boxfs::walk(&up, &mounts, &seeded, Path::new("/"));
+    if json {
+        Ok(json_text(
+            &serde_json::to_value(&w).map_err(|e| e.to_string())?,
+        ))
+    } else {
+        Ok(render::diff(&w))
+    }
+}
+
 /// JSON for stdout: pretty, and with nothing a terminal would act on.
 fn json_text(v: &Value) -> String {
     aegis_proto::clean_json(&serde_json::to_string_pretty(v).unwrap_or_default()) + "\n"
@@ -242,13 +282,22 @@ fn run(cli: &Cli) -> Result<(String, u8), String> {
             | Inc::Release { id: i }
             | Inc::Kill { id: i }
             | Inc::Pcap { id: i }
-            | Inc::Stix { id: i },
+            | Inc::Stix { id: i }
+            | Inc::Diff { id: i },
         ) if !aegis_proto::is_incident_id(i) => {
             return Err(format!(
                 "{i} is not an incident id (AEG-YYYYMMDD-HHMMSS- and 16 hex digits)"
             ));
         }
-        Cmd::Incidents(Inc::Show { id }) => Request::IncidentShow { id: id.clone() },
+        Cmd::Incidents(Inc::Diff { id }) => {
+            // SAFETY: no arguments, no memory.
+            let euid = unsafe { libc::geteuid() };
+            return diff(&cli.config, id, euid, cli.json).map(|o| (o, 0));
+        }
+        Cmd::Incidents(Inc::Show { id: i }) => {
+            id = i.clone();
+            Request::IncidentShow { id: i.clone() }
+        }
         Cmd::Incidents(Inc::Release { id }) => Request::IncidentRelease { id: id.clone() },
         Cmd::Incidents(Inc::Kill { id }) => Request::IncidentKill { id: id.clone() },
         Cmd::Incidents(Inc::Stix { id }) => Request::IncidentStix { id: id.clone() },
@@ -274,7 +323,15 @@ fn run(cli: &Cli) -> Result<(String, u8), String> {
         (_, true) => pretty(&payload(&resp)),
         (Response::Status { .. }, false) => render::status(&resp).unwrap(),
         (Response::Incidents(l), false) => render::incidents(l),
-        (Response::Incident(v), false) => render::incident(v, render::current_boot_id().as_deref()),
+        (Response::Incident(v), false) => {
+            let mut o = render::incident(v, render::current_boot_id().as_deref());
+            if render::tried_box(v) {
+                // SAFETY: no arguments, no memory.
+                let euid = unsafe { libc::geteuid() };
+                o += &render::box_section(&boxfs::view(&cli.config, &id, euid));
+            }
+            o
+        }
         (Response::Timeline(l), false) => {
             // Best effort: names come from the incident, lines print without them.
             let v = match call(&cli.socket, &Request::IncidentShow { id }) {
@@ -378,6 +435,51 @@ mod tests {
         let r = b"{\"error\":\"nothing to export: no honeypot sessions\"}\n".to_vec();
         let e = pcap(&fake("none", r), "AEG-x", &mut Vec::new()).unwrap_err();
         assert_eq!(e, "aegisd: nothing to export: no honeypot sessions");
+    }
+
+    const ID: &str = "AEG-20261204-101500-0123456789abcdef";
+
+    /// A config whose incidents dir is a fresh temp directory.
+    fn incidents_fx(name: &str) -> (PathBuf, PathBuf) {
+        let d = std::env::temp_dir().join(format!("aegisctl-diff-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("inc")).unwrap();
+        let c = d.join("config.toml");
+        std::fs::write(
+            &c,
+            format!("[incidents]\ndir = \"{}\"\n", d.join("inc").display()),
+        )
+        .unwrap();
+        (c, d.join("inc"))
+    }
+
+    #[test]
+    fn diff_refuses_a_bad_id_and_a_non_root_caller() {
+        let (c, _) = incidents_fx("refuse");
+        for bad in [
+            "AEG-1",
+            "../../etc/passwd",
+            "AEG-20261204-101500-0123456789abcdeg",
+        ] {
+            let e = diff(&c, bad, 0, false).unwrap_err();
+            assert!(e.contains("is not an incident id"), "{e}");
+        }
+        let e = diff(&c, ID, 1000, false).unwrap_err();
+        assert!(e.contains("must run as root"), "{e}");
+    }
+
+    #[test]
+    fn diff_of_an_incident_without_a_box_says_so() {
+        let (c, inc) = incidents_fx("nobox");
+        let e = diff(&c, ID, 0, false).unwrap_err();
+        assert!(e.contains("no incident"), "{e}");
+        std::fs::create_dir_all(inc.join(ID)).unwrap();
+        let e = diff(&c, ID, 0, true).unwrap_err();
+        assert!(e.contains("has no box"), "{e}");
+        // A failed migration leaves box/ without an image.
+        std::fs::create_dir_all(inc.join(ID).join("box")).unwrap();
+        let e = diff(&c, ID, 0, false).unwrap_err();
+        assert!(e.contains("has no box"), "{e}");
     }
 
     #[test]

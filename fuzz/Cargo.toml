@@ -19,6 +19,8 @@ aegisd = { path = "../aegisd" }
 aegis-proto = { path = "../aegis-proto" }
 aegis-box = { path = "../aegis-box" }
 aegis-honeypot = { path = "../aegis-honeypot" }
+aegisctl = { path = "../aegisctl" }
+libc = "0.2"
 serde_json = "1"
 
 [[bin]]
@@ -150,6 +152,13 @@ bench = false
 [[bin]]
 name = "box_mountinfo"
 path = "fuzz_targets/box_mountinfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upper_walk"
+path = "fuzz_targets/upper_walk.rs"
 test = false
 doc = false
 bench = false
