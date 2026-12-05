@@ -185,14 +185,17 @@ So the confinement is in who can start it:
   build fails if any other domain may enter it.
 - **aegisd and root ask for it.** The unit file has its own type, and
   this module lets `aegisd_t` start it, nothing else. The base policy
-  already lets some domains start any unit; on Rocky 10, `sesearch`
-  lists `init_t`, the unconfined domains (root at a shell can run
-  `systemctl start aegis-box@<id>.service` as with any unit),
-  `logrotate_t`, `pegasus_openlmi_admin_t`, the D-Bus domains, and the
-  login domains `staff_t` and `user_t`, whose requests systemd still
-  sends to polkit, which wants root. That is every domain the policy
-  lets start the unit; no other has the permission. <!-- host proof:
-  replace with the list the Task 13 host proof reports -->
+  already lets some domains start any unit. On Rocky 10, `sesearch -A
+  -t aegis_box_unit_file_t -c service -p start` lists, besides
+  `aegisd_t`: `init_t`; the unconfined domains, through
+  `files_unconfined_type` (root at a shell can run `systemctl start
+  aegis-box@<id>.service`, as with any unit); `logrotate_t`;
+  `pegasus_openlmi_admin_t`; the D-Bus daemons `system_dbusd_t`,
+  `sysadm_dbusd_t`, `staff_dbusd_t`, `user_dbusd_t` and
+  `xguest_dbusd_t`; and the login domains `staff_t` and `user_t`, whose
+  requests systemd still sends to polkit, which wants root. No other
+  domain has the permission: a start from `httpd_t` or
+  `NetworkManager_t` is denied.
 - **An override changes the label.** A full copy of the unit at
   `/etc/systemd/system/aegis-box@.service` is labelled
   `systemd_unit_file_t`, so any domain allowed to start ordinary units
