@@ -4,7 +4,7 @@ From v0.4.0.
 
 A quarantine in v0.3 refuses every file write. That's safe, and it
 costs you the evidence: a payload that drops its second stage before it
-calls home dies at the write, and you never see the file or the call.
+calls home stops at the write, and you never see the file or the call.
 The box is for that payload. aegisd freezes the caught tree as it
 always has, then a helper copies it with criu into a sandbox of its
 own and lets the copy carry on. The copy reads your real files and
@@ -30,8 +30,8 @@ And it doesn't take every tree. A packaged service such as httpd,
 nginx or php-fpm runs sandboxed by systemd, with a mount namespace of
 its own, and v0.4.0 doesn't box those. Nor anything running in a
 confined SELinux domain. What a box takes is a tree running
-unconfined: a reverse shell, a payload that detached from the shell
-that started it, a script an unsandboxed service ran.
+unconfined: a payload dropped in `/tmp` that detached from the shell
+that started it, or a script an unsandboxed service ran.
 [What gets boxed](#what-gets-boxed) has the full list.
 
 To turn it on, set the mode and reload:
@@ -65,8 +65,8 @@ settings, `filesystem` and `network` under `[quarantine]`:
 | `"overlay"`  | `"drop"`     | copied into a box with no network and run on |
 | `"overlay"`  | `"honeypot"` | copied into a box that talks to the honeypot |
 
-`"overlay"` with `"drop"` runs the tree. That surprises people, because
-`"drop"` on its own means frozen. A frozen tree writes nothing, though,
+`"overlay"` with `"drop"` runs the tree, though `"drop"` on its own
+means frozen. A frozen tree writes nothing, though,
 so a box that froze it would show you nothing; this one lets it run
 in a network namespace that holds a loopback and nothing else. It can
 write, fork and talk to itself over that loopback. Nothing it sends
@@ -80,12 +80,14 @@ brings its own bundle, or pins a certificate, still fails.
 
 ## What happens to a caught tree
 
-1. aegisd holds the tree, moves it into its `-q` scope, freezes it and
-   drops its traffic, exactly as a v0.2 quarantine does. The incident
-   says `quarantined`. That's the floor: anything that goes wrong after
-   this leaves the tree exactly here.
-2. aegisd checks the tree is worth trying (room under `[box]`, memory
-   for a second copy) and starts `aegis-box@<id>.service`.
+1. aegisd holds the tree and decides whether to try it for a box:
+   room under `[box]`, memory for a second copy. A tree it turns away
+   gets what v0.3.0 would have given it.
+2. aegisd moves the tree into its `-q` scope, freezes it and drops its
+   traffic, exactly as a v0.2 quarantine does. The incident says
+   `quarantined`. That's the floor: anything that goes wrong after this
+   leaves the tree exactly here. Then aegisd starts
+   `aegis-box@<id>.service`.
 3. The helper checks the tree, builds the box, and has criu dump the
    frozen tree and restore a copy inside the box, stopped. It checks
    every copy against its original: same PID inside the box, same uid,
@@ -142,24 +144,25 @@ Its TCP connections come back closed.
 
 ### What doesn't
 
-A tree the box can't take stays at the floor of step 1: held, frozen
+A tree the box can't take stays at the floor of step 2: held, frozen
 and cut off, as a v0.2 quarantine is, and you can release or kill it
 as one. The failed action says why, naming the process. These aren't
 boxed:
 
-- **Containers:** a process with its own PID or user namespace, or a
+- **Containers.** A process with its own PID or user namespace, or a
   root filesystem that isn't the host's.
-- **Sandboxed services,** or any tree with a mount namespace of its
+- **Sandboxed services.** Any tree with a mount namespace of its
   own. That's most packaged services: httpd, nginx and php-fpm all set
   `PrivateTmp=`.
-- **Confined trees:** any process in an SELinux domain other than
+- **Confined trees.** Any process in an SELinux domain other than
   `unconfined_t` or `unconfined_service_t`, such as `httpd_t` or
   `staff_t`. criu restores a process's label before its credentials,
   and a confined domain can't then become its own user again. With
   SELinux disabled, this check is skipped.
-- **Trees with more than one root,** or whose processes don't share one
-  set of namespaces, or that have a network namespace of their own.
-- **A traced process,** one under a debugger.
+- **More than one root, or mixed namespaces.** A tree with more than
+  one root, whose processes don't share one set of namespaces, or with
+  a network namespace of its own.
+- **A traced process.** One under a debugger.
 - **A terminal session led from outside the tree.** A command started
   from an interactive shell, or from a script running on a terminal,
   has that terminal as its controlling terminal, and the session's
@@ -169,27 +172,32 @@ boxed:
   failed `box_restore`, and the tree stays at the floor. A payload that
   detaches itself (`setsid`, a double fork) has no controlling terminal
   and is boxed.
-- **A process running from a memfd,** an executable with no file
+- **A process running from a memfd.** An executable with no file
   behind it.
-- **io_uring, and SysV shared memory.**
+- **io_uring and SysV shared memory.**
 - **A device the box doesn't have.** The box has `null`, `zero`,
   `full`, `random`, `urandom`, `tty`, `ptmx` and its own ptys.
-- **A file on a filesystem the box doesn't mount:** cgroupfs, bpffs,
+- **A file on a filesystem the box doesn't mount.** cgroupfs, bpffs,
   tracefs, debugfs, securityfs, configfs and efivarfs. Or a file on a
   writable mount the box can't overlay. It overlays XFS, ext4, btrfs,
   tmpfs and NFSv4 directories; a writable mount of anything else, or a
   single file bound read-write, is left out of the box, which is fine
-  unless the tree has something open there.
-- **Descriptors criu can't move:** anything but files, pipes, TCP, UDP
+  unless the tree has something open there. So is a mount that
+  disappears between the helper's look at the tree and its building of
+  the box, such as `/run/user/<uid>` at a logout: the helper leaves it
+  out and says so in its journal, `aegis-box: <mount>: gone since the
+  plan, left out`. If the tree still had something on it, the restore
+  fails and the tree stays at the floor.
+- **Descriptors criu can't move.** Anything but files, pipes, TCP, UDP
   and unix sockets, eventfd, epoll, timerfd, signalfd and inotify. A
   namespace held open as a file, a unix socket the kernel's socket
   table doesn't list, and a datagram or seqpacket unix socket to a
   process outside the tree are refused too.
-- **Mappings criu can't move:** a mapping of a kernel object rather
+- **Mappings criu can't move.** A mapping of a kernel object rather
   than a file, or of a file on a mount the tree's namespace doesn't
   show.
-- **A process with a PID below 100,** which the box keeps for itself.
-- **No room on disk:** the incident filesystem can't hold the dump,
+- **A PID below 100.** The box keeps those for itself.
+- **No room on disk.** The incident filesystem can't hold the dump,
   the image and 1 GiB to spare.
 
 The helper checks all of that from `/proc` before anything is dumped,
@@ -255,6 +263,9 @@ Some of what the tree sees is different, and a careful one can tell:
 - Its parent saw it killed (the original, at cutover).
 - PID 1 is `aegis-box init`, not systemd, and the rest of the host's
   processes are gone from `ps`.
+- `/proc/self/cgroup` reads `0::/`, `/proc/1/exe` is a memfd,
+  `/var/lib/aegis-v2` is an empty directory, and a dozen `/proc` and
+  `/sys` paths a container runtime masks are masked here too.
 - `/proc/self/mountinfo` shows overlays, and the network interface and
   its addresses aren't the host's.
 - A process with a `SIGCONT` handler sees one, once, when the box opens.
@@ -362,8 +373,9 @@ it before it touches anything, so a recycled pid is never dumped.
   `restore`, `verify`, `teardown` or `timeout`. `null` on success.
 - `error`: why, on one line of at most 512 bytes. `null` on success.
 - `init_pid`, `init_start_time_ns`: the box's first process, as the
-  host sees it.
+  host sees it. 0 on a failure.
 - `cgroup_id`: the `-b` scope's cgroup id, its key in the box policy.
+  0 on a failure.
 - `root_exe_sha256`: the root's executable, hashed before the dump.
 - `ms`: milliseconds spent in each stage.
 - `resumable`: whether the original may ever run again.

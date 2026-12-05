@@ -186,10 +186,12 @@ if [ "$5" = overlay ]; then
 	# namespace shows the box scope as /, then write two files: a second
 	# stage, and a login hook that would run it. Outside a box, nothing
 	# is written.
+	# PID 1 not being systemd rules out a mere cgroup namespace.
 	boxed() {
-		local cg
+		local cg init
 		read -r cg </proc/self/cgroup
-		[ "$cg" = 0::/ ]
+		read -r init </proc/1/comm
+		[ "$cg" = 0::/ ] && [ "$init" != systemd ]
 	}
 	for _ in $(seq 30); do
 		boxed && break

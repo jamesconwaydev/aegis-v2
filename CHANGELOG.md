@@ -7,7 +7,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [0.4.0] - Unreleased
 
 A v0.3 quarantine refused every file write, so a payload that wrote
-before it called home died at the write, and you never saw either.
+before it called home stopped at the write, and you never saw either.
 v0.4.0 adds the box. With `filesystem = "overlay"`, aegisd freezes the
 caught tree as before, then a helper copies it with criu into a box of
 its own: its own namespaces, your filesystem underneath, and an image
@@ -18,9 +18,11 @@ and you discard it or merge back what you trust. It's opt-in:
 `filesystem = "refuse"` is the default and is v0.3.0 exactly.
 
 **Upgrading from 0.3.x.** Nothing to migrate. The package adds the box
-helper and three units and enables none of them. Your `config.toml` is
-kept, so `filesystem` stays `"refuse"` and `[box]` takes its defaults
-until you change them.
+helper and three units and enables none of them. aegisd's unit gains
+one capability, `CAP_KILL`, and its SELinux policy `sigkill` on every
+domain, for the box's cutover. Your `config.toml` is kept, so
+`filesystem` stays `"refuse"` and `[box]` takes its defaults until you
+change them.
 
 ### Added
 
@@ -40,17 +42,19 @@ until you change them.
   the original has gone. Each step is an action on the incident, and
   `incidents list` shows the new `boxed` state. A tree that isn't tried
   (too many boxes, too big, a process aegisd couldn't hold) gets v0.3's
-  behaviour and says why. While a migration runs, its helper's own
-  criu isn't scored, the one dumping the tree and the one restoring it
-  in the box, and the `criu check` the helper runs first: only the
-  packaged criu, verified by rpm or a pin, with nothing preloaded or
-  attached, run by the helper in that migration's own unit or box
-  scope, matched by the kernel's cgroup id and not by name. Its forks,
-  the copies among them, are scored as usual, and so is any other
-  criu. Root that puts itself in one of those cgroups and runs criu
-  gets through; root can do worse already. To kill an original that outlives its
-  cutover, aegisd's unit keeps `CAP_KILL` and its SELinux policy allows
-  `sigkill` on every domain, nothing more.
+  behaviour and says why.
+- aegisd's unit gains `CAP_KILL`, and its SELinux policy `sigkill` on
+  every domain, so it can kill an original that outlives its cutover,
+  whoever owns it. Nothing else is added to aegisd: it never runs criu.
+- While a migration runs, the helper's own criu isn't scored: the
+  `criu check` it runs first, the criu dumping the tree and the one
+  restoring it in the box. It has to be the packaged criu, verified by
+  rpm or a pin, with nothing preloaded or attached, started by the
+  helper in that migration's own unit or box scope. The scope is
+  matched by the kernel's cgroup id, not by name.
+- criu's forks, the copies among them, are scored as usual, and so is
+  any other criu. Root that puts itself in one of those cgroups and
+  runs criu gets through; root can do worse already.
 - What runs in a box belongs to its incident. aegisd knows each box by
   its `-b` scope's cgroup, so a copy that scans or drops a payload is
   scored and lands on the incident's timeline under its own pid. It's
@@ -176,6 +180,9 @@ until you change them.
   to the wrong place. An OTLP endpoint with a query or fragment had
   `/v1/metrics` appended after it and sent metrics to the logs path.
   An unclosed or invalid `[IPv6]` host, or a host or path the HTTP
+  client can't parse, failed on every export. All of these are now
+  refused up front. An `@` in a webhook's query string is no longer
+  mistaken for credentials.
 
 ### Known limits
 

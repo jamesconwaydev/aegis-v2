@@ -386,7 +386,9 @@ telemetry, with a reason starting `enforcement done:`.
 
 ### The box helper
 
-aegisd never runs criu, and gains no capability to make a box. With
+aegisd never runs criu, and gains nothing to build a box: its one new
+capability, `CAP_KILL`, is for killing an original that outlives its
+cutover. With
 `filesystem = "overlay"`, a quarantine first does everything a drop
 quarantine does, then writes `box/job.json` in the incident directory
 and starts `aegis-box@<id>.service` with `systemctl start --no-block`.

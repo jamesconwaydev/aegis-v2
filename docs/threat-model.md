@@ -67,7 +67,7 @@ across every scenario, enforce mode included.
 
 ## Self-protection
 
-aegisd runs confined: six capabilities, a read-only filesystem apart
+aegisd runs confined: seven capabilities, a read-only filesystem apart
 from its own directories, and its own SELinux domain. The control socket
 answers root only.
 
@@ -475,8 +475,11 @@ tree had: its memory, descriptors, sockets, credentials and labels.
 The tree is hostile by then. A bug in criu that the tree can trigger
 is root on the host. What stays tight is who can start the helper:
 only systemd, as `aegis-box@<id>.service`, and only `aegisd_t` and
-root may ask it to. aegisd itself gains no capability and never runs
-criu. [SELinux](selinux.md#the-box-helper-aegis_box_t) has the policy.
+root may ask it to. aegisd never runs criu. For the box it gains one
+capability, `CAP_KILL`, and SELinux `sigkill` on every domain, both so
+that it can kill an original that outlives its cutover, whoever owns
+it, and nothing to build a box or run criu.
+[SELinux](selinux.md#the-box-helper-aegis_box_t) has the policy.
 
 **How it compares with the hold.** For a root tree, the box is
 stronger in some ways and weaker in others.
@@ -512,7 +515,9 @@ What a boxed tree can still do, or what it costs you:
 
 - **It runs.** Until its window ends it can read whatever its user
   could read on the host, root's files included for a root tree, and
-  use CPU and memory up to its limits.
+  use CPU and memory up to its limits. The box hides only Aegis's own
+  state, `/var/lib/aegis-v2`, and masks the `/proc` and `/sys` paths a
+  container runtime masks by default.
 - **A dump can crash the original.** The tree was judged hostile
   already; for a false positive, the cost is what `kill` would have
   cost. While criu dumps the tree, its scope is thawed, because criu
@@ -562,6 +567,8 @@ What a boxed tree can still do, or what it costs you:
   original's parent sees it killed at cutover. PID 1 in the box isn't
   systemd, the host's other processes vanish from `ps`, `mountinfo`
   shows overlays, and the interface and addresses aren't the host's.
+  `/proc/self/cgroup` reads `0::/`, `/proc/1/exe` is a memfd, and
+  `/var/lib/aegis-v2` is empty.
   A `SIGCONT` handler fires once, when the box opens. A capability the
   policy refuses fails though `/proc/self/status` lists it. Host
   daemons stop answering on their sockets. The pause while it moves is

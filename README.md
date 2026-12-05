@@ -114,7 +114,7 @@ a held tree waits for one of two commands: `aegisctl incidents release
   up, the passwords it tried, the commands it typed, a pcap, and a STIX
   bundle for your threat intel platform. Then it's frozen.
   [Honeypot mode](docs/honeypot.md) has the details.
-- **Or lets it write, to a copy of your disk.** Set
+- **Or lets it write, where your disk never sees it.** Set
   `filesystem = "overlay"` and criu copies the frozen tree into a box:
   its own namespaces, your filesystem underneath, and an image in the
   incident directory on top. The copy runs on and its writes land in
@@ -122,7 +122,7 @@ a held tree waits for one of two commands: `aegisctl incidents release
   you discard it or merge back what you trust. It costs something:
   criu runs as root on the caught tree's state, and most packaged
   services aren't boxed. [The box](docs/box.md) has both.
-- **Runs tight.** Six capabilities instead of all of them, a read-only
+- **Runs tight.** Seven capabilities instead of all of them, a read-only
   filesystem outside its own state, socket and log directories, its own
   SELinux domain, and a control socket that answers root only. `/etc`
   is left byte for byte as it was.

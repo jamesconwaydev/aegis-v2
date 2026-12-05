@@ -22,8 +22,8 @@ It takes about 15 seconds. `PACE=0` drops the pauses between steps. The
 script reads like a shell script because it is one, so read it first.
 To watch enforce mode do it for real, see
 [in enforce mode](#in-enforce-mode); to watch the caught tree call
-home, [in honeypot mode](#in-honeypot-mode); and to watch it write to
-a copy of the disk, [in a box](#in-a-box). The GIF above is that last
+home, [in honeypot mode](#in-honeypot-mode); and to watch it write
+where the host never sees it, [in a box](#in-a-box). The GIF above is that last
 one.
 
 ## What it does

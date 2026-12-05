@@ -433,8 +433,13 @@ kill works.
 ### A box froze before its window ended
 
 Its `box_close` says why. `memory bound` means the tree grew to a
-quarter past its `memory.high`; if it's a tree you trust, give the
-next one more room with `[box] max_memory_mb`. `filesystem mode changed`
+quarter past its `memory.high`. That bound is set once, at quarantine,
+from the tree's resident size then: half as much again, at least
+128 MiB more, and at most `[box] max_memory_mb`. So raising
+`max_memory_mb` only helps a tree whose bound was cut short by it,
+which `job.json`'s `memory_high_mb` shows: if it equals
+`max_memory_mb`, the ceiling capped it. A small tree that grew a lot
+after it was caught gets the same bound whatever the ceiling. `filesystem mode changed`
 or `audit mode` means a reload. Nothing in a frozen box was killed;
 `diff` still works.
 
