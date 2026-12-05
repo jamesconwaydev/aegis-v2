@@ -1984,6 +1984,11 @@ fn restore_child(r: Restore, ends: Vec<(OwnedFd, ExternalEnd)>) -> ! {
     unsafe { libc::_exit(0) }
 }
 
+/// Whether nothing is at `p` now: asked after an open of it failed.
+fn vanished(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub(crate) fn open_dir(p: &Path) -> Result<OwnedFd, String> {
     let c = cpath(p)?;
     // SAFETY: a NUL-terminated path; the result is ours or -1.
@@ -2026,17 +2031,30 @@ fn make_root(
     order.sort_by_key(|(m, _)| m.mount_point.len());
     // Every source is opened before anything is mounted over a path.
     let mut src = Vec::with_capacity(order.len());
-    for (m, w) in &order {
+    let mut gone = vec![false; order.len()];
+    for (i, (m, w)) in order.iter().enumerate() {
         let p = Path::new(&m.mount_point);
-        src.push(match w {
-            Planned::Overlay { .. } => Some(open_dir(p)?),
+        let fd = match w {
+            Planned::Overlay { .. } => open_dir(p).map(Some),
             // Read-only per mount, whatever mountinfo said about it.
-            Planned::Keep => {
-                let fd = open_tree(libc::AT_FDCWD, &cpath(p)?, false)?;
-                set_ro(&fd)?;
-                Some(fd)
+            Planned::Keep => open_tree(libc::AT_FDCWD, &cpath(p)?, false)
+                .and_then(|fd| set_ro(&fd).map(|()| Some(fd))),
+            _ => Ok(None),
+        };
+        src.push(match fd {
+            Ok(fd) => fd,
+            // Unmounted, and its directory removed, since the plan was read:
+            // a logout's /run/user/<uid>, say. The box goes without it;
+            // anything of the tree's still on it fails the restore.
+            Err(e) if m.mount_point != "/" && vanished(p) => {
+                eprintln!(
+                    "aegis-box: {}: gone since the plan, left out: {e}",
+                    m.mount_point
+                );
+                gone[i] = true;
+                None
             }
-            _ => None,
+            Err(e) => return Err(e),
         });
     }
     let stage = Path::new(STAGE);
@@ -2066,7 +2084,7 @@ fn make_root(
     // Every mount point below the root is found from the box's root, so
     // a link the tree left can't steer a mount, or a mkdir, onto the host.
     let mut root: Option<OwnedFd> = None;
-    for ((m, w), s) in order.iter().zip(&src) {
+    for (((m, w), s), _) in order.iter().zip(&src).zip(&gone).filter(|(_, g)| !**g) {
         let t = if m.mount_point == "/" {
             open_dir(&new_root)?
         } else {
@@ -2986,6 +3004,23 @@ mod tests {
         let fl = unsafe { libc::fcntl(c.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(fl & libc::O_ACCMODE, libc::O_RDONLY);
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn only_a_missing_path_counts_as_vanished() {
+        let d = std::env::temp_dir().join(format!("aegis-box-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("file"), b"").unwrap();
+        // A dangling link is something: an open of it fails for another reason.
+        std::os::unix::fs::symlink(d.join("nowhere"), d.join("dangling")).unwrap();
+        assert!(vanished(&d.join("nowhere")));
+        assert!(vanished(&d.join("nowhere/below")));
+        assert!(!vanished(&d));
+        assert!(!vanished(&d.join("dangling")));
+        // Open as a directory fails on a file, and that isn't vanishing.
+        assert!(open_dir(&d.join("file")).is_err() && !vanished(&d.join("file")));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
