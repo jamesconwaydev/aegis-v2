@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Off until you turn it on, then restart the honeypot so it takes these:
+#   systemctl enable --now aegis-honeypot-netns.service aegis-honeypot-box.socket
+#   systemctl restart aegis-honeypot.service
+#
+# The honeypot's ports again, inside the aegis-hp namespace, where boxes
+# reach them. They must be the same ports as aegis-honeypot.socket and
+# [honeypot] in /etc/aegis-v2/config.toml; the honeypot refuses any
+# other. It serves these and the host's alike, and tells them apart by
+# the name below.
+[Unit]
+Description=Aegis v2 honeypot sockets for boxes
+Documentation=https://github.com/jamesconwaydev/aegis-v2
+Requires=aegis-honeypot-netns.service
+After=aegis-honeypot-netns.service
+
+[Socket]
+ListenStream=0.0.0.0:2580
+ListenStream=0.0.0.0:2553
+ListenDatagram=0.0.0.0:2553
+NetworkNamespacePath=/run/netns/aegis-hp
+FileDescriptorName=box
+Service=aegis-honeypot.service
+
+[Install]
+WantedBy=sockets.target

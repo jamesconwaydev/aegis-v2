@@ -12,4 +12,5 @@ aegis-common = { path = "../aegis-common" }
 aegis-proto = { path = "../aegis-proto" }
 libc = "0.2"
 serde_json = { workspace = true }
+sha1 = { version = "0.11", default-features = false }
 sha2 = { workspace = true }

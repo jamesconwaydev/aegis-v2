@@ -13,7 +13,9 @@ pub mod ends;
 pub mod image;
 pub mod init;
 pub mod mounts;
+pub mod net;
 pub mod scope;
+pub mod seed;
 pub mod teardown;
 pub mod verify;
 
@@ -55,6 +57,30 @@ pub(crate) fn run_prog(prog: &str, args: &[String]) -> Result<String, String> {
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("{prog}: {e}"))?;
+    answer(prog, o)
+}
+
+/// `run_prog`, with `input` on its stdin.
+pub(crate) fn run_prog_with(prog: &str, args: &[String], input: &[u8]) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = std::process::Command::new(prog)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{prog}: {e}"))?;
+    // Small enough for the pipe: written whole before the output is read.
+    let w = c.stdin.take().map(|mut i| i.write_all(input));
+    let o = c.wait_with_output().map_err(|e| format!("{prog}: {e}"))?;
+    if let Some(Err(e)) = w {
+        return Err(format!("{prog}: stdin: {e}"));
+    }
+    answer(prog, o)
+}
+
+fn answer(prog: &str, o: std::process::Output) -> Result<String, String> {
     if !o.status.success() {
         let err = String::from_utf8_lossy(&o.stderr);
         return Err(format!("{prog}: {}: {}", o.status, err.trim()));

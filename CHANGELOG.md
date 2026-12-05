@@ -38,6 +38,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `freeze-quarantine` after a crash, which also freezes a tree criu is
   dumping and stops its helper; at start aegisd settles each box by
   what is still alive, and never lets one run again.
+- In honeypot mode, a box now reaches the honeypot. Two new units, off
+  until you enable them, give it the way: `aegis-honeypot-netns.service`
+  makes the `aegis-hp` network namespace, and
+  `aegis-honeypot-box.socket` listens there and starts the same
+  honeypot, which now serves a second set of sockets. Each box gets a
+  veth into `aegis-hp` and an nft table there that sends its TCP and
+  DNS to the honeypot and drops the rest; its sessions file into the
+  incident as an observed tree's do. The honeypot's CA is added to the
+  box's own CA bundle, never the host's. Without `aegis-hp`, a
+  migration in honeypot mode fails and the tree stays frozen.
 
 ### Security
 

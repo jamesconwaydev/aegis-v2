@@ -7,17 +7,15 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::{mounts, run_prog, scope};
-
-/// The box's host-side veth: 15 characters at most, from the id's hex.
-pub fn veth(id: &str) -> String {
-    format!("aeb{}", &id[id.len().saturating_sub(12)..])
-}
+use crate::{mounts, net, run_prog, scope};
 
 /// Takes down the box of incident `id` whose directory is `dir`
-/// (`incidents/<id>/box`). Returns what it couldn't do.
+/// (`incidents/<id>/box`), then its veth and tables in `aegis-hp`.
+/// Returns what it couldn't do.
 pub fn run(dir: &Path, id: &str, keep_images: bool) -> Vec<String> {
-    run_in(dir, id, keep_images, Path::new("/sys"))
+    let mut failed = run_in(dir, id, keep_images, Path::new("/sys"));
+    failed.extend(net::teardown(Path::new(net::NETNS_PATH), id));
+    failed
 }
 
 /// `run`, with sysfs at `sys`.
@@ -32,7 +30,7 @@ pub(crate) fn run_in(dir: &Path, id: &str, keep_images: bool, sys: &Path) -> Vec
             failed.push(format!("{} still has processes", scope::name(id)));
         }
     }
-    let v = veth(id);
+    let v = net::veth_name(id);
     if sys.join("class/net").join(&v).exists() {
         if let Err(e) = run_prog("ip", &["link".into(), "del".into(), v]) {
             failed.push(e);
@@ -254,11 +252,5 @@ mod tests {
         l.sort();
         assert_eq!(l, ["/dev/loop3", "/dev/loop5"]);
         std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn veth_names_fit_ifnamsiz() {
-        assert_eq!(veth(ID), "aeb456789abcdef");
-        assert!(veth(ID).len() <= 15);
     }
 }

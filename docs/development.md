@@ -351,6 +351,7 @@ whatever bytes it's handed:
 | `box_result` | `box/result.json`, `box/job.json` into `BoxResult`, `Job` |
 | `box_mounts` | `box/mounts.json`, `box/seeded.json` into `Mounts`, `Seeded` |
 | `box_mountinfo` | a tree's mountinfo into `parse`, `plan` and `record` |
+| `box_ca` | the honeypot's `ca.pem` into `seed::parse`, as a box is seeded |
 
 The fuzz crate sits outside the workspace, because cargo-fuzz needs
 nightly. Its `rust-toolchain.toml` pins the same nightly the image

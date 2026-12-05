@@ -3,7 +3,9 @@
 //! tries to reach, and records it. Started by `aegis-honeypot.socket`,
 //! which binds the ports as root and hands over the sockets; this
 //! process never holds root or a capability, and refuses to start if it
-//! does.
+//! does. `aegis-honeypot-box.socket`, when enabled, passes a second set
+//! of the same sockets, made in the `aegis-hp` namespace boxes reach;
+//! they're served alike.
 
 mod ca;
 mod dispatch;
@@ -183,6 +185,32 @@ fn roles(fds: &[RawFd], cfg: &HoneypotConfig) -> Result<(RawFd, Option<RawFd>, O
     Ok((tcp, fd("dns-tcp"), fd("dns-udp")))
 }
 
+/// One set of the honeypot's sockets: tcp, then dns-tcp and dns-udp if
+/// passed.
+type Set = (RawFd, Option<RawFd>, Option<RawFd>);
+
+/// The name `aegis-honeypot-box.socket` gives its sockets.
+const BOX: &str = "box";
+
+/// The passed sockets as two sets: the host's, which must be there, and
+/// the ones named `box`, if any, each sorted by `roles`. Without a name
+/// for every socket, they're all the host's, as before boxes.
+fn sets(fds: &[RawFd], names: Option<&str>, cfg: &HoneypotConfig) -> Result<(Set, Option<Set>)> {
+    let names: Vec<&str> = names.map_or_else(Vec::new, |n| n.split(':').collect());
+    let named = names.len() == fds.len();
+    let (boxed, host): (Vec<_>, Vec<_>) = fds
+        .iter()
+        .zip(0..)
+        .partition(|&(_, i)| named && names[i] == BOX);
+    let fds = |v: Vec<(&RawFd, usize)>| v.into_iter().map(|(&fd, _)| fd).collect::<Vec<_>>();
+    let host = roles(&fds(host), cfg)?;
+    if boxed.is_empty() {
+        return Ok((host, None));
+    }
+    let boxed = roles(&fds(boxed), cfg).context("aegis-honeypot-box.socket")?;
+    Ok((host, Some(boxed)))
+}
+
 /// systemd's StateDirectory, the first one when it lists several. The
 /// CA lives here and the spool beneath it: aegisd walks only the spool.
 fn state(dirs: Option<&str>) -> PathBuf {
@@ -226,16 +254,20 @@ fn run() -> Result<()> {
             format!("{CONFIG} (aegisd writes it when quarantine.network = \"honeypot\")")
         })?;
     let env = |k| std::env::var(k).ok();
-    let (tcp, dns, dns_udp) = roles(
+    let ((tcp, dns, dns_udp), boxed) = sets(
         &listen_fds(
             env("LISTEN_PID").as_deref(),
             env("LISTEN_FDS").as_deref(),
             std::process::id(),
         )?,
+        env("LISTEN_FDNAMES").as_deref(),
         &cfg,
     )?;
     if let Some(d) = dns_udp {
         udp::pktinfo(d).context("dns-udp: IP_PKTINFO")?;
+    }
+    if let Some(d) = boxed.and_then(|b| b.2) {
+        udp::pktinfo(d).context("box-dns-udp: IP_PKTINFO")?;
     }
     // Once, here: each session checks free space on it before creating
     // anything of its own.
@@ -278,31 +310,47 @@ fn run() -> Result<()> {
         };
         // Nothing redirects to dns-tcp, but a client that finds the port
         // gets DNS.
-        let dns_tcp = match dns {
-            Some(d) => Some(tokio::task::spawn_local(accept(
-                srv.clone(),
-                listener(d)?,
-                Some(Protocol::Dns),
-            ))),
-            None => None,
+        let serve_dns_tcp = |fd: Option<RawFd>| -> Result<_> {
+            fd.map(|d| {
+                let l = listener(d)?;
+                Ok(tokio::task::spawn_local(accept(
+                    srv.clone(),
+                    l,
+                    Some(Protocol::Dns),
+                )))
+            })
+            .transpose()
         };
-        let dns_udp = match dns_udp {
-            Some(d) => {
+        let serve_dns_udp = |fd: Option<RawFd>| -> Result<_> {
+            fd.map(|d| {
                 // SAFETY: as for the listeners.
                 let s = unsafe { std::net::UdpSocket::from_raw_fd(d) };
                 s.set_nonblocking(true)?;
                 let s = tokio::net::UdpSocket::from_std(s)?;
-                Some(tokio::task::spawn_local(udp::serve(srv.clone(), s)))
+                Ok(tokio::task::spawn_local(udp::serve(srv.clone(), s)))
+            })
+            .transpose()
+        };
+        let (dns_tcp_task, dns_udp_task) = (serve_dns_tcp(dns)?, serve_dns_udp(dns_udp)?);
+        // The box set gets the same handlers, so sessions file alike.
+        let (box_tcp, box_dns_tcp, box_dns_udp) = match boxed {
+            Some((t, d, u)) => {
+                let l = listener(t)?;
+                let t = tokio::task::spawn_local(accept(srv.clone(), l, None));
+                (Some(t), serve_dns_tcp(d)?, serve_dns_udp(u)?)
             }
-            None => None,
+            None => (None, None, None),
         };
         let tcp = listener(tcp)?;
         // Any of them stopping exits the process, so systemd restarts all
         // of it rather than it running on half-deaf.
         tokio::select! {
             () = accept(srv, tcp, None) => bail!("tcp: stopped"),
-            why = ended(dns_tcp) => bail!("dns-tcp: {why}"),
-            why = ended(dns_udp) => bail!("dns-udp: {why}"),
+            why = ended(dns_tcp_task) => bail!("dns-tcp: {why}"),
+            why = ended(dns_udp_task) => bail!("dns-udp: {why}"),
+            why = ended(box_tcp) => bail!("box-tcp: {why}"),
+            why = ended(box_dns_tcp) => bail!("box-dns-tcp: {why}"),
+            why = ended(box_dns_udp) => bail!("box-dns-udp: {why}"),
         }
     })
 }
@@ -540,5 +588,92 @@ mod tests {
         assert!(e.contains("two dns-udp sockets"), "{e}");
         let e = format!("{:#}", roles(&[t, t], &c).unwrap_err());
         assert!(e.contains("two tcp sockets"), "{e}");
+    }
+
+    /// The three roles bound on `ip`, the ports as `cfg`'s or, with none,
+    /// new ones and the cfg to match.
+    fn three(
+        ip: &str,
+        cfg: Option<&HoneypotConfig>,
+    ) -> (
+        std::net::TcpListener,
+        std::net::TcpListener,
+        std::net::UdpSocket,
+        HoneypotConfig,
+    ) {
+        let (tp, dp) = cfg.map_or((0, 0), |c| (c.tcp_port, c.dns_port));
+        let t = std::net::TcpListener::bind((ip, tp)).unwrap();
+        let u = std::net::UdpSocket::bind((ip, dp)).unwrap();
+        let dp = u.local_addr().unwrap().port();
+        let d = std::net::TcpListener::bind((ip, dp)).unwrap();
+        let c = HoneypotConfig {
+            tcp_port: t.local_addr().unwrap().port(),
+            dns_port: dp,
+            ..HoneypotConfig::default()
+        };
+        (t, d, u, c)
+    }
+
+    const HOST: &str = "aegis-honeypot.socket";
+
+    #[test]
+    fn the_box_listeners_are_served_like_the_first_set() {
+        use std::os::fd::AsRawFd;
+        let (t1, d1, u1, c) = three("127.0.0.1", None);
+        let (t2, d2, u2, _) = three("127.0.0.2", Some(&c));
+        let (t1, d1, u1) = (t1.as_raw_fd(), d1.as_raw_fd(), u1.as_raw_fd());
+        let (t2, d2, u2) = (t2.as_raw_fd(), d2.as_raw_fd(), u2.as_raw_fd());
+        let host = (t1, Some(d1), Some(u1));
+        let boxed = (t2, Some(d2), Some(u2));
+        let names = format!("{HOST}:{HOST}:{HOST}:box:box:box");
+        assert_eq!(
+            sets(&[t1, d1, u1, t2, d2, u2], Some(&names), &c).unwrap(),
+            (host, Some(boxed))
+        );
+        // In any order systemd passes them.
+        let names = format!("box:{HOST}:box:{HOST}:box:{HOST}");
+        assert_eq!(
+            sets(&[u2, u1, t2, d1, d2, t1], Some(&names), &c).unwrap(),
+            (host, Some(boxed))
+        );
+        // A box set is held to the same rules, and says it's the box's.
+        let names = format!("{HOST}:{HOST}:{HOST}:box:box");
+        let e = format!(
+            "{:#}",
+            sets(&[t1, d1, u1, d2, u2], Some(&names), &c).unwrap_err()
+        );
+        assert!(
+            e.starts_with("aegis-honeypot-box.socket: systemd passed no listener"),
+            "{e}"
+        );
+        let names = format!("{HOST}:box:box");
+        let e = format!("{:#}", sets(&[t1, t2, t2], Some(&names), &c).unwrap_err());
+        assert!(e.contains("two tcp sockets"), "{e}");
+    }
+
+    #[test]
+    fn without_box_listeners_nothing_changes() {
+        use std::os::fd::AsRawFd;
+        let (t, d, u, c) = three("127.0.0.1", None);
+        let (t, d, u) = (t.as_raw_fd(), d.as_raw_fd(), u.as_raw_fd());
+        let names = format!("{HOST}:{HOST}:{HOST}");
+        for n in [Some(names.as_str()), None, Some("box"), Some("")] {
+            assert_eq!(
+                sets(&[t, d, u], n, &c).unwrap(),
+                ((t, Some(d), Some(u)), None),
+                "{n:?}"
+            );
+            assert_eq!(
+                sets(&[t, d, u], n, &c).unwrap().0,
+                roles(&[t, d, u], &c).unwrap()
+            );
+        }
+        // The same refusals, word for word.
+        for fds in [&[u][..], &[t, u, u], &[t, t]] {
+            let n = vec![HOST; fds.len()].join(":");
+            let want = format!("{:#}", roles(fds, &c).unwrap_err());
+            assert_eq!(format!("{:#}", sets(fds, Some(&n), &c).unwrap_err()), want);
+            assert_eq!(format!("{:#}", sets(fds, None, &c).unwrap_err()), want);
+        }
     }
 }

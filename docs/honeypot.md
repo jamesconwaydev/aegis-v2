@@ -362,10 +362,107 @@ Nothing on the host trusts this CA, and nothing should: a CA that can
 sign for any name, trusted host-wide, would let the honeypot's key
 vouch for every site your real services talk to. So an observed tree
 that checks certificates fails its handshake. That costs you the
-requests inside, not the SNI or the JA4.
+requests inside, not the SNI or the JA4. A box is different: it gets
+its own copy of the bundle, and that one does trust the CA (see
+[the CA inside a box](#the-ca-inside-a-box)).
 
 To make a new CA, move `ca.key` aside and restart the service. The
 honeypot makes a new key, `ca.pem` and `ca.name` to match.
+
+## In a box
+
+From v0.4.0, with `filesystem = "overlay"`, a quarantined tree is
+copied into a box and its copy runs there (see
+[incidents](incidents.md#the-box)). It isn't observed on the host. In
+honeypot mode its network goes to the same honeypot, by a route of its
+own that never touches the host's network.
+
+### Turning it on
+
+Two more units, both off until you enable them:
+
+```sh
+systemctl enable --now aegis-honeypot-netns.service aegis-honeypot-box.socket
+systemctl restart aegis-honeypot.service
+```
+
+`aegis-honeypot-netns.service` makes a network namespace, `aegis-hp`,
+with a loopback and nothing else. `aegis-honeypot-box.socket` listens
+on the honeypot's two ports inside it and starts the same
+`aegis-honeypot.service`, which serves those sockets exactly as it
+serves the host's. The honeypot takes its sockets when it starts,
+hence the restart. `aegis-honeypot.socket` and the service unit
+itself are unchanged.
+
+Without `aegis-hp`, a migration in honeypot mode fails when the helper
+builds the box, with an error naming `aegis-honeypot-netns.service`,
+and the tree stays frozen and cut off, as a drop-mode quarantine is.
+
+If you've moved the ports, give `aegis-honeypot-box.socket` the same
+drop-in you gave `aegis-honeypot.socket`. The honeypot refuses to
+start on a box socket whose port isn't in `[honeypot]` either.
+
+### How a box reaches it
+
+For each box, the helper makes a veth pair. One end is `eth0` in the
+box, with the address `10.77.x.y` and a default route through
+`169.254.77.1`. The other end sits in `aegis-hp` as `aeb` and the last
+12 characters of the incident id. A table of the box's own there,
+`aegis_aeb…` (one `ip`, one `ip6`), sends every TCP connection from
+that interface, to any address and port, to `tcp_port`, and UDP to
+port 53 to `dns_port`, with the source rewritten to the incident's
+address in `127.77.0.0/16`. Everything else that arrives on it is
+dropped: other UDP, ICMP (a ping to the gateway included) and IPv6.
+Nothing is forwarded, and `aegis-hp` has no route out, so with every
+rule gone a box reaches nothing at all. `systemctl reload nftables`
+doesn't touch another namespace's rules.
+
+The honeypot answers as it does for an observed tree, and sessions
+file by address in the same way. The box opens its address at
+`box_open` with a `honeypot_open`, and gives it up at expiry, kill or
+the other ends a box has, with a `honeypot_close`; the grace before an
+address is reused is the same too. `[box] max_incidents` caps boxes,
+not `[honeypot] max_incidents`, and a box and an observed tree never
+share an address.
+
+To see what each box sent and what was dropped:
+
+```sh
+ip netns exec aegis-hp nft list ruleset
+```
+
+### The CA inside a box
+
+Before the copy is restored, the helper appends the honeypot's
+`ca.pem` to the box's
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, and adds it to
+`directory-hash/` beside it under OpenSSL's hash name. Both writes go
+through the box's overlay, so your host's bundle never changes. The
+paths go in `box/seeded.json`, so you can tell the CA apart from what
+the tree wrote. A tree in the box that checks certificates against the
+system bundle then completes its handshake, and you get the requests
+inside.
+
+The helper reads `ca.pem` as hostile, since the honeypot writes it. It
+takes at most 16 KiB holding exactly one certificate and nothing else.
+Anything else, or no file at all (the honeypot makes its CA on its
+first start), and the box is built without the CA; so is one whose
+bundle can't be written, such as an `/etc/pki` on a read-only mount.
+The helper says why in its own log, `journalctl -u aegis-box@<id>`.
+`seeded.json` still lists the paths it meant to write.
+
+### What a box adds to the limits
+
+- **Nothing watches the honeypot's sockets in `aegis-hp`.** If the
+  honeypot is down, a box talks to nothing. It stays contained, but
+  you don't see what it tried. An observed tree on the host falls back
+  to drop quarantine instead.
+- **Clients with their own CA list** (certifi, Java's cacerts, a
+  pinned certificate) still fail HTTPS.
+- **Loopback is the box's own.** A tree that talks to `127.0.0.1`
+  reaches the box's loopback, not the honeypot. If your
+  `/etc/resolv.conf` names a resolver on loopback, the box gets no DNS
+  answers.
 
 ## Limits
 
@@ -375,7 +472,8 @@ kernel-level ones included.
 
 - **Writes are refused.** A tool that writes a file before it calls out
   fails before you see the call.
-- **HTTPS clients that verify certificates** see a handshake failure.
+- **HTTPS clients that verify certificates** see a handshake failure,
+  outside a box.
 - **IPv6 is dropped, not answered,** and so is UDP to any port but 53,
   and ICMP.
 - **Sockets the tree opened before the hold** stay refused, not

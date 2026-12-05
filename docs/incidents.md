@@ -199,7 +199,7 @@ to another rule.
 | `nft_accept`     | an nftables rule letting the scope reach its address |
 | `nft_dnat`       | an nftables rule redirecting it to the honeypot      |
 | `nft_redirect`   | putting those rules back failed                      |
-| `honeypot_open`  | the hold opened; `detail` is the incident address    |
+| `honeypot_open`  | the hold, or a box, opened; `detail` is the address  |
 | `observe`        | a failed attempt to observe, frozen instead          |
 | `close`          | the holds opened to the scope closed again           |
 | `honeypot_close` | the observation ended; `detail` says why             |
@@ -252,8 +252,9 @@ tree ends up back there.
 A migration that worked reads `hold`, `box`, `scope`, `freeze`,
 `nft_drop`, `dumping` twice (`detail` "on, for criu" and its pid,
 then "off"), `box_build`, `box_dump`, `box_restore`, `box_verify`,
-`box_arm`, `nft_remove`, `unhold`, `box_cutover` and `box_open`. STATE
-says `boxed`. The box's first process joins `process_tree` as
+`box_arm`, `nft_remove`, `unhold`, `box_cutover` and `box_open`, and
+in honeypot mode a `honeypot_open` with the box's address. STATE says
+`boxed`. The box's first process joins `process_tree` as
 `aegis-box`, with `verification` `box init`, so whatever starts in the
 box belongs to the incident. `box_arm` also puts the `[throttle]` CPU
 quota on the box. The dump under `box/criu/` holds the tree's whole

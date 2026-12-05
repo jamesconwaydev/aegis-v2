@@ -17,12 +17,14 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use aegis_proto::boxed::{read_job, BoxResult, Job, JobOp, Stage};
+use aegis_proto::boxed::{read_job, BoxResult, Job, JobOp, Seeded, Stage};
 
 use crate::check::Tree;
 use crate::mounts::{self, Mount, Planned};
 use crate::BOX_TMPFS_MB;
-use crate::{criu, ends, image, run_prog, scope, teardown, verify, ExternalEnd, Refusal};
+use crate::{
+    criu, ends, image, net, run_prog, scope, seed, teardown, verify, ExternalEnd, Refusal,
+};
 
 /// Overlay mount flags: `nodev` only. Not `nosuid`: setuid programs in
 /// the box behave as they did on the host.
@@ -107,6 +109,8 @@ pub trait Host {
     fn criu_ok(&mut self) -> Result<(), String>;
     fn host_mounts(&mut self) -> Result<Vec<Mount>, String>;
     fn create_image(&mut self, dir: &Path, mb: u32) -> Result<(), String>;
+    /// Starts the box init, which builds the box and, given `ca`, seeds
+    /// the CA into it.
     fn start_box(
         &mut self,
         dir: &Path,
@@ -114,7 +118,13 @@ pub trait Host {
         job: &Job,
         tree: &Tree,
         plan: &[(Mount, Planned)],
+        ca: Option<&(seed::Ca, Seeded)>,
     ) -> Result<Started, String>;
+    /// Honeypot mode: the honeypot's CA and where it goes in the box; or
+    /// None, said why, if it can't be had.
+    fn ca(&mut self) -> Option<(seed::Ca, Seeded)>;
+    /// Honeypot mode: the box's link to the honeypot in `aegis-hp`.
+    fn network(&mut self, id: &str, job: &Job, s: &Started) -> Result<(), String>;
     /// The sha256 of process `tgid`'s executable, in hex.
     fn exe_sha256(&mut self, tgid: u32) -> Result<String, String>;
     /// Dumps the frozen tree into `box/criu/`; on any outcome its scope is
@@ -298,6 +308,7 @@ fn check(dir: &Path, id: &str, job: &Job, host: &mut dyn Host) -> Result<Checked
     if let Some(what) = host.leftover(dir, id) {
         return Err(format!("{what} is left from an earlier attempt"));
     }
+    net::honeypot(job)?;
     let tree = host.qualify(job).map_err(|r| r.to_string())?;
     // Its stand-in would be the file opened in the box, which has no such
     // mount; only a sandboxed unit's tree has one, and those aren't boxed.
@@ -456,7 +467,18 @@ fn build(
         "mounts.json",
         serde_json::to_vec(&mounts::record(plan, host_mounts)),
     )?;
-    host.start_box(dir, id, job, tree, plan)
+    let hp = matches!(net::honeypot(job), Ok(Some(_)));
+    let ca = if hp { host.ca() } else { None };
+    if hp {
+        // Before anything is written: what diff hides and merge skips.
+        let s = ca.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+        write_json(dir, "seeded.json", serde_json::to_vec(&s))?;
+    }
+    let s = host.start_box(dir, id, job, tree, plan, ca.as_ref())?;
+    if hp {
+        host.network(id, job, &s)?;
+    }
+    Ok(s)
 }
 
 /// After a failure: the teardown, and the image and records too, since
@@ -517,7 +539,7 @@ pub(crate) fn leftover_in(dir: &Path, id: &str, sys: &Path, mountinfo: &str) -> 
     if teardown::scope_cgroup(sys, id).exists() {
         return Some(scope::name(id));
     }
-    let v = teardown::veth(id);
+    let v = net::veth_name(id);
     if sys.join("class/net").join(&v).exists() {
         return Some(format!("veth {v}"));
     }
@@ -550,7 +572,8 @@ struct BoxCtl {
 impl Host for System {
     fn leftover(&mut self, dir: &Path, id: &str) -> Option<String> {
         match std::fs::read_to_string("/proc/self/mountinfo") {
-            Ok(info) => leftover_in(dir, id, Path::new("/sys"), &info),
+            Ok(info) => leftover_in(dir, id, Path::new("/sys"), &info)
+                .or_else(|| net::leftover(Path::new(net::NETNS_PATH), id)),
             Err(e) => Some(format!("an unreadable mount table ({e})")),
         }
     }
@@ -590,11 +613,27 @@ impl Host for System {
         job: &Job,
         tree: &Tree,
         plan: &[(Mount, Planned)],
+        ca: Option<&(seed::Ca, Seeded)>,
     ) -> Result<Started, String> {
-        let (s, ctl) = start_box(dir, id, job, tree, plan)?;
+        let (s, ctl) = start_box(dir, id, job, tree, plan, ca)?;
         self.criu_id = Some(ctl.criu_id);
         self.ctl = Some(ctl);
         Ok(s)
+    }
+
+    fn ca(&mut self) -> Option<(seed::Ca, Seeded)> {
+        // The tree's mount namespace is the host's: the box's view of
+        // /etc is this one, overlaid.
+        let r = seed::read(Path::new(seed::CA_PEM)).and_then(|ca| {
+            let s = seed::plan(&open_dir(Path::new("/"))?, &ca);
+            Ok((ca, s))
+        });
+        r.map_err(|e| eprintln!("aegis-box: the honeypot's CA isn't trusted in the box: {e}"))
+            .ok()
+    }
+
+    fn network(&mut self, id: &str, job: &Job, s: &Started) -> Result<(), String> {
+        net::setup(Path::new(net::NETNS_PATH), id, s.init_pid, job)
     }
 
     fn exe_sha256(&mut self, tgid: u32) -> Result<String, String> {
@@ -1598,6 +1637,7 @@ fn start_box(
     job: &Job,
     tree: &Tree,
     plan: &[(Mount, Planned)],
+    ca: Option<&(seed::Ca, Seeded)>,
 ) -> Result<(Started, BoxCtl), String> {
     let img = open_tree(libc::AT_FDCWD, &cpath(&dir.join("upper"))?, false)?;
     let ns = File::open(format!("/proc/{}/ns/mnt", tree.root.tgid))
@@ -1637,7 +1677,17 @@ fn start_box(
     }
     if a == 0 {
         drop((go_w, st_r, rgo_w, rlog_r, rst_r));
-        let e = first_child(go_r, ns, &img, &exe, &dev, plan, &tree.external, restore);
+        let e = first_child(
+            go_r,
+            ns,
+            &img,
+            &exe,
+            &dev,
+            plan,
+            ca,
+            &tree.external,
+            restore,
+        );
         let _ = (&st_w).write_all(e.as_bytes());
         // SAFETY: ends the child without running the parent's destructors.
         unsafe { libc::_exit(1) }
@@ -1742,6 +1792,7 @@ fn first_child(
     exe: &File,
     dev: &[HostNode],
     plan: &[(Mount, Planned)],
+    ca: Option<&(seed::Ca, Seeded)>,
     ends: &[ExternalEnd],
     restore: Restore,
 ) -> String {
@@ -1768,7 +1819,7 @@ fn first_child(
     // SAFETY: still a single thread.
     match unsafe { libc::fork() } {
         -1 => errno("fork the box init"),
-        0 => box_init(img, exe, dev, plan, ends, restore),
+        0 => box_init(img, exe, dev, plan, ca, ends, restore),
         // SAFETY: ends the first child; the box init is reparented.
         _ => unsafe { libc::_exit(0) },
     }
@@ -1783,10 +1834,11 @@ fn box_init(
     exe: &File,
     dev: &[HostNode],
     plan: &[(Mount, Planned)],
+    ca: Option<&(seed::Ca, Seeded)>,
     ends: &[ExternalEnd],
     restore: Restore,
 ) -> String {
-    if let Err(e) = make_root(img, dev, plan).and_then(|()| lo_up()) {
+    if let Err(e) = make_root(img, dev, plan, ca).and_then(|()| lo_up()) {
         return e;
     }
     let mut tree_ends = Vec::new();
@@ -1906,7 +1958,7 @@ fn restore_child(r: Restore, ends: Vec<(OwnedFd, ExternalEnd)>) -> ! {
     unsafe { libc::_exit(0) }
 }
 
-fn open_dir(p: &Path) -> Result<OwnedFd, String> {
+pub(crate) fn open_dir(p: &Path) -> Result<OwnedFd, String> {
     let c = cpath(p)?;
     // SAFETY: a NUL-terminated path; the result is ours or -1.
     let fd = unsafe {
@@ -1923,8 +1975,14 @@ fn open_dir(p: &Path) -> Result<OwnedFd, String> {
 }
 
 /// The box's mount tree, from the plan, in this (private) copy of the
-/// tree's mount namespace; then `pivot_root` into it.
-fn make_root(img: &OwnedFd, dev: &[HostNode], plan: &[(Mount, Planned)]) -> Result<(), String> {
+/// tree's mount namespace; the CA seeded into it through its overlays;
+/// then `pivot_root` into it.
+fn make_root(
+    img: &OwnedFd,
+    dev: &[HostNode],
+    plan: &[(Mount, Planned)],
+    ca: Option<&(seed::Ca, Seeded)>,
+) -> Result<(), String> {
     // SAFETY: sets this process's umask.
     unsafe { libc::umask(0) };
     sys_mount(
@@ -2001,6 +2059,12 @@ fn make_root(img: &OwnedFd, dev: &[HostNode], plan: &[(Mount, Planned)]) -> Resu
     }
     drop(src);
     let root = root.ok_or("the tree has no root mount")?;
+    if let Some((ca, s)) = ca {
+        // A box without the CA is still a box: said, and built on.
+        if let Err(e) = seed::write(&root, ca, s) {
+            eprintln!("aegis-box: seeding the honeypot's CA: {e}");
+        }
+    }
     // So a socket bound to a host address restores; before /proc/sys is
     // made read-only. The box's own network namespace's, as this is.
     let nlb = "proc/sys/net/ipv4/ip_nonlocal_bind";
@@ -2304,6 +2368,10 @@ mod tests {
         external: Vec<ExternalEnd>,
         broken: bool,
         criu_stops: u32,
+        /// What honeypot mode asked of it: "ca", "seed <paths>", "net".
+        hp: Vec<String>,
+        /// Where `network` looks for aegis-hp; None: it's there.
+        netns: Option<PathBuf>,
     }
 
     const SHA: &str = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
@@ -2343,7 +2411,11 @@ mod tests {
             _: &Job,
             _: &Tree,
             _: &[(Mount, Planned)],
+            ca: Option<&(seed::Ca, Seeded)>,
         ) -> Result<Started, String> {
+            if let Some((_, s)) = ca {
+                self.hp.push(format!("seed {}", s.paths.join(" ")));
+            }
             if self.fail_at == Some(1) {
                 return Err("move_mount: failed".into());
             }
@@ -2353,6 +2425,22 @@ mod tests {
                 init_start_time_ns: 12,
                 cgroup_id: 8812,
             })
+        }
+        fn ca(&mut self) -> Option<(seed::Ca, Seeded)> {
+            self.hp.push("ca".into());
+            let pem = std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ca/one.pem"),
+            )
+            .unwrap();
+            let paths = vec![seed::BUNDLE.to_string()];
+            Some((seed::parse(&pem).unwrap(), Seeded { paths }))
+        }
+        fn network(&mut self, id: &str, job: &Job, s: &Started) -> Result<(), String> {
+            self.hp.push("net".into());
+            match &self.netns {
+                Some(p) => net::setup(p, id, s.init_pid, job),
+                None => Ok(()),
+            }
         }
         fn exe_sha256(&mut self, _: u32) -> Result<String, String> {
             Ok(SHA.into())
@@ -2471,7 +2559,7 @@ mod tests {
         std::fs::create_dir_all(crate::teardown::scope_cgroup(&sys, ID)).unwrap();
         assert!(leftover_in(&b, ID, &sys, "").is_some());
         std::fs::remove_dir_all(sys.join("fs")).unwrap();
-        std::fs::create_dir_all(sys.join("class/net").join(crate::teardown::veth(ID))).unwrap();
+        std::fs::create_dir_all(sys.join("class/net").join(crate::net::veth_name(ID))).unwrap();
         assert!(leftover_in(&b, ID, &sys, "").is_some());
         std::fs::remove_dir_all(sys.join("class")).unwrap();
         std::fs::create_dir_all(sys.join("block/loop2/loop")).unwrap();
@@ -3054,5 +3142,83 @@ mod tests {
             DEV_SET,
             ["null", "zero", "full", "random", "urandom", "tty", "ptmx"]
         );
+    }
+
+    fn hp_job(id: &str) -> Job {
+        Job {
+            network: "honeypot".into(),
+            addr: Some(std::net::Ipv4Addr::new(127, 77, 0, 5)),
+            tcp_port: 2580,
+            dns_port: 2553,
+            ..job(id, JobOp::Migrate)
+        }
+    }
+
+    #[test]
+    fn drop_mode_seeds_nothing_and_makes_no_veth() {
+        let d = incidents("drop-mode", ID, &job(ID, JobOp::Migrate));
+        let mut h = Fake::default();
+        assert_eq!(run_job(&d, ID, &mut h), 0);
+        let b = d.join(ID).join("box");
+        assert!(result(&b).ok);
+        assert!(h.hp.is_empty(), "{:?}", h.hp);
+        assert!(!b.join("seeded.json").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn honeypot_mode_records_the_seeded_paths_then_seeds_and_links_the_box() {
+        let d = incidents("hp-mode", ID, &hp_job(ID));
+        let mut h = Fake::default();
+        assert_eq!(run_job(&d, ID, &mut h), 0);
+        let b = d.join(ID).join("box");
+        assert!(result(&b).ok);
+        assert_eq!(h.hp, ["ca", &format!("seed {}", seed::BUNDLE), "net"]);
+        let f = File::open(&b).unwrap();
+        let s: Seeded = aegis_proto::boxed::read_capped(f.as_fd(), "seeded.json").unwrap();
+        assert_eq!(s.paths, [seed::BUNDLE]);
+        // Honeypot mode without its address is refused before anything.
+        let j = Job {
+            addr: None,
+            ..hp_job(ID)
+        };
+        let d2 = incidents("hp-noaddr", ID, &j);
+        let mut h = Fake::default();
+        run_job(&d2, ID, &mut h);
+        let r = result(&d2.join(ID).join("box"));
+        assert_eq!(r.stage, Some(Stage::Check));
+        assert!(!h.created && h.hp.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
+    }
+
+    #[test]
+    fn a_missing_aegis_hp_namespace_fails_the_build_stage() {
+        let d = incidents("no-hp", ID, &hp_job(ID));
+        let sys = d.join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        let mut h = Fake {
+            netns: Some(d.join("run/netns/aegis-hp")),
+            sys,
+            ..Fake::default()
+        };
+        assert_eq!(run_job(&d, ID, &mut h), 0);
+        let b = d.join(ID).join("box");
+        let r = result(&b);
+        assert!(!r.ok);
+        assert_eq!(r.stage, Some(Stage::Build));
+        let e = r.error.unwrap();
+        assert!(
+            e.contains("aegis-hp") && e.contains("aegis-honeypot-netns.service"),
+            "{e}"
+        );
+        // Nothing dumped, the build taken down: the tree stays at the floor.
+        assert!(r.resumable);
+        assert_eq!((h.teardowns, h.refreezes), (1, 0));
+        assert_eq!(
+            names(&b),
+            BTreeSet::from(["job.json".to_string(), "result.json".to_string()])
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Off until you turn it on, with aegis-honeypot-box.socket:
+#   systemctl enable --now aegis-honeypot-netns.service aegis-honeypot-box.socket
+#
+# The network namespace boxes reach the honeypot through, with
+# filesystem = "overlay" and network = "honeypot". It has a loopback and
+# nothing else: each box adds a veth of its own and an nft table that
+# sends its traffic to the honeypot and drops the rest. Nothing in it
+# leads anywhere, so with every rule gone a box reaches nothing.
+[Unit]
+Description=Aegis v2 network namespace for boxes to reach the honeypot
+Documentation=https://github.com/jamesconwaydev/aegis-v2
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip netns add aegis-hp
+ExecStart=/usr/sbin/ip -n aegis-hp link set lo up
+ExecStop=/usr/sbin/ip netns delete aegis-hp
+
+[Install]
+WantedBy=multi-user.target

@@ -141,6 +141,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "box_ca"
+path = "fuzz_targets/box_ca.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "box_mountinfo"
 path = "fuzz_targets/box_mountinfo.rs"
 test = false
