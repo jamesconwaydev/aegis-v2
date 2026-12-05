@@ -1019,6 +1019,7 @@ impl Enforcer {
             let cgs = crate::pipeline::BoxCgroups {
                 helper: read(helper_cgroup(id)),
                 b: read(cgroup_dir(&b_unit(id))),
+                dumping: true,
             };
             if let Some(v) = self.migrations_mut().get_mut(id) {
                 *v = cgs;
@@ -1027,6 +1028,9 @@ impl Enforcer {
                 Ok(()) => return Ok(pid),
                 Err(e) => {
                     self.dumpers_mut().remove(&pid);
+                    if let Some(v) = self.migrations_mut().get_mut(id) {
+                        v.dumping = false;
+                    }
                     errs.push(format!("{DUMP_ARMED}: {e}"));
                 }
             }
@@ -3977,7 +3981,8 @@ pub(crate) mod tests {
             f.e.migrations.lock().unwrap()[&f.id],
             crate::pipeline::BoxCgroups {
                 helper: Some(7),
-                b: Some(99)
+                b: Some(99),
+                dumping: true,
             }
         );
         // The world asserts it is gone by the SIGCONT.
@@ -4010,7 +4015,8 @@ pub(crate) mod tests {
             f.e.migrations.lock().unwrap()[&f.id],
             crate::pipeline::BoxCgroups {
                 helper: None,
-                b: Some(99)
+                b: Some(99),
+                dumping: true,
             }
         );
         assert!(f.e.migrating[&f.id].criu.is_some());

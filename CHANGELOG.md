@@ -131,6 +131,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- While criu dumped a tree into its box, the memfd its parasite makes
+  inside each process was scored as the tree's own, raising the
+  incident's score by up to 20 for each member. aegisd now leaves a
+  member's `memfd_create` unscored while that incident's dump is armed,
+  and only then; everything else the tree does still scores.
 - `aegisctl incidents timeline` printed "pid null" for the line where a
   box's first process joins the incident. It now names it, as
   `aegis-box (<pid>) joined`.

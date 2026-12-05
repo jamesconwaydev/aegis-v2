@@ -185,6 +185,8 @@ pub type Joined = Arc<std::sync::Mutex<Vec<(u64, String)>>>;
 pub struct BoxCgroups {
     pub helper: Option<u64>,
     pub b: Option<u64>,
+    /// The tree's dump is armed: criu's parasite runs in its members.
+    pub dumping: bool,
 }
 
 /// The criu the box helper runs.
@@ -875,6 +877,28 @@ impl Pipeline {
             })
     }
 
+    /// Whether `sig` is criu's parasite in a member of an incident whose
+    /// dump is armed: it makes a memfd inside each task it dumps. Only
+    /// memfd_create, and only while that dump is armed; the tree itself
+    /// is frozen and ptrace-stopped meanwhile.
+    fn parasite(&self, subject: &ProcInfo, ancestors: &[ProcInfo], sig: &Signal) -> bool {
+        if *sig != Signal::MemfdCreate {
+            return false;
+        }
+        let Some(g) = self
+            .groups
+            .get(&subject.key)
+            .or_else(|| ancestors.iter().find_map(|p| self.groups.get(&p.key)))
+        else {
+            return false;
+        };
+        self.migrations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(g)
+            .is_some_and(|m| m.dumping)
+    }
+
     fn score(
         &mut self,
         subject: &ProcInfo,
@@ -891,8 +915,9 @@ impl Pipeline {
             return;
         }
         // The same for the helper's other criu: the restore ptraces the
-        // copies it makes and makes memfds for them too.
-        if self.box_criu(subject, ancestors.first()) {
+        // copies it makes and makes memfds for them too. And for the
+        // parasite the dump's criu runs inside each member of the tree.
+        if self.box_criu(subject, ancestors.first()) || self.parasite(subject, ancestors, &sig) {
             self.criu_unscored += 1;
             if self.debug {
                 eprintln!(
@@ -1579,6 +1604,7 @@ mod tests {
             BoxCgroups {
                 helper: Some(HELPER),
                 b: Some(BOX),
+                dumping: false,
             },
         );
         (p, d)
@@ -1695,6 +1721,43 @@ mod tests {
         p.helper_cgroup = |_| None;
         criu_restore(&mut p, 71, CRIU, HELPER, rpm("criu"));
         assert_eq!(score_of(&p, 71), 65.0);
+    }
+
+    #[test]
+    fn criu_s_parasite_in_a_tree_being_dumped_is_not_scored() {
+        for armed in [false, true] {
+            let (mut p, _d) = pipeline(&format!("box-parasite-{armed}"));
+            p.handle(&exec(60, "/tmp/x", 0));
+            p.handle(&ev(EventKind::MemfdCreate, 60));
+            p.handle(&exec(60, "/memfd:x (deleted)", EXEC_MEMFD | EXEC_FROM_TMP));
+            p.handle(&fork(60, 61));
+            p.handle(&exec(80, "/tmp/y", 0));
+            let g = p.groups[&key(60)].clone();
+            let cgs = BoxCgroups {
+                dumping: armed,
+                ..BoxCgroups::default()
+            };
+            p.migrations.lock().unwrap().insert(g, cgs);
+            let before = (score_of(&p, 60), score_of(&p, 61));
+            // Each member's memfd: the parasite's only while the dump is
+            // armed, the tree's own before.
+            p.handle(&ev(EventKind::MemfdCreate, 60));
+            p.handle(&ev(EventKind::MemfdCreate, 61));
+            let n = if armed { 2 } else { 0 };
+            assert_eq!(p.criu_unscored, n, "armed {armed}");
+            if armed {
+                assert_eq!((score_of(&p, 60), score_of(&p, 61)), before);
+            }
+            // A stranger's memfd and a member's other signals score as ever.
+            p.handle(&ev(EventKind::MemfdCreate, 80));
+            p.handle(&ptrace_pid1(61));
+            assert_eq!(p.criu_unscored, n);
+            assert!(score_of(&p, 80) > 0.0);
+            // Once the dump is off, a member's memfd is the tree's again.
+            p.migrations.lock().unwrap().clear();
+            p.handle(&ev(EventKind::MemfdCreate, 61));
+            assert_eq!(p.criu_unscored, n);
+        }
     }
 
     #[test]
