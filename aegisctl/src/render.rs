@@ -413,6 +413,21 @@ pub fn timeline(lines: &[Value], incident: Option<&Value>) -> String {
                     "-".into(),
                 ];
             }
+            // A process added to the incident: the box init, named by
+            // its pid on the host.
+            if let Some(m) = l.get("member").filter(|m| m.is_object()) {
+                let who = match name(&m["tgid"]) {
+                    Some(c) => format!("{c} ({})", m["tgid"]),
+                    None => format!("pid {}", m["tgid"]),
+                };
+                return vec![
+                    s(l, "ts").to_string(),
+                    who,
+                    "joined".into(),
+                    "-".into(),
+                    "-".into(),
+                ];
+            }
             if let Some(acts) = l["actions"].as_array() {
                 let done: Vec<String> = acts
                     .iter()
@@ -1047,6 +1062,18 @@ mod tests {
         let mut v = incident_json();
         v["honeypot"] = json!("from a daemon that means something else by it");
         assert_eq!(incident(&v, Some("boot-a")), o);
+    }
+
+    #[test]
+    fn timeline_names_a_member_that_joined() {
+        let line = json!({"ts":"t1","member":{"tgid":5001,"start_time_ns":12}});
+        let inc = json!({"process_tree":[{"tgid":5001,"comm":"aegis-box"}]});
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let t = timeline(std::slice::from_ref(&line), Some(&inc));
+        assert!(!t.contains("null"), "{t}");
+        assert_eq!(words(&t), "t1 aegis-box (5001) joined - -");
+        let t = timeline(&[line], None);
+        assert_eq!(words(&t), "t1 pid 5001 joined - -");
     }
 
     #[test]

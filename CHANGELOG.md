@@ -131,6 +131,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `aegisctl incidents timeline` printed "pid null" for the line where a
+  box's first process joins the incident. It now names it, as
+  `aegis-box (<pid>) joined`.
 - A tree run from an interactive shell without `setsid` was dumped
   whole, then failed criu's restore with "No task found with sid": its
   controlling terminal belongs to the shell's session, and criu restores
