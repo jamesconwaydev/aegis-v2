@@ -50,7 +50,7 @@ And for the box helper:
 
 | Type                    | Labels                                         |
 | ----------------------- | ---------------------------------------------- |
-| `aegis_box_t`           | the helper while it runs, and criu under it    |
+| `aegis_box_t`           | the helper, criu under it, and each box's init |
 | `aegis_box_exec_t`      | `/usr/libexec/aegis-v2/aegis-box`              |
 | `aegis_box_unit_file_t` | `/usr/lib/systemd/system/aegis-box@.service`   |
 
@@ -88,9 +88,13 @@ labels `/usr/bin/aegisd`.
 - **Start, stop and ask about the box helper,** with
   `filesystem = "overlay"`: `start`, `stop` and `status` on
   `aegis_box_unit_file_t`, and `getattr` on that file, which is how the
-  config check sees the unit is installed. That's all aegisd has of the
-  helper. It can't enter `aegis_box_t`, run criu, or read what a box
-  wrote.
+  config check sees the unit is installed. The `sigkill` above reaches
+  the helper, criu and each box's init too, since it covers every
+  domain. aegisd can't enter `aegis_box_t` or run criu. It writes each
+  box's `box/job.json`, reads the helper's `box/result.json` and
+  `criu.pid`, and deletes the criu images after a cutover. The box's
+  image, `box/upper.img`, sits in its own state directory, so the
+  policy would let it read that too; it never opens it.
 - **Honeypot mode:** read `/proc/net/tcp` and `/proc/net/udp` to see
   whether the honeypot listens, write its settings into
   `/run/aegis-honeypot`, and read, list and delete in its spool. It
@@ -139,7 +143,9 @@ policy with v0.3.0's and fails the build on any rule outside this list.
 
 `aegis-box`, run as `aegis-box@<incident>.service`, moves a quarantined
 tree into a box with criu. It runs in `aegis_box_t`, and that domain is
-unconfined.
+unconfined. So does each box's init, the box's PID 1, which the helper
+forks: it stays in `aegis_box_t`, unconfined, for as long as the box
+lives. The restored processes under it go back to their own contexts.
 
 That's deliberate. criu has to ptrace a tree in any domain, open its
 files read-write, mount, and recreate a root process's credentials,
@@ -151,16 +157,30 @@ for the same reason in a different place: anything set there crosses
 
 So the confinement is in who can start it:
 
-- **Only systemd enters it.** The one transition into `aegis_box_t` is
-  from `init_t`, on `aegis_box_exec_t`. A confined process that runs the
-  binary itself doesn't get the domain.
-- **Only aegisd and root ask for it.** The unit file has its own type,
-  and this module lets `aegisd_t` start it, nothing else. The base
-  policy already lets a few domains start any unit: unconfined ones, so
-  root at a shell can run `systemctl start aegis-box@<id>.service` as
-  with any unit; `logrotate_t`; and the login domains `staff_t` and
-  `user_t`, whose requests systemd still sends to polkit, which wants
-  root. A process in any other confined domain is refused.
+- **systemd enters it.** This module adds one transition into
+  `aegis_box_t`, from `init_t`, on `aegis_box_exec_t`. The base policy
+  also lets `unconfined_t`, root's shell, enter any domain, and the
+  helper's own domain may transition to itself. A confined process that
+  runs the binary doesn't get the domain. The RPM build fails if any
+  other domain may enter it.
+- **aegisd and root ask for it.** The unit file has its own type, and
+  this module lets `aegisd_t` start it, nothing else. The base policy
+  already lets some domains start any unit; on Rocky 10, `sesearch`
+  lists `init_t`, the unconfined domains (root at a shell can run
+  `systemctl start aegis-box@<id>.service` as with any unit),
+  `logrotate_t`, `pegasus_openlmi_admin_t`, the D-Bus domains, and the
+  login domains `staff_t` and `user_t`, whose requests systemd still
+  sends to polkit, which wants root. Confined domains outside that list
+  shouldn't be able to. <!-- host proof: replace with the list the
+  Task 13 host proof reports -->
+- **An override changes the label.** A full copy of the unit at
+  `/etc/systemd/system/aegis-box@.service` is labelled
+  `systemd_unit_file_t`, so any domain allowed to start ordinary units
+  can start it. Use a drop-in directory instead if you must change it.
+- **It only does what its job file says,** and checks that first: the
+  incident id comes from its instance name, and every process it's told
+  to dump must still be the same process, in that incident's scope,
+  frozen.
 - **It only does what its job file says,** and checks that first: the
   incident id comes from its instance name, and every process it's told
   to dump must still be the same process, in that incident's scope,

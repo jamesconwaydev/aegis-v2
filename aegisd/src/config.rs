@@ -566,7 +566,7 @@ pub struct IncidentConfig {
 impl Default for IncidentConfig {
     fn default() -> Self {
         Self {
-            dir: "/var/lib/aegis-v2/incidents".into(),
+            dir: aegis_proto::INCIDENTS.into(),
         }
     }
 }
@@ -664,6 +664,13 @@ struct Spans {
     general: SpanGeneral,
     honeypot: SpanHoneypot,
     quarantine: SpanQuarantine,
+    incidents: SpanIncidents,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SpanIncidents {
+    dir: Option<Spanned<PathBuf>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -837,6 +844,30 @@ impl Config {
                     "overlay_max_size_mb must be at least {OVERLAY_MIN_MB} with \
                      filesystem = \"overlay\", got {}",
                     q.overlay_max_size_mb
+                ),
+            ));
+        }
+        // The helper looks for its job only under the default directory,
+        // and the policy labels only that one, so a box anywhere else
+        // would fail every time.
+        if q.filesystem == FilesystemMode::Overlay
+            && cfg.incidents.dir != Path::new(aegis_proto::INCIDENTS)
+        {
+            let at = spans
+                .incidents
+                .dir
+                .as_ref()
+                .map(|v| v.span().start)
+                .or(spans.quarantine.filesystem.as_ref().map(|v| v.span().start));
+            return Err(ConfigError::at(
+                main,
+                &src,
+                at,
+                format!(
+                    "filesystem = \"overlay\" needs [incidents] dir to be {}, the only \
+                     directory the box helper and its SELinux policy use; got {}",
+                    aegis_proto::INCIDENTS,
+                    cfg.incidents.dir.display()
                 ),
             ));
         }
@@ -1661,6 +1692,37 @@ mod tests {
                 keep_images: true,
             }
         );
+    }
+
+    #[test]
+    fn overlay_refuses_an_incidents_dir_the_helper_and_policy_dont_use() {
+        let t = Dir::new("box-incidents");
+        let e = load(
+            &t,
+            "[quarantine]\nfilesystem = \"overlay\"\n[incidents]\ndir = \"/srv/incidents\"\n",
+        )
+        .unwrap_err();
+        assert_eq!(e.line_col.unwrap().0, 4, "{e}");
+        for m in [
+            "filesystem = \"overlay\"",
+            "[incidents] dir",
+            "/var/lib/aegis-v2/incidents",
+        ] {
+            assert!(e.message.contains(m), "{m}: {e}");
+        }
+        // The default, spelled out or with a trailing slash, is fine, and
+        // so is any directory without a box.
+        for dir in [
+            "/var/lib/aegis-v2/incidents",
+            "/var/lib/aegis-v2/incidents/",
+        ] {
+            load(
+                &t,
+                &format!("[quarantine]\nfilesystem = \"overlay\"\n[incidents]\ndir = \"{dir}\"\n"),
+            )
+            .unwrap();
+        }
+        load(&t, "[incidents]\ndir = \"/srv/incidents\"\n").unwrap();
     }
 
     #[test]

@@ -19,8 +19,9 @@ pub mod seed;
 pub mod teardown;
 pub mod verify;
 
-/// Where aegisd keeps incidents (its default `[incident] dir`).
-pub const INCIDENTS: &str = "/var/lib/aegis-v2/incidents";
+/// Where aegisd keeps incidents: the default `[incidents] dir`, which
+/// aegisd requires with `filesystem = "overlay"`.
+pub const INCIDENTS: &str = aegis_proto::INCIDENTS;
 /// Size of the box's `/dev` and each other small tmpfs it makes.
 pub const BOX_TMPFS_MB: u32 = 16;
 

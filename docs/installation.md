@@ -105,7 +105,11 @@ The box is off by default. To use it, set `filesystem = "overlay"` in
 `[quarantine]` (see [configuration](configuration.md#quarantine)) and
 reload aegisd. There's nothing to enable for the helper itself:
 `aegis-box@.service` is a template aegisd starts once per migration,
-`aegis-box@<incident>.service`, and it exits when its job is done.
+`aegis-box@<incident>.service`, and it exits when its job is done. The
+box's init, which the helper forks, stays behind as the box's PID 1, in
+the helper's unconfined SELinux domain, until the box ends.
+`[incidents] dir` must stay at its default; aegisd refuses the config
+otherwise.
 
 With `network = "honeypot"` as well, a box reaches the honeypot through
 a network namespace of its own, which two units provide. Enable them,
@@ -188,6 +192,13 @@ unexpectedly, which makes aegisd exit non-zero.
 Install the newer RPMs the same way. The package restarts aegisd after
 an upgrade, and the SELinux package relabels anything its file contexts
 changed.
+
+Until that restart, the running aegisd still holds the old helper's
+pin from `01-aegis-box.toml`. A migration that starts in the moment
+between the new files landing and the restart runs a helper that
+verifies as `modified`, so its memfds score. Upgrade between
+migrations, or with `filesystem = "refuse"`, to keep that window
+empty.
 
 ## Uninstall
 

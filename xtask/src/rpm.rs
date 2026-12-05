@@ -38,8 +38,10 @@ pub fn rpm(engine: &str, arch: Arch) -> Result<()> {
     Ok(())
 }
 
-/// The release the policy check compares aegisd_t against.
+/// The release the policy check compares aegisd_t against, and its
+/// commit: a tag can be moved, a commit can't.
 const BASELINE: &str = "v0.3.0";
+const BASELINE_COMMIT: &str = "a17f5130e60aa5b6e8983f8f16cdf84973cf92a9";
 const HELPER: &str = "/usr/libexec/aegis-v2/aegis-box";
 const PIN: &str = "/etc/aegis-v2/allowlist.d/01-aegis-box.toml";
 const HELPER_UNIT: &str = "/usr/lib/systemd/system/aegis-box@.service";
@@ -74,6 +76,29 @@ const ACCEPTED: &[&str] = &[
     "allow domain aegis_box_t:process sigchld;",
 ];
 
+/// aegisd_t's attributes that the baseline didn't give it. A new one can
+/// widen it as much as a rule can (a role, MCS or constraint exemption),
+/// and `sesearch -A` never shows it. None is accepted.
+const ACCEPTED_ATTRIBUTES: &[&str] = &[];
+
+/// Who may enter aegis_box_t, as `sesearch -A -t aegis_box_t -c process`
+/// prints the sources. Anything else fails the build.
+const ENTER_BY_TRANSITION: &[&str] = &[
+    // systemd starting the unit: the one rule this module adds.
+    "init_t",
+    // Unconfined domains may transition to themselves.
+    "aegis_box_t",
+    // The base policy's root shell may enter any domain; it's root.
+    "unconfined_t",
+];
+const ENTER_BY_DYNTRANSITION: &[&str] = &[
+    // criu's restorer, putting a restored task back in its own context.
+    "aegis_box_t",
+    // The base policy's root shell, behind the unconfined_dyntrans_all
+    // boolean, off by default.
+    "unconfined_t",
+];
+
 /// Runs the shipped-files and policy checks over the RPMs just built.
 fn check(engine: &str, arch: Arch) -> Result<()> {
     let version = env!("CARGO_PKG_VERSION");
@@ -85,12 +110,13 @@ fn check(engine: &str, arch: Arch) -> Result<()> {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(root())
-            .args(["show", &format!("{BASELINE}:selinux/{f}")])
+            .args(["show", &format!("{BASELINE_COMMIT}:selinux/{f}")])
             .output()
             .context("git show")?;
         ensure!(
             out.status.success(),
-            "git show {BASELINE}:selinux/{f}: {} (the checkout needs the {BASELINE} tag)",
+            "git show {BASELINE_COMMIT}:selinux/{f}: {} (the checkout needs {BASELINE}'s \
+             commit; fetch the full history)",
             String::from_utf8_lossy(&out.stderr).trim()
         );
         std::fs::write(base.join(f), out.stdout)?;
@@ -103,7 +129,7 @@ fn check(engine: &str, arch: Arch) -> Result<()> {
          && main=$(ls dist/rpm/aegis-v2-{version}-*.{arch}.rpm) \
          && sel=$(ls dist/rpm/aegis-v2-selinux-{version}-*.noarch.rpm) \
          && rpm -qp --dump $main > $c/dump \
-         && rpm -qp --scripts $main > $c/scripts \
+         && rpm -qp --scripts --triggers --filetriggers $main > $c/scripts \
          && (cd $c/x && rpm2cpio /src/$main | cpio -idm --quiet \
              && rpm2cpio /src/$sel | cpio -idm --quiet) \
          && sha256sum < $c/x{HELPER} | cut -c1-64 > $c/helper.sha256 \
@@ -111,8 +137,13 @@ fn check(engine: &str, arch: Arch) -> Result<()> {
          && p=$(ls /etc/selinux/targeted/policy/policy.*) \
          && semodule -n -i $c/{BASELINE}/aegis.pp 2> /dev/null \
          && sesearch -A -s aegisd_t $p > $c/old.rules \
+         && seinfo -x -t aegisd_t $p > $c/old.attrs \
          && semodule -n -i $c/x/usr/share/selinux/packages/targeted/aegis.pp 2> /dev/null \
          && sesearch -A -s aegisd_t $p > $c/new.rules \
+         && seinfo -x -t aegisd_t $p > $c/new.attrs \
+         && seinfo --permissive $p > $c/permissive \
+         && sesearch -A -t aegis_box_t -c process -p transition $p > $c/transition.rules \
+         && sesearch -A -t aegis_box_t -c process -p dyntransition $p > $c/dyntransition.rules \
          && sesearch -A -s aegisd_t -t aegis_box_unit_file_t -c service $p > $c/unit.rules \
          && sesearch -T -D aegis_box_t $p > $c/enter.rules"
     );
@@ -127,6 +158,18 @@ fn check(engine: &str, arch: Arch) -> Result<()> {
     aegisd_gains_only_the_accepted(&read("old.rules")?, &read("new.rules")?)?;
     aegisd_may_only_start_stop_and_ask(&read("unit.rules")?)?;
     only_init_enters_the_helper(&read("enter.rules")?)?;
+    attributes_unchanged(&read("old.attrs")?, &read("new.attrs")?)?;
+    nothing_of_ours_is_permissive(&read("permissive")?)?;
+    only_these_enter(
+        &read("transition.rules")?,
+        "transition",
+        ENTER_BY_TRANSITION,
+    )?;
+    only_these_enter(
+        &read("dyntransition.rules")?,
+        "dyntransition",
+        ENTER_BY_DYNTRANSITION,
+    )?;
     println!("checked dist/rpm/: the helper, its units, its pin and its policy");
     Ok(())
 }
@@ -154,41 +197,65 @@ fn ships_the_helper_and_three_units(dump: &str) -> Result<()> {
     Ok(())
 }
 
-/// No preset file, and no install scriptlet that presets, enables or
-/// starts a box unit: each is off until the admin turns it on.
+/// No preset file, no `.wants/` or `.requires/` link, and no scriptlet
+/// or trigger but the erase ones that names a box unit: each is off
+/// until the admin turns it on.
 fn no_box_unit_is_enabled(dump: &str, scripts: &str) -> Result<()> {
-    if let Some(p) = modes(dump).keys().find(|p| p.contains("system-preset")) {
+    if let Some(p) = modes(dump)
+        .keys()
+        .find(|p| p.contains("system-preset") || p.contains(".wants/") || p.contains(".requires/"))
+    {
         bail!("{p} is shipped");
     }
+    // `rpm --scripts --triggers` heads each one "<kind> scriptlet (...)".
     let mut section = "";
     for l in scripts.lines() {
-        if l.ends_with("scriptlet (using /bin/sh):") {
+        if l.split_whitespace().nth(1) == Some("scriptlet") {
             section = l;
             continue;
         }
-        let install = section.starts_with("postinstall") || section.starts_with("posttrans");
+        let erase = ["preuninstall", "postuninstall", "preuntrans", "postuntrans"]
+            .iter()
+            .any(|k| section.starts_with(k));
         let named = BOX_UNITS
             .iter()
             .any(|u| l.contains(u.rsplit('/').next().unwrap_or(u)));
-        ensure!(!(install && named), "{section} names a box unit: {l}");
+        ensure!(erase || !named, "{section} names a box unit: {l}");
     }
     Ok(())
 }
 
 /// Anything in the helper's unit that would cross fork into the box
-/// init and so bind the restored tree for good. The plan's list, and
-/// what systemd says implies NoNewPrivileges.
+/// init and so bind the restored tree for good: the plan's list, what
+/// systemd says implies NoNewPrivileges, every mount namespace and
+/// root change, and every change of credentials, label, umask or
+/// rlimit. Each is a key prefix.
 const SANDBOXING: &[&str] = &[
     "NoNewPrivileges",
     "SystemCall",
     "CapabilityBoundingSet",
     "AmbientCapabilities",
+    "SecureBits",
     "Private",
     "Protect",
     "Restrict",
     "MemoryDenyWriteExecute",
     "LockPersonality",
     "DynamicUser",
+    "ReadOnlyPaths",
+    "ReadWritePaths",
+    "InaccessiblePaths",
+    "BindPaths",
+    "BindReadOnlyPaths",
+    "TemporaryFileSystem",
+    "RootDirectory",
+    "RootImage",
+    "SELinuxContext",
+    "User",
+    "Group",
+    "SupplementaryGroups",
+    "UMask",
+    "Limit",
 ];
 
 fn no_sandboxing_directive(unit: &str) -> Result<()> {
@@ -281,6 +348,59 @@ fn only_init_enters_the_helper(text: &str) -> Result<()> {
     ensure!(
         got == ["type_transition init_t aegis_box_exec_t:process aegis_box_t;"],
         "transitions into aegis_box_t: {got:?}"
+    );
+    Ok(())
+}
+
+/// `seinfo -x -t <type>`'s attribute list.
+fn attributes(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("type "))
+        .map(|l| {
+            l.trim_end_matches(';')
+                .split(',')
+                .skip(1)
+                .map(|a| a.trim().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn attributes_unchanged(old: &str, new: &str) -> Result<()> {
+    let (old, new) = (attributes(old), attributes(new));
+    ensure!(!new.is_empty(), "no attributes read for aegisd_t");
+    let accepted: BTreeSet<String> = ACCEPTED_ATTRIBUTES.iter().map(|s| s.to_string()).collect();
+    let gained: BTreeSet<String> = new.difference(&old).cloned().collect();
+    ensure!(
+        gained == accepted,
+        "aegisd_t's attributes since {BASELINE}: gained {gained:?}, accepted {accepted:?}"
+    );
+    Ok(())
+}
+
+fn nothing_of_ours_is_permissive(text: &str) -> Result<()> {
+    let ours: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("aegis"))
+        .collect();
+    ensure!(ours.is_empty(), "permissive: {ours:?}");
+    Ok(())
+}
+
+/// The sources of `sesearch -A -t aegis_box_t -c process -p <perm>` are
+/// exactly `want`.
+fn only_these_enter(text: &str, perm: &str, want: &[&str]) -> Result<()> {
+    let got: BTreeSet<&str> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("allow "))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    let want: BTreeSet<&str> = want.iter().copied().collect();
+    ensure!(
+        got == want,
+        "domains with {perm} into aegis_box_t: {got:?}, expected {want:?}"
     );
     Ok(())
 }
@@ -380,9 +500,31 @@ mod tests {
         no_box_unit_is_enabled(&dump(&full()), scripts).unwrap();
         let bad = scripts.replace("aegisd.service", "aegis-honeypot-netns.service");
         assert!(no_box_unit_is_enabled(&dump(&full()), &bad).is_err());
-        let mut v = full();
-        v.push(("/usr/lib/systemd/system-preset/80-aegis.preset", "0100644"));
-        assert!(no_box_unit_is_enabled(&dump(&v), scripts).is_err());
+        for link in [
+            "/usr/lib/systemd/system-preset/80-aegis.preset",
+            "/usr/lib/systemd/system/multi-user.target.wants/aegis-honeypot-netns.service",
+            "/usr/lib/systemd/system/sockets.target.requires/aegis-honeypot-box.socket",
+        ] {
+            let mut v = full();
+            v.push((link, "0100644"));
+            assert!(
+                no_box_unit_is_enabled(&dump(&v), scripts).is_err(),
+                "{link}"
+            );
+        }
+        // Any scriptlet or trigger but the erase ones may not name one.
+        for head in [
+            "preinstall scriptlet (using /bin/sh):",
+            "pretrans scriptlet (using /bin/sh):",
+            "triggerin scriptlet (using /bin/sh) -- systemd",
+            "filetriggerin scriptlet (using /bin/sh) -- /usr/lib/systemd/system",
+        ] {
+            let bad = format!("{scripts}{head}\nsystemctl enable aegis-box@.service\n");
+            assert!(
+                no_box_unit_is_enabled(&dump(&full()), &bad).is_err(),
+                "{head}"
+            );
+        }
     }
 
     #[test]
@@ -396,6 +538,21 @@ mod tests {
             "ProtectSystem=strict",
             "RestrictNamespaces=yes",
             "  MemoryDenyWriteExecute = yes",
+            "SecureBits=noroot",
+            "ReadOnlyPaths=/",
+            "ReadWritePaths=/var",
+            "InaccessiblePaths=/home",
+            "BindPaths=/a:/b",
+            "BindReadOnlyPaths=/a",
+            "TemporaryFileSystem=/tmp",
+            "RootDirectory=/srv",
+            "RootImage=/x.img",
+            "SELinuxContext=system_u:system_r:unconfined_service_t:s0",
+            "User=nobody",
+            "Group=nobody",
+            "SupplementaryGroups=wheel",
+            "UMask=0077",
+            "LimitNOFILE=1024",
         ] {
             let u = format!("[Service]\n# NoNewPrivileges is fine in a comment\n{d}\n");
             assert!(no_sandboxing_directive(&u).is_err(), "{d}");
@@ -457,6 +614,37 @@ allow domain aegis_box_t:process sigchld;
         aegisd_may_only_start_stop_and_ask(unit).unwrap();
         let reload = unit.replace("start", "reload start");
         assert!(aegisd_may_only_start_stop_and_ask(&reload).is_err());
+    }
+
+    #[test]
+    fn aegisd_gains_no_attribute_and_nothing_of_ours_is_permissive() {
+        let old = "\nTypes: 1\n   type aegisd_t, daemon, domain, syslog_client_type;\n";
+        attributes_unchanged(old, old).unwrap();
+        let more = old.replace("domain,", "domain, can_change_process_role,");
+        assert!(attributes_unchanged(old, &more).is_err());
+        assert!(attributes_unchanged(old, "").is_err());
+        let perm = "\nPermissive Types: 2\n   bootupd_t\n   dhcpc_hook_t\n";
+        nothing_of_ours_is_permissive(perm).unwrap();
+        let ours = format!("{perm}   aegisd_t\n");
+        assert!(nothing_of_ours_is_permissive(&ours).is_err());
+    }
+
+    #[test]
+    fn only_the_listed_domains_may_enter_the_helper() {
+        // As sesearch 4.7 prints them on Rocky 10.
+        let tr = "allow aegis_box_t aegis_box_t:process transition;\n\
+                  allow init_t aegis_box_t:process transition;\n\
+                  allow unconfined_t domain:process transition;\n";
+        only_these_enter(tr, "transition", ENTER_BY_TRANSITION).unwrap();
+        let extra = format!("{tr}allow httpd_t aegis_box_t:process transition;\n");
+        assert!(only_these_enter(&extra, "transition", ENTER_BY_TRANSITION).is_err());
+        let attr = format!("{tr}allow initrc_domain daemon:process transition;\n");
+        assert!(only_these_enter(&attr, "transition", ENTER_BY_TRANSITION).is_err());
+        let dy = "allow aegis_box_t domain:process dyntransition;\n\
+                  allow unconfined_t domain:process dyntransition; [ unconfined_dyntrans_all ]:True\n";
+        only_these_enter(dy, "dyntransition", ENTER_BY_DYNTRANSITION).unwrap();
+        let extra = format!("{dy}allow sshd_t domain:process dyntransition;\n");
+        assert!(only_these_enter(&extra, "dyntransition", ENTER_BY_DYNTRANSITION).is_err());
     }
 
     #[test]

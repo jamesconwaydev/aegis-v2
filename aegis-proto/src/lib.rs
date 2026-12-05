@@ -17,6 +17,10 @@ pub use listen::{honeypot_backlog, honeypot_listening};
 
 pub const SOCKET: &str = "/run/aegis-v2/aegisd.sock";
 
+/// aegisd's default `[incidents] dir`, and the only one a box works
+/// with: the helper and the SELinux file contexts know no other.
+pub const INCIDENTS: &str = "/var/lib/aegis-v2/incidents";
+
 /// Longest request line, newline excluded.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// How long aegisctl waits for a whole reply. A daemon-side wait that

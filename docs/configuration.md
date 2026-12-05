@@ -264,8 +264,10 @@ it, re-pin the path in a later drop-in.
   independent, so `"overlay"` with `"honeypot"` boxes the tree and
   points its network at the honeypot. It needs criu and
   `aegis-box@.service`; if either is missing, aegisd warns at start and
-  quarantines get v0.3 behaviour. Audit mode accepts it and does
-  nothing with it.
+  quarantines get v0.3 behaviour. It also needs `[incidents] dir` left
+  at its default: the helper and the SELinux policy know no other
+  directory, so aegisd refuses the config otherwise. Audit mode accepts
+  it and does nothing with it.
 
 - `auto_expire_seconds`: With `network = "honeypot"`, how long a
   quarantined tree is observed before it's frozen, counted from the
@@ -381,7 +383,10 @@ Enforce mode only: the limits a throttled tree runs under.
 
 - `dir`: Where incidents are written. The systemd unit only lets aegisd write
   under `/var/lib/aegis-v2`, and so does the SELinux policy, so keep it
-  there.
+  there. With `filesystem = "overlay"` it must be the default exactly,
+  since the box helper looks for its job there and nowhere else; aegisd
+  refuses any other value, naming both settings, and `aegisctl
+  preflight` fails its `box` line.
 
 ## `[telemetry]`
 

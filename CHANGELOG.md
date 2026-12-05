@@ -88,6 +88,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the helper its memfds by the SHA-256 of the build in the same
   package, never by name. Removing the package warns when a box image
   is left behind, and never deletes it.
+- With `filesystem = "overlay"`, aegisd refuses a config that moves
+  `[incidents] dir` from its default, naming both settings, and
+  `aegisctl preflight` fails its `box` line: the helper and the SELinux
+  policy know only `/var/lib/aegis-v2/incidents`, so every box would
+  have failed.
 
 ### Security
 

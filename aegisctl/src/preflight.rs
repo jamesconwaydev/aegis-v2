@@ -359,7 +359,25 @@ impl Preflight {
             let honeypot =
                 config_value(&cfg, "quarantine", "network").as_deref() == Some("honeypot");
             let socket_down = honeypot && !unit_active(HONEYPOT_BOX_UNIT);
-            out.push(if !unit {
+            let dir = config_value(&cfg, "incidents", "dir");
+            let elsewhere = dir
+                .as_deref()
+                .filter(|d| Path::new(d) != Path::new(aegis_proto::INCIDENTS));
+            out.push(if let Some(d) = elsewhere {
+                Check {
+                    check: "box",
+                    status: bad,
+                    detail: format!(
+                        "[incidents] dir is {d}; a box works only with {}",
+                        aegis_proto::INCIDENTS
+                    ),
+                    fix: Some(
+                        "Remove [incidents] dir, or set filesystem = \"refuse\"; aegisd \
+                         refuses this config."
+                            .into(),
+                    ),
+                }
+            } else if !unit {
                 Check {
                     check: "box",
                     status: bad,
@@ -912,6 +930,18 @@ mod tests {
         let b = get(&run(), "box").clone();
         assert_eq!(b.status, Status::Warn);
         assert!(b.detail.contains(HONEYPOT_BOX_UNIT), "{}", b.detail);
+
+        // The helper and the policy know only the default incidents
+        // directory: anything else fails the box line, as aegisd refuses it.
+        socket_up.set(true);
+        cfg(&format!("{enforce}[incidents]\ndir = \"/srv/incidents\"\n"));
+        let b = get(&run(), "box").clone();
+        assert_eq!(b.status, Status::Fail);
+        assert!(b.detail.contains("/srv/incidents"), "{}", b.detail);
+        cfg(&format!(
+            "{enforce}[incidents]\ndir = \"/var/lib/aegis-v2/incidents\"\n"
+        ));
+        assert_eq!(get(&run(), "box").status, Status::Pass);
     }
 
     #[test]

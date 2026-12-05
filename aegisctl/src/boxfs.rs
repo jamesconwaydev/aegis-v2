@@ -37,7 +37,7 @@ pub const COMPARE_BUDGET: u64 = 4 << 30;
 pub const DIRTY_LOG_ERRNO: i32 = libc::EROFS;
 /// aegisd's config, which says where incidents live.
 pub const CONFIG: &str = "/etc/aegis-v2/config.toml";
-const DEFAULT_DIR: &str = "/var/lib/aegis-v2/incidents";
+const DEFAULT_DIR: &str = aegis_proto::INCIDENTS;
 /// Where the box scopes' cgroups are.
 const SLICE_CGROUP: &str = "/sys/fs/cgroup/aegis.slice/aegis-quarantine.slice";
 

@@ -226,6 +226,9 @@ scope, `aegis-incident-<id>-b.scope`, and its writes land in a scratch
 image under `box/` in the incident's directory, never in your files. A
 helper, `aegis-box`, does the copying. aegisd decides, records every
 step here, and keeps the original frozen until the copy is ready.
+The box works only under the default incidents directory,
+`/var/lib/aegis-v2/incidents`: with `filesystem = "overlay"`, aegisd
+refuses a config that moves it.
 
 Before the helper is even started, the tree is held, moved, frozen and
 cut off, exactly as a drop-mode quarantine is, and the incident already
