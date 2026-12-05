@@ -385,6 +385,14 @@ grows past it; it doesn't stop one. So every 10 seconds aegisd reads the
 freezes the box, exactly as expiry does, with `detail` "memory bound".
 A frozen tree allocates nothing more, and nothing in it is OOM-killed.
 
+A box can also end on its own. When every process in it has exited,
+aegisd sees the empty `-b` scope at the next 10-second tick and records
+a `box_close` with `detail` "gone", the word a restart uses for the
+same thing. It takes the box out of the kernel's box map and runs the
+helper once more to unmount the image and detach its loop device, so
+the box no longer counts against `[box] max_incidents`. STATE goes back
+to `quarantined`, and `box/upper.img` stays for `diff` and `merge`.
+
 Two more things freeze a running box at the next 10-second tick: a
 reload that sets `filesystem` back to `"refuse"` (`detail` "filesystem
 mode changed") and a reload to audit mode ("audit mode"). A migration

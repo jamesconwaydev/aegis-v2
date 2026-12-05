@@ -1827,6 +1827,7 @@ impl Enforcer {
             }
         }
         self.refreeze_boxes();
+        self.end_emptied_boxes();
         let window = self.box_settings().map(|s| s.window);
         let due: Vec<(String, &'static str)> = self
             .boxed
@@ -1861,6 +1862,36 @@ impl Enforcer {
                 }
             }
             eprintln!("aegisd: {id}: {why}; its box frozen");
+            self.finish(&id, acts, None);
+        }
+    }
+
+    /// On each tick: a box whose processes have all exited ends as one
+    /// found that way at start does. Its address freed, it is disarmed
+    /// and torn down, and its slot is free. Only a cut-over box: one
+    /// being built, waiting on its cutover or being killed is elsewhere.
+    fn end_emptied_boxes(&mut self) {
+        let ids: Vec<String> = self
+            .boxed
+            .keys()
+            .filter(|id| {
+                matches!(
+                    self.sys.is_populated(QUARANTINE_SLICE, &b_unit(id)),
+                    Ok(false)
+                )
+            })
+            .cloned()
+            .collect();
+        for id in ids {
+            let Some(a) = self.boxed.remove(&id) else {
+                continue;
+            };
+            let mut c = act("box_close", Some(&b_unit(&id)), vec![], Ok(None));
+            c.detail = Some(GONE.into());
+            let mut acts = vec![c];
+            acts.extend(self.honeypot_closed(&id, GONE));
+            acts.extend(self.box_emptied(&id, &a.job, a.cgroup_id));
+            eprintln!("aegisd: {id}: every process in its box exited; the box is torn down");
             self.finish(&id, acts, None);
         }
     }
@@ -4510,6 +4541,75 @@ pub(crate) mod tests {
             f.e.run(EnforceJob::Reassert);
             assert_eq!(names(&f).len(), n);
         }
+    }
+
+    #[test]
+    fn a_box_whose_processes_all_exit_is_closed_and_torn_down_at_the_next_tick() {
+        for honeypot in [false, true] {
+            let mut f = if honeypot {
+                let mut f = bx_hp("box-exited-hp");
+                migrate(&mut f);
+                take();
+                f
+            } else {
+                opened("box-exited")
+            };
+            let n = names(&f).len();
+            f.e.run(EnforceJob::Reassert);
+            assert_eq!(names(&f).len(), n, "still populated: nothing");
+            set(|w| w.b_pop = false);
+            f.e.run(EnforceJob::Reassert);
+            let c = calls(&take());
+            assert!(c.contains(&"boxes disarm 99".to_string()), "{c:?}");
+            assert!(c.contains(&format!("helper start {}", f.id)), "{c:?}");
+            no_kill(&c);
+            assert_eq!(job(&f).op, JobOp::Teardown);
+            let a = act_of(&f, "box_close");
+            assert!(a.ok);
+            assert_eq!(a.detail.as_deref(), Some(GONE));
+            if honeypot {
+                assert_eq!(act_of(&f, "honeypot_close").detail.as_deref(), Some(GONE));
+            }
+            assert!(f.e.boxed.is_empty(), "its slot is free");
+            assert!(f.e.boxes.armed().is_empty());
+            assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+            // Once.
+            let n = names(&f).len();
+            f.e.run(EnforceJob::Reassert);
+            assert_eq!(names(&f).len(), n);
+        }
+    }
+
+    #[test]
+    fn an_empty_box_scope_is_never_ended_while_it_is_built_awaits_cutover_or_is_killed() {
+        // Being built: the helper hasn't answered, nothing in the box yet.
+        let mut f = bx("box-empty-migrating");
+        quarantine(&mut f);
+        arm(&mut f);
+        f.e.run(EnforceJob::Reassert);
+        assert!(!f.kinds().iter().any(|k| k.0 == "box_close"));
+        assert!(f.e.migrating.contains_key(&f.id));
+        // Waiting on its cutover.
+        let mut f = bx("box-empty-pending");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        set(|w| w.b_pop = false);
+        f.e.run(EnforceJob::Reassert);
+        assert!(!f.kinds().iter().any(|k| k.0 == "box_close"));
+        assert!(f.e.pending.contains_key(&f.id));
+        // Being killed: the kill path's own words, never "gone".
+        let mut f = opened("box-empty-killing");
+        set(|w| w.b_kill_slow = true);
+        let id = f.id.clone();
+        let _ = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        assert!(f.e.killing.contains_key(&f.id));
+        set(|w| w.b_pop = false);
+        f.e.run(EnforceJob::Reassert);
+        assert!(!f
+            .incident()
+            .actions
+            .iter()
+            .any(|a| a.kind == "box_close" && a.detail.as_deref() == Some(GONE)));
     }
 
     #[test]

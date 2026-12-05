@@ -131,6 +131,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A box whose processes all exited was never noticed. The incident
+  stayed `boxed`, holding one of `[box] max_incidents` slots and its
+  honeypot address until you killed it, and at the end of its window
+  aegisd logged a failed freeze every 10 seconds. aegisd now sees the
+  empty box at the next tick, records a `box_close` "gone", and tears
+  the box down; its image stays.
 - A box built while another box was running kept that box's image
   mounted, under an overlay of its own, until it ended. The first box
   couldn't be merged meanwhile ("not unmounted cleanly"), `diff` could
