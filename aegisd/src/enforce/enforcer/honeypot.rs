@@ -780,11 +780,14 @@ impl Enforcer {
                     n.strip_prefix("aegis-incident-")
                         .and_then(|r| r.strip_suffix("-q.scope"))
                         .is_some_and(|id| {
-                            self.actions(id)
-                                .iter()
-                                .rev()
-                                .find(|a| a.kind == "box_helper")
-                                .is_some_and(|a| !a.ok)
+                            let acts = self.actions(id);
+                            self.earlier_boot(id) == Some(false)
+                                && !matches!(super::state(&acts), Some("thaw" | "kill" | "expired"))
+                                && acts
+                                    .iter()
+                                    .rev()
+                                    .find(|a| a.kind == "box_helper")
+                                    .is_some_and(|a| !a.ok)
                         })
                 };
                 if !live {

@@ -52,6 +52,9 @@ const IMAGES: &str = "criu";
 /// The detail on a failed stage after which the original may carry
 /// criu's code: it may be killed, never let run.
 const NOT_RESUMABLE: &str = "not resumable";
+/// A `dumping` act recorded at start: -q was marked, so dump-armed may
+/// have gone out and criu run, though nothing said so before the crash.
+const DUMP_UNRECORDED: &str = "unrecorded: criu may have run";
 /// The detail on a cutover refused because the scope holds a process
 /// the dump doesn't.
 const CHANGED: &str = "tree changed during migration";
@@ -1021,7 +1024,6 @@ impl Enforcer {
         let Some(m) = self.migrating.remove(id) else {
             return eprintln!("aegisd: {id}: a box result with no migration under way; ignored");
         };
-        self.unmark(&q_unit(id));
         let b = b_unit(id);
         if let Some(c) = m.criu {
             self.dumpers_mut().remove(&c);
@@ -1074,6 +1076,9 @@ impl Enforcer {
         }
         let ended = self.box_ended(id);
         if r.ok && ended.is_none() {
+            // The helper is done with -q; every other path unmarks it
+            // only once its stop lands.
+            self.unmark(&q_unit(id));
             let mut acts = self.dump_off(&m);
             acts.extend(stage_acts(&r, &b));
             return self.arm_and_cut(id, m.job, &r, acts);
@@ -1106,6 +1111,8 @@ impl Enforcer {
 
     /// Its failure is never a return to the floor (`box_live`), and the -q
     /// marker stays for ExecStopPost until a stop lands: criu may live on.
+    /// A kill or release still unmarks it after: the tree is dead, or
+    /// criu never ran.
     fn stop_helper(&mut self, id: &str) -> Vec<ActionRecord> {
         let q = q_unit(id);
         match self.helper.stop(id) {
@@ -1938,6 +1945,14 @@ impl Enforcer {
             // the record says "dumping" still counts as criu let run. Read
             // before the helper's stop takes the marker.
             let q_marked = self.marked(&q_unit(&id));
+            let recorded = prior
+                .iter()
+                .any(|a| a.ok && a.kind == "dumping" && a.detail.as_deref() != Some("off"));
+            if q_marked && !recorded {
+                let mut a = act("dumping", None, vec![], Ok(None));
+                a.detail = Some(DUMP_UNRECORDED.into());
+                self.finish(&id, vec![a], None);
+            }
             let mut acts = Vec::new();
             if !sent && !cut {
                 // The helper may still be at work, criu with it.
@@ -1947,10 +1962,7 @@ impl Enforcer {
             }
             let alive = !cut && !self.alive_originals(&job).is_empty();
             let in_box = !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false));
-            let criu_ran = q_marked
-                || prior
-                    .iter()
-                    .any(|a| a.ok && a.kind == "dumping" && a.detail.as_deref() != Some("off"));
+            let criu_ran = q_marked || recorded;
             match (alive, in_box) {
                 // Rows 1 and 3: the original was never sent its kill, so
                 // the box never ran: it goes, the original stays. Or the
@@ -2125,7 +2137,12 @@ pub(crate) mod tests {
                 c.borrow_mut()
                     .push(["helper", "stop", id].map(String::from).into())
             });
-            if w().fail_helper_stop {
+            let w0 = w();
+            if let Some(d) = &w0.marks_dir {
+                let q = d.join(q_unit(id)).exists();
+                W.with(|w| w.borrow_mut().q_marked_at_stop.push(q));
+            }
+            if w0.fail_helper_stop {
                 bail!("systemctl stop failed");
             }
             Ok(())
@@ -2188,6 +2205,10 @@ pub(crate) mod tests {
         fail_b_freeze: bool,
         /// systemctl fails to stop the helper.
         fail_helper_stop: bool,
+        /// Where the markers are, to note at each helper stop whether -q
+        /// was marked.
+        marks_dir: Option<std::path::PathBuf>,
+        q_marked_at_stop: Vec<bool>,
         /// The box's `memory.current`, bytes.
         b_mem: u64,
     }
@@ -2204,6 +2225,8 @@ pub(crate) mod tests {
                 fail_quota: false,
                 fail_cont: false,
                 fail_helper_stop: false,
+                marks_dir: None,
+                q_marked_at_stop: Vec::new(),
                 init_alive: true,
                 init_in_box: true,
                 extra: Vec::new(),
@@ -4979,5 +5002,52 @@ pub(crate) mod tests {
         let a = act_of(&f, "box_close");
         assert!(!a.ok);
         assert_eq!(a.detail.as_deref(), Some("window ended"));
+    }
+    #[test]
+    fn what_the_q_marker_proves_is_recorded_before_the_stop_takes_it() {
+        let mut f = bx("box-start-unrecorded-dump-kept");
+        quarantine(&mut f);
+        std::fs::create_dir_all(f.dir.join("observing")).unwrap();
+        std::fs::write(f.dir.join("observing").join(q_unit(&f.id)), "").unwrap();
+        restart(&mut f);
+        let a = act_of(&f, "dumping");
+        assert!(a.ok, "{a:?}");
+        assert_eq!(a.detail.as_deref(), Some(DUMP_UNRECORDED));
+    }
+
+    #[test]
+    fn a_timed_out_helper_keeps_q_marked_while_it_is_stopped() {
+        let mut f = bx("box-timeout-marked");
+        quarantine(&mut f);
+        arm(&mut f);
+        let d = f.dir.join("observing");
+        set(|w| w.marks_dir = Some(d.clone()));
+        f.e.run(EnforceJob::BoxResult {
+            id: f.id.clone(),
+            timed_out: true,
+        });
+        assert_eq!(w().q_marked_at_stop, [true]);
+        assert!(!d.join(q_unit(&f.id)).exists(), "gone once the stop landed");
+    }
+
+    #[test]
+    fn a_kept_q_marker_goes_once_its_incident_has_ended() {
+        let mut f = bx("box-q-marker-ended");
+        let q = q_unit(&f.id);
+        let m = f.dir.join("observing");
+        quarantine(&mut f);
+        arm(&mut f);
+        set(|w| {
+            w.b_pop = true;
+            w.orig_alive.clear();
+            w.q_pop = false;
+            w.fail_helper_stop = true;
+        });
+        restart(&mut f);
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        std::fs::write(m.join(&q), "").unwrap();
+        f.e.close_observing();
+        assert!(!m.join(&q).exists());
     }
 }

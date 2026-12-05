@@ -428,6 +428,13 @@ A freeze that fails at start goes on the record once as a failed
 box's marker stays until then. A box that was being emptied when aegisd
 stopped is frozen and killed again until it's empty.
 
+If aegisd stopped after letting criu start but before recording it, the
+start records a `dumping` with `detail` "unrecorded: criu may have run".
+The original may carry criu's code, so it can be killed but never
+released. A helper that won't stop is recorded as a failed
+`box_helper`; it never ends a box, and `freeze-quarantine` keeps trying
+to stop it each time aegisd stops.
+
 "Kill sent" means `box_arm` is on the record: aegisd writes it there
 just before it sends the original its kill. A box cut off mid-migration
 gets a failed `box` saying aegisd restarted, with `detail`
