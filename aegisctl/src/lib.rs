@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What `aegisctl` shares with its fuzz targets: the box's upper layer,
-//! read the way the incident's own files are, and the config lookup.
+//! read the way the incident's own files are, the merge planner, and
+//! the config lookup.
 
 pub mod boxfs;
+pub mod merge;
 
 use aegis_proto::clean;
 

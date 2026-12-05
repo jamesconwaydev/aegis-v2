@@ -58,6 +58,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stopped. `incidents show` gains a box section (its state, how full
   its image is, how many paths changed, the merge log), and `aegisctl`
   gains `--config` to say where the incidents are.
+- `aegisctl incidents merge <id>` puts the changes you approve from a
+  dead box onto the host, one path at a time: `--dry-run` shows the
+  exact operations, `--approve`, `--approve-all` or a prompt says yes,
+  and nothing else is touched. Files land by rename with the box copy's
+  owner, mode, times, ACLs and `user.*` attributes, and `restorecon`
+  labels them. Device nodes never come across, setuid, setgid and file
+  capabilities only with `--allow-privileged`, and a host path that
+  changed since the quarantine, or sits behind a link, is skipped as a
+  conflict unless you `--confirm` it. Every step goes into
+  `box/merge.log`, which `incidents show` now adds up. `--allow` pins
+  the root executable in `allowlist.d/custom.toml`.
+  `aegisctl incidents discard <id>` deletes a dead box after saying
+  how much of it was never merged.
 
 ### Security
 

@@ -1359,6 +1359,27 @@ mod tests {
     }
 
     #[test]
+    fn aegisctl_merge_allow_rules_load_as_a_drop_in() {
+        use aegisctl::merge::{add_rule, allow_rule};
+        let t = Dir::new("allow-rule");
+        let h = |c: char| c.to_string().repeat(64);
+        let a = serde_json::json!({"root": {"exe": "/opt/a"},
+            "evidence": [{"signal": "memfd_exec"}, {"signal": "egress_scan"}]});
+        let b = serde_json::json!({"root": {"exe": "/opt/b b"},
+            "evidence": [{"signal": "ptrace_system_daemon"}, {"signal": "tmp_exec"}]});
+        let mut f = add_rule("", &allow_rule(&a, &h('a'), Some(&h('a'))).unwrap()).unwrap();
+        f = add_rule(&f, &allow_rule(&b, &h('b'), Some(&h('b'))).unwrap()).unwrap();
+        t.dropin("custom.toml", &f);
+        let c = load(&t, "").unwrap();
+        let a = PathBuf::from("/opt/a");
+        let b = PathBuf::from("/opt/b b");
+        assert_eq!(c.allowlist.memfd_callers, std::slice::from_ref(&a));
+        assert_eq!(c.allowlist.scan_binaries, std::slice::from_ref(&a));
+        assert_eq!(c.allowlist.ptrace_tracers, std::slice::from_ref(&b));
+        assert_eq!(c.allowlist.pinned, [(a, [0xaa; 32]), (b, [0xbb; 32])]);
+    }
+
+    #[test]
     fn later_dropin_replaces_pin_for_same_path() {
         let t = Dir::new("pins");
         let h = |c: char| c.to_string().repeat(64);

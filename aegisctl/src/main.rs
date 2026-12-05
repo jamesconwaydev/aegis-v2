@@ -5,7 +5,12 @@
 mod preflight;
 mod render;
 
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use aegis_proto::{Request, Response};
 use aegisctl::boxfs;
-use clap::{Parser, Subcommand};
+use aegisctl::merge::{self, Answer, Approve, Opts, Run, Step};
+use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
 #[derive(Parser)]
@@ -66,6 +72,39 @@ enum Inc {
     /// List what a boxed tree changed, one line per path. Root only;
     /// works with aegisd stopped. From v0.4.0.
     Diff { id: String },
+    /// Put what a dead box changed onto the host, one approved path at
+    /// a time. Root only. From v0.4.0.
+    Merge(MergeArgs),
+    /// Delete a dead box and its image. Root only. From v0.4.0.
+    Discard {
+        id: String,
+        /// Don't ask first.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Args)]
+struct MergeArgs {
+    id: String,
+    /// Print what would be done, and do nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Merge the changes at these host paths.
+    #[arg(long, value_name = "PATH", num_args = 1..)]
+    approve: Vec<OsString>,
+    /// Merge every change.
+    #[arg(long, conflicts_with = "approve")]
+    approve_all: bool,
+    /// Let setuid, setgid and file capabilities through.
+    #[arg(long)]
+    allow_privileged: bool,
+    /// Merge these approved paths even though they conflict.
+    #[arg(long, value_name = "PATH", num_args = 1..)]
+    confirm: Vec<OsString>,
+    /// Also allowlist the incident's root executable, pinned to its hash.
+    #[arg(long)]
+    allow: bool,
 }
 
 const MAX_REPLY: usize = 16 * 1024 * 1024;
@@ -235,6 +274,287 @@ fn diff(config: &Path, id: &str, euid: u32, json: bool) -> Result<String, String
     })
 }
 
+fn no_box(id: &str) -> impl Fn(String) -> String + '_ {
+    move |e| {
+        if e == "has no box" {
+            format!("{id} has no box")
+        } else {
+            e
+        }
+    }
+}
+
+/// The incident directory of `id`, which must be there.
+fn incident(config: &Path, id: &str) -> Result<PathBuf, String> {
+    let dir = boxfs::incident_dir(config, id)?;
+    if std::fs::symlink_metadata(&dir).is_err() {
+        return Err(format!("no incident {id} in {}", dir.display()));
+    }
+    Ok(dir)
+}
+
+/// Asks about one step on the terminal; end of input is a quit.
+fn prompt(s: &Step) -> Answer {
+    eprint!("{} [y,n,q]? ", render::clean(&merge::line(s)));
+    let mut l = String::new();
+    match std::io::stdin().read_line(&mut l) {
+        Ok(0) | Err(_) => Answer::Quit,
+        Ok(_) => merge::answer(&l),
+    }
+}
+
+/// `restorecon` on one merged path, so policy decides its label.
+fn restorecon(p: &[u8]) -> Result<(), String> {
+    let o = std::process::Command::new("/usr/sbin/restorecon")
+        .arg(OsStr::from_bytes(p))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("/usr/sbin/restorecon: {e}"))?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+    }
+}
+
+/// `box/merge.log`, to append to.
+fn open_log(b: BorrowedFd) -> Result<File, String> {
+    let flags = libc::O_WRONLY
+        | libc::O_APPEND
+        | libc::O_CREAT
+        | libc::O_NOFOLLOW
+        | libc::O_NOCTTY
+        | libc::O_CLOEXEC;
+    // SAFETY: a valid fd, a NUL-terminated name, a mode.
+    let fd = unsafe {
+        libc::openat(
+            std::os::fd::AsRawFd::as_raw_fd(&b),
+            c"merge.log".as_ptr(),
+            flags,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "box/merge.log: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: fd was just returned to us and nothing else owns it.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Largest `incident.json` read for `--allow`.
+const MAX_INCIDENT: u64 = 16 << 20;
+
+/// The allowlist entry `--allow` adds, checked against the executable
+/// as it is on the host now.
+fn allow(dir: &Path, b: BorrowedFd, host: BorrowedFd) -> Result<String, String> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("incident.json"))
+        .map_err(|e| format!("incident.json: {e}"))?;
+    let mut v = Vec::new();
+    f.take(MAX_INCIDENT + 1)
+        .read_to_end(&mut v)
+        .map_err(|e| format!("incident.json: {e}"))?;
+    if v.len() as u64 > MAX_INCIDENT {
+        return Err("incident.json is over 16 MiB".into());
+    }
+    let inc: Value = serde_json::from_slice(&v).map_err(|e| format!("incident.json: {e}"))?;
+    let res = aegis_proto::boxed::read_result(b, "result.json")?;
+    let seen = res.root_exe_sha256.as_deref();
+    if seen.is_none() {
+        return merge::allow_rule(&inc, "", None);
+    }
+    let now = merge::sha256_of(host, merge::root_exe(&inc)?)?;
+    merge::allow_rule(&inc, &now, seen)
+}
+
+/// `rule` added to `allowlist.d/custom.toml` beside `config`, by rename.
+fn write_allow(config: &Path, rule: &str) -> Result<PathBuf, String> {
+    let d = config
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .join("allowlist.d");
+    std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    let p = d.join("custom.toml");
+    let existing = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
+    let text = merge::add_rule(&existing, rule).map_err(|e| format!("{}: {e}", p.display()))?;
+    let tmp = d.join(format!(".custom.toml.{}", std::process::id()));
+    let w = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &p)
+    };
+    w().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", p.display())
+    })?;
+    Ok(p)
+}
+
+/// `incidents merge`, for a caller whose effective uid is `euid`, with
+/// the box `alive` or not. What to print and the exit code.
+fn merge(config: &Path, a: &MergeArgs, euid: u32, alive: bool) -> Result<(String, u8), String> {
+    let id = &a.id;
+    if euid != 0 {
+        return Err("incidents merge must run as root: it writes to the host".into());
+    }
+    if alive {
+        return Err(format!(
+            "the box of {id} is still running; kill it first (aegisctl incidents kill {id})"
+        ));
+    }
+    let dir = incident(config, id)?;
+    let b = boxfs::open_box(&dir.join("box")).map_err(no_box(id))?;
+    let (up, mounts, seeded) = boxfs::load_at(b.as_fd()).map_err(no_box(id))?;
+    let job = aegis_proto::boxed::read_job(b.as_fd(), "job.json")?;
+    let w = boxfs::walk(&up, &mounts, &seeded, Path::new("/"));
+    merge::mergeable(&w)?;
+    let host = merge::Host::open(Path::new("/"))?;
+    let rule = if a.allow {
+        Some(allow(&dir, b.as_fd(), host.fd())?)
+    } else {
+        None
+    };
+    let paths = |v: &[OsString]| v.iter().map(|p| p.as_bytes().to_vec()).collect();
+    let none = !a.approve_all && a.approve.is_empty();
+    let approve = if a.approve_all || (none && a.dry_run) {
+        Approve::All
+    } else if none {
+        Approve::None
+    } else {
+        Approve::Paths(paths(&a.approve))
+    };
+    let opts = Opts {
+        allow_privileged: a.allow_privileged,
+        confirmed_conflicts: paths(&a.confirm),
+    };
+    let interactive = none && !a.dry_run && std::io::stdin().is_terminal();
+    let mut ask = prompt;
+    let ask: Option<&mut dyn FnMut(&Step) -> Answer> =
+        if interactive { Some(&mut ask) } else { None };
+    let base = job.baseline_unix_ns;
+    if a.dry_run {
+        let mut o = merge::run(&w, &host, base, &approve, &opts, ask, Run::DryRun);
+        if none {
+            o += "Nothing is approved yet, so this is every change, as --approve-all would merge it.\n";
+        }
+        if let Some(r) = &rule {
+            o += &format!("--allow would add to allowlist.d/custom.toml:\n{r}");
+        }
+        return Ok((o, 0));
+    }
+    let mut log = open_log(b.as_fd())?;
+    let mut relabel = restorecon;
+    let mut exec = |s: &[Step]| merge::execute(s, &up, host.fd(), &mut log, &mut relabel);
+    let mut out = merge::run(
+        &w,
+        &host,
+        base,
+        &approve,
+        &opts,
+        ask,
+        Run::Execute(&mut exec),
+    );
+    if rule.is_none() {
+        return Ok((out, 0));
+    }
+    // Hashed again: the merge may have just replaced it.
+    match allow(&dir, b.as_fd(), host.fd()).and_then(|r| write_allow(config, &r)) {
+        Ok(p) => {
+            out += &format!(
+                "Added a pin for the root executable to {}.\nReload aegisd to use it: systemctl reload aegisd\n",
+                p.display()
+            );
+            Ok((out, 0))
+        }
+        Err(e) => {
+            out += &format!("Not allowlisted: {e}\n");
+            Ok((out, 1))
+        }
+    }
+}
+
+/// How many changes in the box open at `b` aren't merged, in words.
+fn count_unmerged(b: BorrowedFd) -> String {
+    match boxfs::load_at(b) {
+        Ok((up, m, s)) => {
+            let w = boxfs::walk_paths(&up, &m, &s, Path::new("/"));
+            let log = boxfs::merge_log(b).ok().flatten().unwrap_or_default();
+            let n = merge::unmerged(&w, &log);
+            format!(
+                "{}{n} unmerged change{}",
+                if w.cut { "at least " } else { "" },
+                if n == 1 { "" } else { "s" }
+            )
+        }
+        Err(e) if e == "has no box" => "no image".into(),
+        Err(e) => format!("an unknown number of unmerged changes ({e})"),
+    }
+}
+
+/// `incidents discard`: deletes `box/` once `yes`, or once `confirm`
+/// says so, having said how much of it was never merged (`count`).
+fn discard(
+    config: &Path,
+    id: &str,
+    euid: u32,
+    alive: bool,
+    yes: bool,
+    confirm: &mut dyn FnMut(&str) -> bool,
+    count: &dyn Fn(BorrowedFd) -> String,
+) -> Result<String, String> {
+    if euid != 0 {
+        return Err("incidents discard must run as root".into());
+    }
+    if alive {
+        return Err(format!(
+            "the box of {id} is still running; kill it first (aegisctl incidents kill {id})"
+        ));
+    }
+    let bdir = incident(config, id)?.join("box");
+    if std::fs::symlink_metadata(&bdir).is_err() {
+        return Err(format!("{id} has no box"));
+    }
+    let what = {
+        let b = boxfs::open_box(&bdir)?;
+        if boxfs::mounted_upper(b.as_fd())?.is_some() {
+            return Err(format!(
+                "box/upper is still mounted; `aegisctl incidents kill {id}` takes the box down"
+            ));
+        }
+        format!("the box of {id}, with {}", count(b.as_fd()))
+    };
+    if !yes && !confirm(&what) {
+        return Err(format!("not deleted: {what}. Run with --yes to delete it"));
+    }
+    std::fs::remove_dir_all(&bdir).map_err(|e| format!("{}: {e}", bdir.display()))?;
+    Ok(format!("Deleted {what}.\n"))
+}
+
+/// Asks on the terminal before a discard; never without one.
+fn confirm_discard(what: &str) -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprint!("Delete {}? [y/N] ", render::clean(what));
+    let mut l = String::new();
+    std::io::stdin().read_line(&mut l).is_ok() && merge::answer(&l) == Answer::Yes
+}
+
 /// JSON for stdout: pretty, and with nothing a terminal would act on.
 fn json_text(v: &Value) -> String {
     aegis_proto::clean_json(&serde_json::to_string_pretty(v).unwrap_or_default()) + "\n"
@@ -281,7 +601,9 @@ fn run(cli: &Cli) -> Result<(String, u8), String> {
             | Inc::Kill { id: i }
             | Inc::Pcap { id: i }
             | Inc::Stix { id: i }
-            | Inc::Diff { id: i },
+            | Inc::Diff { id: i }
+            | Inc::Merge(MergeArgs { id: i, .. })
+            | Inc::Discard { id: i, .. },
         ) if !aegis_proto::is_incident_id(i) => {
             return Err(format!(
                 "{i} is not an incident id (AEG-YYYYMMDD-HHMMSS- and 16 hex digits)"
@@ -291,6 +613,26 @@ fn run(cli: &Cli) -> Result<(String, u8), String> {
             // SAFETY: no arguments, no memory.
             let euid = unsafe { libc::geteuid() };
             return diff(&cli.config, id, euid, cli.json).map(|o| (o, 0));
+        }
+        Cmd::Incidents(Inc::Merge(a)) => {
+            // SAFETY: no arguments, no memory.
+            let euid = unsafe { libc::geteuid() };
+            return merge(&cli.config, a, euid, boxfs::box_alive(&a.id));
+        }
+        Cmd::Incidents(Inc::Discard { id, yes }) => {
+            // SAFETY: no arguments, no memory.
+            let euid = unsafe { libc::geteuid() };
+            let alive = boxfs::box_alive(id);
+            return discard(
+                &cli.config,
+                id,
+                euid,
+                alive,
+                *yes,
+                &mut confirm_discard,
+                &count_unmerged,
+            )
+            .map(|o| (o, 0));
         }
         Cmd::Incidents(Inc::Show { id: i }) => {
             id = i.clone();
@@ -478,6 +820,109 @@ mod tests {
         std::fs::create_dir_all(inc.join(ID).join("box")).unwrap();
         let e = diff(&c, ID, 0, false).unwrap_err();
         assert!(e.contains("has no box"), "{e}");
+    }
+
+    fn merge_args(id: &str) -> MergeArgs {
+        MergeArgs {
+            id: id.into(),
+            dry_run: false,
+            approve: Vec::new(),
+            approve_all: true,
+            allow_privileged: false,
+            confirm: Vec::new(),
+            allow: false,
+        }
+    }
+
+    #[test]
+    fn merge_refuses_a_live_box() {
+        let (c, inc) = incidents_fx("merge-live");
+        let b = inc.join(ID).join("box");
+        std::fs::create_dir_all(&b).unwrap();
+        let e = merge(&c, &merge_args(ID), 0, true).unwrap_err();
+        assert!(
+            e.contains("still running") && e.contains("incidents kill"),
+            "{e}"
+        );
+        let e = merge(&c, &merge_args(ID), 1000, false).unwrap_err();
+        assert!(e.contains("must run as root"), "{e}");
+        assert_eq!(std::fs::read_dir(&b).unwrap().count(), 0, "nothing written");
+        let e = merge(&c, &merge_args(ID), 0, false).unwrap_err();
+        assert!(e.contains("has no box"), "{e}");
+    }
+
+    fn no_count(_: BorrowedFd) -> String {
+        panic!("counted a box it shouldn't have")
+    }
+
+    #[test]
+    fn discard_refuses_a_live_box() {
+        let (c, inc) = incidents_fx("discard-live");
+        let b = inc.join(ID).join("box");
+        std::fs::create_dir_all(&b).unwrap();
+        let mut never = |_: &str| -> bool { panic!("asked") };
+        let e = discard(&c, ID, 0, true, true, &mut never, &no_count).unwrap_err();
+        assert!(e.contains("still running"), "{e}");
+        let e = discard(&c, ID, 1000, false, true, &mut never, &no_count).unwrap_err();
+        assert!(e.contains("must run as root"), "{e}");
+        assert!(b.is_dir());
+    }
+
+    #[test]
+    fn discard_names_the_unmerged_count_and_removes_box_only_after_yes() {
+        let (c, inc) = incidents_fx("discard");
+        let b = inc.join(ID).join("box");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("upper.img"), "img").unwrap();
+        let count = |_: BorrowedFd| "3 unmerged changes".to_string();
+        let mut asked = Vec::new();
+        let mut no = |w: &str| {
+            asked.push(w.to_string());
+            false
+        };
+        let e = discard(&c, ID, 0, false, false, &mut no, &count).unwrap_err();
+        assert!(
+            e.contains("3 unmerged changes") && e.contains("--yes"),
+            "{e}"
+        );
+        assert!(asked[0].contains("3 unmerged changes"), "{asked:?}");
+        assert!(b.join("upper.img").is_file(), "kept without a yes");
+        let mut yes = |_: &str| true;
+        let o = discard(&c, ID, 0, false, false, &mut yes, &count).unwrap();
+        assert!(o.contains("3 unmerged changes"), "{o}");
+        assert!(!b.exists());
+        assert!(inc.join(ID).is_dir(), "only box/ goes");
+        // --yes asks nothing.
+        std::fs::create_dir_all(&b).unwrap();
+        let mut never = |_: &str| -> bool { panic!("asked") };
+        discard(&c, ID, 0, false, true, &mut never, &count).unwrap();
+        assert!(!b.exists());
+        let e = discard(&c, ID, 0, false, true, &mut never, &count).unwrap_err();
+        assert!(e.contains("has no box"), "{e}");
+    }
+
+    #[test]
+    fn allow_adds_to_custom_toml_beside_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let (c, _) = incidents_fx("allow");
+        let h = "ab".repeat(32);
+        let rule = |exe: &str| {
+            let inc = json!({"root": {"exe": exe}, "evidence": [{"signal": "egress_scan"}]});
+            merge::allow_rule(&inc, &h, Some(&h)).unwrap()
+        };
+        let p = write_allow(&c, &rule("/opt/a")).unwrap();
+        assert_eq!(p, c.parent().unwrap().join("allowlist.d/custom.toml"));
+        write_allow(&c, &rule("/opt/b")).unwrap();
+        let t: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(t["allowlist"]["scan_binaries"].as_array().unwrap().len(), 2);
+        let m = std::fs::metadata(&p).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o644);
+        let n = std::fs::read_dir(p.parent().unwrap()).unwrap().count();
+        assert_eq!(n, 1, "no temporary left");
+        // A file that doesn't parse is left alone.
+        std::fs::write(&p, "[allowlist\n").unwrap();
+        assert!(write_allow(&c, &rule("/opt/c")).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "[allowlist\n");
     }
 
     #[test]

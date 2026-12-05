@@ -353,6 +353,7 @@ whatever bytes it's handed:
 | `box_mountinfo` | a tree's mountinfo into `parse`, `plan` and `record` |
 | `box_ca` | the honeypot's `ca.pem` into `seed::parse`, as a box is seeded |
 | `upper_walk` | a box's upper layer, built from the bytes, into `walk` |
+| `merge_plan` | a walk and a host, built from the bytes, into `merge::plan` |
 
 The fuzz crate sits outside the workspace, because cargo-fuzz needs
 nightly. Its `rust-toolchain.toml` pins the same nightly the image

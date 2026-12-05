@@ -162,3 +162,10 @@ path = "fuzz_targets/upper_walk.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "merge_plan"
+path = "fuzz_targets/merge_plan.rs"
+test = false
+doc = false
+bench = false

@@ -1,9 +1,9 @@
 # aegisctl
 
 `aegisctl` asks a running aegisd what it has seen, and checks whether a
-host can run aegisd at all. Every command except `preflight` and
-`incidents diff` talks to the daemon over its control socket, which
-only root can use.
+host can run aegisd at all. Every command except `preflight`,
+`incidents diff`, `incidents merge` and `incidents discard` talks to
+the daemon over its control socket, which only root can use.
 
 ```text
 aegisctl [--socket <path>] [--config <path>] [--json] <command>
@@ -15,8 +15,9 @@ aegisctl [--socket <path>] [--config <path>] [--json] <command>
   `/run/aegis-v2/aegisd.sock`.
 - `--json`: print JSON instead of a table.
 - `--config <path>` (from v0.4.0): aegisd's config, read only for
-  `[incidents] dir`, which `incidents diff` and the box section of
-  `incidents show` need. Default `/etc/aegis-v2/config.toml`; without
+  `[incidents] dir`, which `incidents diff`, `merge`, `discard` and the
+  box section of `incidents show` need. `merge --allow` writes to the
+  `allowlist.d` beside it. Default `/etc/aegis-v2/config.toml`; without
   one, the default directory, `/var/lib/aegis-v2/incidents`.
 - `--help`, `--version`.
 
@@ -30,7 +31,10 @@ aegisctl [--socket <path>] [--config <path>] [--json] <command>
 | 1    | an error (printed to stderr), or a preflight `FAIL`  |
 | 2    | preflight only: warnings, no failures                |
 
-A refused `incidents release` or `incidents kill` is an error too.
+A refused `incidents release` or `incidents kill` is an error too, and
+so is any refusal from `incidents merge` or `incidents discard`. A
+merge that ran but whose `--allow` couldn't be written exits 1 after
+printing what it merged.
 
 ## `status`
 
@@ -259,7 +263,7 @@ box
   state      running
   image      14.2 MiB used of 499.6 MiB
   changes    6 paths; `aegisctl incidents diff <id>` lists them
-  merge log  none
+  merge log  2 merged, 1 skipped, 1 conflict
 ```
 
 `state` is the box scope's own word: `running`, `frozen` (its run
@@ -272,8 +276,10 @@ the image read-only. `changes` counts the paths
 [`incidents diff`](#incidents-diff-id) would list, and says when that
 walk was cut short. It reads no file to get there, so it can't tell a
 modified file from one whose bytes are the same; `diff` does that.
-`merge log` is the
-number of lines in `box/merge.log`, or `none`. A migration that failed
+`merge log` adds up `box/merge.log`: the
+operations [`incidents merge`](#incidents-merge-id) carried out, the
+paths it skipped, the conflicts, and any that failed; `none` before
+the first merge. A migration that failed
 before the box existed shows `no box image`. The section is text only:
 `--json` is `incident.json` as before.
 
@@ -509,6 +515,67 @@ itself`. An incident that was never boxed, or whose migration failed
 before the box was built, gets `<id> has no box`. An image that isn't
 a regular file owned by root, or that group or others can write, isn't
 mounted.
+
+## `incidents merge <id>`
+
+From v0.4.0. Root only.
+
+```text
+aegisctl incidents merge <id> [--dry-run] [--approve <path>...] [--approve-all]
+    [--allow-privileged] [--confirm <path>...] [--allow]
+```
+
+Puts the changes you approve from a dead box onto the host, and logs
+each one to `box/merge.log`. [Merging and discarding a box](merge.md)
+walks through it.
+
+- `--dry-run`: print the operations, change nothing. With no approvals,
+  it shows what `--approve-all` would do.
+- `--approve <path>...`: merge the changes at these host paths.
+- `--approve-all`: merge every change. Can't be used with `--approve`.
+- `--allow-privileged`: let setuid, setgid and file capabilities
+  through.
+- `--confirm <path>...`: merge these approved paths although they
+  conflict: the host's copy changed since the quarantine, or the box
+  made one where the host now has one.
+- `--allow`: also add an allowlist pin for the incident's root
+  executable to `allowlist.d/custom.toml`, and print the reload line.
+
+With neither `--approve` nor `--approve-all`, and a terminal on stdin,
+merge asks about each operation: `y`, `n` or `q`. Without a terminal,
+nothing is approved.
+
+Each line of output is one operation, `write`, `mkdir`, `symlink` or
+`delete`, or a skip, `skip`, `conflict` or `failed`, then the host path,
+escaped as `diff` escapes it, and why. A real run ends with
+`<n> done, <m> skipped` and the lines of anything that failed or
+changed under it.
+
+It refuses, changing nothing:
+
+- a box that's still running: `the box of <id> is still running; kill
+  it first (aegisctl incidents kill <id>)`;
+- an image whose log wasn't replayed, or a box `diff` couldn't walk all
+  of;
+- with `--allow`, an executable that no longer hashes to what the box
+  saw, or a box that recorded no hash.
+
+`--json` doesn't change its output.
+
+## `incidents discard <id>`
+
+From v0.4.0. Root only.
+
+```sh
+sudo aegisctl incidents discard AEG-20261019-093000-0123456789abcdef --yes
+```
+
+Deletes the incident's `box/` directory, the image included, and
+prints `Deleted the box of <id>, with <n> unmerged changes.` Without
+`--yes` it says that first and asks; with no terminal and no `--yes`,
+it refuses. "Unmerged" counts the changes `box/merge.log` doesn't
+record as merged. It refuses a box that's still running, and one whose
+image is still mounted at `box/upper`.
 
 ## `incidents release <id>`
 

@@ -13,3 +13,5 @@ aegis-proto = { path = "../aegis-proto" }
 serde_json = { workspace = true }
 libc = "0.2"
 serde = { workspace = true }
+sha2 = { workspace = true }
+toml = { workspace = true, features = ["display"] }

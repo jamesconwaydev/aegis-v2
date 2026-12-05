@@ -507,8 +507,7 @@ pub fn box_section(id: &str, b: &BoxView) -> String {
     };
     let merge = match &b.merge_log {
         Ok(None) => "none".into(),
-        Ok(Some(1)) => "1 entry".into(),
-        Ok(Some(n)) => format!("{n} entries"),
+        Ok(Some(l)) => l.to_string(),
         Err(e) => e.clone(),
     };
     let rows = [
@@ -600,6 +599,7 @@ mod tests {
             device: false,
             setid: false,
             fcaps: false,
+            src: Vec::new(),
         }
     }
 
@@ -618,14 +618,19 @@ mod tests {
             state: "running",
             image: Ok((12 << 20, 512 << 20)),
             changes: Ok(w.clone()),
-            merge_log: Ok(Some(3)),
+            merge_log: Ok(Some(aegisctl::merge::LogSummary {
+                merged: 2,
+                skipped: 1,
+                conflicts: 1,
+                failed: 0,
+            })),
         };
         let o = box_section("AEG-1", &b);
         assert_eq!(
             o,
             "\nbox\n  state      running\n  image      12.0 MiB used of 512.0 MiB\n  \
              changes    4 paths; `aegisctl incidents diff AEG-1` lists them\n  \
-             merge log  3 entries\n"
+             merge log  2 merged, 1 skipped, 1 conflict\n"
         );
         let cut = BoxView {
             state: "ended",

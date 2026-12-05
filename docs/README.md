@@ -26,6 +26,8 @@ something later releases will add, it says so and links to the
 - [Telemetry](telemetry.md): the journald, JSON-lines and OTLP outputs,
   field by field.
 - [aegisctl](aegisctl.md): every command, flag and exit code.
+- [Merging and discarding a box](merge.md): putting what a boxed tree
+  wrote back on the host, path by path, or deleting it.
 - [SELinux](selinux.md): the `aegisd_t` and `aegis_honeypot_t` domains
   and the one boolean.
 

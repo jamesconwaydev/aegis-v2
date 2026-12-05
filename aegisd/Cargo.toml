@@ -35,6 +35,8 @@ cargo_metadata = { workspace = true }
 aegis-ebpf = { path = "../aegis-ebpf" }
 
 [dev-dependencies]
+# merge --allow's drop-in must load here.
+aegisctl = { path = "../aegisctl" }
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
