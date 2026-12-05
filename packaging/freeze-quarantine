@@ -2,15 +2,25 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # aegisd.service runs this whenever aegisd stops, crashes included. A
-# tree aegisd observes in honeypot mode runs unfrozen, held by programs
-# that end with aegisd, so it is frozen here. aegisd lists each such
-# scope in this directory. A released tree stays in the quarantine
-# slice too, but is never listed, so it keeps running.
+# tree aegisd observes in honeypot mode, a tree criu is dumping into a
+# box, and a tree's copy running in a box run unfrozen or may be thawed,
+# held by programs that end with aegisd, so they are frozen here. aegisd
+# lists each such scope in this directory: a -q scope for the first two,
+# a -b scope for the last. A released tree stays in the quarantine slice
+# too, but is never listed, so it keeps running.
 dir=/var/lib/aegis-v2/observing
 [ -d "$dir" ] || exit 0
-for f in "$dir"/aegis-incident-*-q.scope; do
+for f in "$dir"/aegis-incident-*-q.scope "$dir"/aegis-incident-*-b.scope; do
     [ -e "$f" ] || continue
     unit=${f##*/}
     systemctl freeze -- "$unit" || echo "freeze-quarantine: could not freeze $unit" >&2
+done
+# Then the box helper of each listed -q scope, if one runs: its stop
+# freezes the tree again and kills criu, which may thaw it.
+for f in "$dir"/aegis-incident-*-q.scope; do
+    [ -e "$f" ] || continue
+    id=${f##*/aegis-incident-}
+    id=${id%-q.scope}
+    systemctl stop -- "aegis-box@$id.service" || echo "freeze-quarantine: could not stop aegis-box@$id.service" >&2
 done
 exit 0

@@ -28,6 +28,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   isn't scored while that migration runs; any other criu is. To kill an
   original that outlives its cutover, aegisd's unit keeps `CAP_KILL`
   and its SELinux policy allows `sigkill` on every domain, nothing more.
+- A box now ends without killing anything: at the end of
+  `auto_expire_seconds`, at its `memory.high` plus a quarter, or at the
+  next tick after a reload to `filesystem = "refuse"` or audit mode,
+  aegisd freezes it and records why. `incidents kill` kills a box and
+  tears it down, leaving its image; `incidents release` refuses a boxed
+  incident. aegisd freezes running boxes when it stops, and so does
+  `freeze-quarantine` after a crash, which also freezes a tree criu is
+  dumping and stops its helper; at start aegisd settles each box by
+  what is still alive, and never lets one run again.
 
 ### Security
 

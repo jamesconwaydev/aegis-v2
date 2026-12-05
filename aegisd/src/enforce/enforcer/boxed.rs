@@ -22,7 +22,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use aegis_proto::boxed::{read_capped, read_result, BoxResult, Job, JobOp, Proc, Stage};
+use aegis_proto::boxed::{read_capped, read_job, read_result, BoxResult, Job, JobOp, Proc, Stage};
 use anyhow::{anyhow, Context, Result};
 
 use super::honeypot::{cgroup_dir, pick_addr};
@@ -60,6 +60,24 @@ const CHANGED: &str = "tree changed during migration";
 const THAWED: &str = "original not frozen at cutover";
 /// The detail on a cutover whose kill hasn't landed yet.
 const PENDING: &str = "kill sent, original not yet gone";
+/// Why a box was frozen (`box_close`): its window passed, it grew past
+/// its memory bound, aegisd restarted while it ran, or the box was
+/// switched off.
+const WINDOW: &str = "window ended";
+const MEMORY: &str = "memory bound";
+const RESTARTED: &str = "aegisd restarted";
+const MODE_CHANGED: &str = "filesystem mode changed";
+const AUDIT: &str = "audit mode";
+/// The detail on a `box_close` for a box found empty at start, its
+/// original gone too: nothing of the tree is left.
+const GONE: &str = "gone";
+/// The detail on a box found populated at start, its originals dead,
+/// though it was never armed nor its original sent a kill: the copy
+/// was never checked, and an admin decides.
+const UNVERIFIED: &str = "unverified: the original died before its kill";
+/// The detail on a cutover stopped because the arm couldn't be recorded
+/// before the kill.
+const UNRECORDED: &str = "not on the record before the kill";
 
 /// The helper, one run per incident: `aegis-box@<id>.service`.
 pub trait Helper: Send {
@@ -172,6 +190,8 @@ pub struct Reads {
     /// Every tgid with a process or thread in a cgroup directory or
     /// below it; None if any of it can't be read.
     pub members: fn(&str) -> Option<Vec<u32>>,
+    /// A cgroup directory's `memory.current`, in bytes.
+    pub memory: fn(&str) -> Option<u64>,
 }
 
 impl Default for Reads {
@@ -186,6 +206,10 @@ impl Default for Reads {
             gone: original_gone,
             kill: kill_original,
             start: |t| crate::pipeline::proc_stat(t).map(|s| s.1),
+            memory: |d| {
+                let s = std::fs::read_to_string(format!("{d}/memory.current")).ok()?;
+                s.trim().parse().ok()
+            },
         }
     }
 }
@@ -403,9 +427,32 @@ pub(super) struct Migration {
 }
 
 /// A box whose scope is armed: waiting on its cutover, or cut over.
+/// After a restart nothing is armed (the policy died with the last
+/// aegisd), and `cgroup_id` is 0.
 pub(super) struct Armed {
     pub(super) job: Job,
     pub(super) cgroup_id: u64,
+    /// When the copies were let run; None while they are stopped or
+    /// frozen. Expiry and the memory bound watch only a running box.
+    pub(super) opened: Option<Instant>,
+    /// Why the cutover must leave the copies frozen, never let them run:
+    /// aegisd restarted, or the box was switched off, while it waited.
+    pub(super) stay: Option<&'static str>,
+    /// A freeze that failed and is tried again every tick, and why it
+    /// was asked for: until it lands the box may run unwatched.
+    pub(super) must_freeze: Option<&'static str>,
+}
+
+impl Armed {
+    fn new(job: Job, cgroup_id: u64) -> Self {
+        Self {
+            job,
+            cgroup_id,
+            opened: None,
+            stay: None,
+            must_freeze: None,
+        }
+    }
 }
 
 /// A tree that may be boxed: its job, and what the plan found.
@@ -418,6 +465,41 @@ pub(super) struct Plan {
 /// its -q scope is gone, and a newcomer starts a fresh one.
 pub(super) fn was_cut_over(acts: &[ActionRecord]) -> bool {
     acts.iter().any(|a| a.ok && a.kind == "box_cutover")
+}
+
+/// Whether the original may have been sent its kill: the box was armed,
+/// and recorded so, just before the kill, and no abort followed.
+fn kill_sent(acts: &[ActionRecord]) -> bool {
+    acts.iter().any(|a| a.ok && a.kind == "box_arm")
+        && !acts.iter().any(|a| {
+            a.kind == "box_cutover"
+                && matches!(a.detail.as_deref(), Some(CHANGED | THAWED | UNRECORDED))
+        })
+}
+
+/// Whether the incident has a box that hasn't ended: tried for one, and
+/// neither returned to the floor (a failed stage, arm or abort) nor found
+/// gone. A box an admin killed ends with the incident.
+fn box_live(acts: &[ActionRecord]) -> bool {
+    let Some(i) = acts.iter().position(|a| a.ok && a.kind == "box") else {
+        return false;
+    };
+    !acts[i + 1..].iter().any(|a| {
+        let floor = !a.ok
+            && (matches!(
+                a.kind.as_str(),
+                "box"
+                    | "box_check"
+                    | "box_build"
+                    | "box_dump"
+                    | "box_restore"
+                    | "box_verify"
+                    | "box_timeout"
+                    | "box_arm"
+            ) || (a.kind == "box_cutover"
+                && matches!(a.detail.as_deref(), Some(CHANGED | THAWED | UNRECORDED))));
+        floor || (a.ok && a.kind == "box_close" && a.detail.as_deref() == Some(GONE))
+    })
 }
 
 /// Whether a box was opened and nothing has ended it since.
@@ -829,6 +911,13 @@ impl Enforcer {
             .filter_map(|k| self.holds.dumping(*k, Some(pid)).err())
             .map(|e| format!("{e:#}"))
             .collect();
+        // From here criu may thaw -q: if aegisd dies, ExecStopPost must
+        // freeze it and stop the helper. Unmarked when the migration ends.
+        if errs.is_empty() {
+            if let Err(e) = self.mark(&q) {
+                errs.push(format!("{e:#}"));
+            }
+        }
         if errs.is_empty() {
             let told = OpenOptions::new()
                 .write(true)
@@ -849,6 +938,7 @@ impl Enforcer {
             }
         }
         // Every member back to plain, whichever failed.
+        self.unmark(&q);
         for k in keys {
             let _ = self.holds.dumping(*k, None);
         }
@@ -931,6 +1021,7 @@ impl Enforcer {
         let Some(m) = self.migrating.remove(id) else {
             return eprintln!("aegisd: {id}: a box result with no migration under way; ignored");
         };
+        self.unmark(&q_unit(id));
         let b = b_unit(id);
         if let Some(c) = m.criu {
             self.dumpers_mut().remove(&c);
@@ -1058,7 +1149,7 @@ impl Enforcer {
             let why = anyhow!("{b} still has processes; left armed, killed again each tick");
             acts.push(act("box_close", Some(&b), vec![], Err(why)));
             let cgroup_id = armed.unwrap_or(0);
-            self.draining.insert(id.into(), Armed { job, cgroup_id });
+            self.draining.insert(id.into(), Armed::new(job, cgroup_id));
             return acts;
         }
         acts.extend(self.box_emptied(id, &job, armed.unwrap_or(0)));
@@ -1176,10 +1267,7 @@ impl Enforcer {
             acts.extend(self.take_down(id, &job, Some(r.cgroup_id), job.keep_images));
             return self.finish(id, acts, None);
         }
-        let armed = Armed {
-            job,
-            cgroup_id: r.cgroup_id,
-        };
+        let armed = Armed::new(job, r.cgroup_id);
         // Something in the scope the dump never saw (a late newcomer)
         // would die with the original and have no copy: no cutover.
         // Unreadable counts as changed: the original is still at the floor.
@@ -1190,6 +1278,14 @@ impl Enforcer {
         if !matches!(self.sys.is_frozen(QUARANTINE_SLICE, &q), Ok(true)) {
             let why = format!("{q} wasn't frozen just before its kill");
             return self.abort_cutover(id, armed, why, THAWED, acts);
+        }
+        // On the record before the kill, so a restart from here on
+        // knows the original may have been sent it (`kill_sent`). A record
+        // that can't be written stops the cutover at the floor.
+        self.finish(id, std::mem::take(&mut acts), None);
+        if self.unsaved.contains_key(id) {
+            let why = "the incident's record could not be written".to_string();
+            return self.abort_cutover(id, armed, why, UNRECORDED, acts);
         }
         // From here the box is never killed because this kill hasn't
         // landed: it may have signalled part of the tree.
@@ -1328,12 +1424,23 @@ impl Enforcer {
                 }
             }
         }
-        acts.push(act(
-            "box_open",
-            Some(&b),
-            vec![],
-            self.sys.cont(&b).map(|()| None),
-        ));
+        let mut armed = armed;
+        // A restart, or the box switched off, while the cutover waited:
+        // the copy is the process now, but it is never let run.
+        match armed.stay.or_else(|| self.switched_off()) {
+            Some(why) => {
+                let c = self.close_acts(id, &armed.job, why);
+                if !c[0].ok {
+                    armed.must_freeze = Some(why);
+                }
+                acts.extend(c);
+            }
+            None => {
+                let r = self.sys.cont(&b);
+                armed.opened = r.is_ok().then(Instant::now);
+                acts.push(act("box_open", Some(&b), vec![], r.map(|()| None)));
+            }
+        }
         self.boxed.insert(id.into(), armed);
         self.finish(id, acts, None);
     }
@@ -1424,16 +1531,20 @@ impl Enforcer {
 
     /// Why a release must be refused for the box's sake, if it must.
     pub(super) fn box_refusal(&self, id: &str, prior: &[ActionRecord]) -> Option<String> {
+        // Once criu was let run the original may carry its code: wait for
+        // the helper's word on that. Before, `release` ends the migration.
         if self.migrating.contains_key(id) {
             return Some(format!(
-                "{id} is being moved into a box; try again once that has ended"
+                "{id} is being moved into a box and criu has run on it; try again once \
+                 that has ended, or kill it"
             ));
         }
         let kill_sent = self.pending.contains_key(id)
             || self.killing.contains_key(id)
-            || prior
-                .iter()
-                .any(|a| a.kind == "box_cutover" && (a.ok || a.detail.as_deref() == Some(PENDING)));
+            || prior.iter().any(|a| {
+                a.kind == "box_cutover"
+                    && (a.ok || matches!(a.detail.as_deref(), Some(PENDING | UNVERIFIED)))
+            });
         if kill_sent {
             let q = q_unit(id);
             let left = if matches!(self.sys.is_populated(QUARANTINE_SLICE, &q), Ok(true)) {
@@ -1443,8 +1554,8 @@ impl Enforcer {
             };
             if left.is_empty() {
                 return Some(format!(
-                    "{id}: its original was sent its kill at cutover, so there is nothing on \
-                     the host to release; kill it instead"
+                    "{id}: its original was sent its kill at cutover, so there is no host \
+                     process to release: kill it, then merge or discard its box's changes"
                 ));
             }
             let n: Vec<String> = left.iter().map(u32::to_string).collect();
@@ -1457,7 +1568,7 @@ impl Enforcer {
         }
         let parasite = prior
             .iter()
-            .any(|a| a.kind.starts_with("box_") && a.detail.as_deref() == Some(NOT_RESUMABLE));
+            .any(|a| a.kind.starts_with("box") && a.detail.as_deref() == Some(NOT_RESUMABLE));
         if parasite {
             return Some(format!(
                 "{id}: criu was stopped partway, so the original may still hold its code \
@@ -1485,6 +1596,9 @@ impl Enforcer {
             k.detail = Some("killed".into());
             acts.push(k);
         }
+        if a.opened.is_some() {
+            acts.extend(self.honeypot_closed(id, &a.job, "killed"));
+        }
         // An original outside -q (one that left it) is killed by pid.
         let alive = self.alive_originals(&a.job);
         self.kill_alive(id, &alive);
@@ -1498,6 +1612,464 @@ impl Enforcer {
     }
 }
 
+/// A box's life after it opens (§4.2 step 13, §4.5, §4.9, §4.10): frozen
+/// at the end of its window, past its memory bound, or when the box is
+/// switched off; never killed but by an admin; and, across a restart,
+/// resolved by which processes are alive.
+impl Enforcer {
+    /// Why boxes must stop now: the box switched off by a reload, or
+    /// aegisd back in audit mode.
+    fn switched_off(&self) -> Option<&'static str> {
+        if !self.enforcing.load(Ordering::Relaxed) {
+            Some(AUDIT)
+        } else if self.box_settings().is_none() {
+            Some(MODE_CHANGED)
+        } else {
+            None
+        }
+    }
+
+    /// The box's scope frozen, as a quarantined tree is. The record keeps
+    /// the outcome in `box_close`, never a `freeze`, which would read as
+    /// the original's.
+    fn freeze_box(&self, id: &str) -> Result<()> {
+        let a = self.freeze(&b_unit(id));
+        if a.ok {
+            Ok(())
+        } else {
+            Err(anyhow!(a.error.unwrap_or_default()))
+        }
+    }
+
+    /// The incident's honeypot address freed, as an observation's is when
+    /// it ends; nothing in drop mode.
+    fn honeypot_closed(&mut self, id: &str, job: &Job, why: &str) -> Vec<ActionRecord> {
+        let Some(addr) = job.addr else {
+            return Vec::new();
+        };
+        self.closed.insert(addr, (id.into(), SystemTime::now()));
+        let mut a = act("honeypot_close", None, vec![], Ok(None));
+        a.detail = Some(why.into());
+        vec![a]
+    }
+
+    /// Ends a box's run: its scope frozen, a `box_close` saying why, its
+    /// stop marker gone once it is frozen. It stays armed, its overlay
+    /// intact; nothing in it is killed.
+    fn close_acts(&mut self, id: &str, job: &Job, why: &'static str) -> Vec<ActionRecord> {
+        let b = b_unit(id);
+        let r = self.freeze_box(id);
+        let frozen = r.is_ok();
+        let mut a = act("box_close", Some(&b), vec![], r.map(|()| None));
+        a.detail = Some(why.into());
+        let mut acts = vec![a];
+        if frozen {
+            self.unmark(&b);
+            acts.extend(self.honeypot_closed(id, job, why));
+        }
+        acts
+    }
+
+    /// On each tick: migrations stopped and boxes frozen if the box was
+    /// switched off; each running box frozen once its window has passed
+    /// or its `memory.current` reaches `memory.high` and a quarter more.
+    pub(super) fn tick_boxes(&mut self) {
+        let off = self.switched_off();
+        if let Some(why) = off {
+            let ids: Vec<String> = self.migrating.keys().cloned().collect();
+            for id in ids {
+                let (mut acts, resumable) = self.stop_migration(&id);
+                let mut a = act("box", None, vec![], Err(anyhow!("stopped: {why}")));
+                if !resumable {
+                    a.detail = Some(NOT_RESUMABLE.into());
+                }
+                acts.push(a);
+                self.finish(&id, acts, None);
+            }
+        }
+        self.refreeze_boxes();
+        let window = self.box_settings().map(|s| s.window);
+        let due: Vec<(String, &'static str)> = self
+            .boxed
+            .iter()
+            .filter_map(|(id, a)| {
+                let opened = a.opened?;
+                let high = u64::from(a.job.memory_high_mb) << 20;
+                let mem = || (self.reads.memory)(&cgroup_dir(&b_unit(id)));
+                let why = off
+                    .or_else(|| window.filter(|w| opened.elapsed() >= *w).map(|_| WINDOW))
+                    .or_else(|| (high > 0 && mem()? >= high + high / 4).then_some(MEMORY))?;
+                Some((id.clone(), why))
+            })
+            .collect();
+        for (id, why) in due {
+            let Some(job) = self.boxed.get(&id).map(|a| a.job.clone()) else {
+                continue;
+            };
+            let acts = self.close_acts(&id, &job, why);
+            if acts[0].ok {
+                if let Some(a) = self.boxed.get_mut(&id) {
+                    a.opened = None;
+                }
+            } else {
+                // Tried again next tick; on the record once.
+                let said = self.actions(&id).last().is_some_and(|l| {
+                    l.kind == "box_close" && !l.ok && l.detail.as_deref() == Some(why)
+                });
+                if said {
+                    eprintln!("aegisd: {id}: freezing its box: {:?}", acts[0].error);
+                    continue;
+                }
+            }
+            eprintln!("aegisd: {id}: {why}; its box frozen");
+            self.finish(&id, acts, None);
+        }
+    }
+
+    /// Freezes a box `a` the last aegisd left, or marks it to be tried
+    /// again every tick. A failure goes on the record once.
+    fn keep_frozen(&mut self, id: &str, a: &mut Armed) -> Vec<ActionRecord> {
+        let b = b_unit(id);
+        let why = a.stay.unwrap_or(RESTARTED);
+        match self.freeze_box(id) {
+            Ok(()) => {
+                self.unmark(&b);
+                a.must_freeze = None;
+                Vec::new()
+            }
+            Err(e) => {
+                a.must_freeze = Some(why);
+                let said = self
+                    .actions(id)
+                    .iter()
+                    .rev()
+                    .find(|x| x.kind == "box_close")
+                    .is_some_and(|x| !x.ok && x.detail.as_deref() == Some(why));
+                if said {
+                    eprintln!("aegisd: {id}: freezing {b}: {e:#}");
+                    return Vec::new();
+                }
+                let mut r = act("box_close", Some(&b), vec![], Err(e));
+                r.detail = Some(why.into());
+                vec![r]
+            }
+        }
+    }
+
+    /// On each tick: every box whose freeze failed, frozen again until it
+    /// is; the record says so once it lands.
+    fn refreeze_boxes(&mut self) {
+        let ids: Vec<String> = self
+            .pending
+            .iter()
+            .chain(self.boxed.iter())
+            .filter(|(_, a)| a.must_freeze.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let pending = self.pending.contains_key(&id);
+            let taken = if pending {
+                self.pending.remove(&id)
+            } else {
+                self.boxed.remove(&id)
+            };
+            let Some(mut a) = taken else {
+                continue;
+            };
+            let why = a.must_freeze.unwrap_or(RESTARTED);
+            let mut acts = self.keep_frozen(&id, &mut a);
+            if a.must_freeze.is_none() {
+                let mut r = act("box_close", Some(&b_unit(&id)), vec![], Ok(None));
+                r.detail = Some(why.into());
+                acts.push(r);
+            }
+            if pending {
+                self.pending.insert(id.clone(), a);
+            } else {
+                self.boxed.insert(id.clone(), a);
+            }
+            if !acts.is_empty() {
+                self.finish(&id, acts, None);
+            }
+        }
+    }
+
+    /// Ends a migration before the helper has answered: the tree's scope
+    /// frozen, the helper stopped (which kills criu; its own stop handler
+    /// freezes the scope too), the holds out of the dump state, and the
+    /// box killed and taken down. The original stays at the floor. Also
+    /// returns whether it may run again: only if criu was never let run,
+    /// or the helper said it left the original as it was.
+    pub(super) fn stop_migration(&mut self, id: &str) -> (Vec<ActionRecord>, bool) {
+        let Some(m) = self.migrating.remove(id) else {
+            return (Vec::new(), true);
+        };
+        if let Some(c) = m.criu {
+            self.dumpers_mut().remove(&c);
+        }
+        let mut acts = self.refreeze(id);
+        acts.extend(self.stop_helper(id));
+        acts.extend(self.refreeze(id));
+        let resumable =
+            m.criu.is_none() || self.read_answer(id).is_ok_and(|r| !r.ok && r.resumable);
+        // The helper is stopped and the scope frozen: ExecStopPost has
+        // nothing left to do for it.
+        self.unmark(&q_unit(id));
+        acts.extend(self.dump_off(&m));
+        acts.extend(self.take_down(id, &m.job, None, m.job.keep_images));
+        (acts, resumable)
+    }
+
+    /// At shutdown: every migration's helper stopped and its tree frozen
+    /// again, since the holds that kept criu to the dump end with aegisd.
+    /// The rest is the next start's (`resume_boxes`).
+    pub fn stop_at_exit(&mut self) {
+        let ids: Vec<String> = self.migrating.keys().cloned().collect();
+        for id in ids {
+            let mut acts = self.refreeze(&id);
+            if let Err(e) = self.helper.stop(&id) {
+                eprintln!("aegisd: {id}: stopping the helper at shutdown: {e:#}");
+            }
+            acts.extend(self.refreeze(&id));
+            if !acts.is_empty() {
+                self.finish(&id, acts, None);
+            }
+        }
+    }
+
+    /// The job a box was built with, for a restart or a kill after one:
+    /// `box/job.json` as aegisd wrote it if it still reads, and the
+    /// processes always from the record, which is what the gate trusts:
+    /// the dumped set once criu was let run, else every held process.
+    fn job_of(&self, id: &str, acts: &[ActionRecord]) -> Job {
+        let dumped = acts.iter().find(|a| {
+            a.ok && a.kind == "dumping" && a.detail.as_deref().is_some_and(|d| d.starts_with("on"))
+        });
+        let from: Vec<&ActionRecord> = match dumped {
+            Some(d) => vec![d],
+            None => acts.iter().filter(|a| a.kind == "hold").collect(),
+        };
+        let mut procs: Vec<Proc> = from
+            .iter()
+            .flat_map(|a| a.pids.iter().zip(&a.start_times))
+            .map(|(&tgid, &start_time_ns)| Proc {
+                tgid,
+                start_time_ns,
+            })
+            .collect();
+        procs.sort_by_key(|p| (p.tgid, p.start_time_ns));
+        procs.dedup();
+        let read = self
+            .box_dir(id)
+            .ok()
+            .and_then(|d| File::open(d).ok())
+            .and_then(|d| read_job(d.as_fd(), JOB).ok())
+            .filter(|j| j.incident == id);
+        let mut job = read.unwrap_or_else(|| Job {
+            op: JobOp::Migrate,
+            incident: id.into(),
+            root: Proc {
+                tgid: 0,
+                start_time_ns: 0,
+            },
+            procs: Vec::new(),
+            scope: q_unit(id),
+            network: "drop".into(),
+            addr: None,
+            tcp_port: 0,
+            dns_port: 0,
+            overlay_mb: 0,
+            memory_high_mb: 0,
+            max_tasks: 0,
+            // What can't be read isn't deleted.
+            keep_images: true,
+            baseline_unix_ns: 0,
+        });
+        job.op = JobOp::Migrate;
+        if let Some(r) = procs.first() {
+            job.root = *r;
+        }
+        job.procs = procs;
+        job
+    }
+
+    /// At start, before anything else runs (§4.10): each box the last
+    /// aegisd left, mid-migration or running, resolved by what is alive
+    /// now, not by what was recorded. The record says one thing only:
+    /// whether the original may have been sent its kill. Before that the
+    /// box is killed and the original stays at the floor; after it the
+    /// original is never let run and the copy is kept, frozen. A box is
+    /// never thawed, continued or armed again here.
+    pub fn resume_boxes(&mut self) {
+        let ids: Vec<String> = self
+            .store
+            .list()
+            .into_iter()
+            .map(|s| s.id)
+            .filter(|id| self.earlier_boot(id) == Some(false))
+            .collect();
+        for id in ids {
+            let prior = self.actions(&id);
+            if !box_live(&prior) || matches!(state(&prior), Some("thaw" | "kill" | "expired")) {
+                // Ended, but a box being emptied when aegisd stopped may
+                // still hold processes, unarmed now: frozen, then killed
+                // until it empties, as before.
+                let b = b_unit(&id);
+                let tried = prior.iter().any(|a| a.ok && a.kind == "box");
+                if tried && !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false)) {
+                    if let Err(e) = self.freeze_box(&id) {
+                        eprintln!("aegisd: {id}: freezing {b}: {e:#}");
+                    }
+                    let job = self.job_of(&id, &prior);
+                    let acts = self.take_down(&id, &job, None, job.keep_images);
+                    self.finish(&id, acts, None);
+                }
+                continue;
+            }
+            let job = self.job_of(&id, &prior);
+            let b = b_unit(&id);
+            let (sent, cut) = (kill_sent(&prior), was_cut_over(&prior));
+            let mut acts = Vec::new();
+            if !sent && !cut {
+                // The helper may still be at work, criu with it.
+                acts.extend(self.refreeze(&id));
+                acts.extend(self.stop_helper(&id));
+                acts.extend(self.refreeze(&id));
+            }
+            let alive = !cut && !self.alive_originals(&job).is_empty();
+            let in_box = !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false));
+            let criu_ran = prior
+                .iter()
+                .any(|a| a.ok && a.kind == "dumping" && a.detail.as_deref() != Some("off"));
+            match (alive, in_box) {
+                // Rows 1 and 3: the original was never sent its kill, so
+                // the box never ran: it goes, the original stays. Or the
+                // kill was sent and the box has emptied since: what is left
+                // of the original is all there is, and stays frozen.
+                (true, _) if !sent => {
+                    acts.extend(self.take_down(&id, &job, None, job.keep_images));
+                    let why = anyhow!(
+                        "aegisd restarted mid-migration; the box was taken down, the original \
+                         stays quarantined"
+                    );
+                    let mut a = act("box", None, vec![], Err(why));
+                    if criu_ran {
+                        a.detail = Some(NOT_RESUMABLE.into());
+                    }
+                    acts.push(a);
+                }
+                (true, false) => {
+                    acts.extend(self.take_down(&id, &job, None, job.keep_images));
+                    let why = anyhow!(
+                        "aegisd restarted with the original's kill sent and its box empty; what \
+                         is left of the original stays quarantined"
+                    );
+                    let mut a = act("box", None, vec![], Err(why));
+                    a.detail = Some(NOT_RESUMABLE.into());
+                    acts.push(a);
+                }
+                // Row 5: nothing of the tree is left.
+                (false, false) => {
+                    acts.extend(self.take_down(&id, &job, None, job.keep_images));
+                    let mut a = act("box_close", Some(&b), vec![], Ok(None));
+                    a.detail = Some(GONE.into());
+                    acts.push(a);
+                }
+                // Row 2: the kill was sent and an original lives. The copy
+                // waits frozen; each tick kills the originals again by pid
+                // and cuts over, never opening, once every one is dead.
+                (true, true) => {
+                    let mut a = Armed::new(job, 0);
+                    a.stay = Some(RESTARTED);
+                    acts.extend(self.keep_frozen(&id, &mut a));
+                    let said = prior
+                        .iter()
+                        .any(|a| a.kind == "box_cutover" && a.detail.as_deref() == Some(PENDING));
+                    if !said {
+                        let mut c = act(
+                            "box_cutover",
+                            Some(&q_unit(&id)),
+                            vec![],
+                            Err(anyhow!(
+                                "aegisd restarted with the original's kill sent and not landed; \
+                                 the copy is frozen until it has"
+                            )),
+                        );
+                        c.detail = Some(PENDING.into());
+                        acts.push(c);
+                    }
+                    self.pending.insert(id.clone(), a);
+                }
+                // Row 4: the copy is the process. Frozen, recorded closed
+                // if it was running, and kept for the admin.
+                (false, true) => {
+                    let mut a = Armed::new(job, 0);
+                    a.stay = Some(RESTARTED);
+                    if !sent && !cut {
+                        // Never armed, the original never sent a kill, and
+                        // yet it is gone: nothing vouches for this copy.
+                        // Kept frozen with its images; the admin decides.
+                        a.job.keep_images = true;
+                        acts.extend(self.keep_frozen(&id, &mut a));
+                        let said = prior.iter().any(|x| {
+                            x.kind == "box_cutover" && x.detail.as_deref() == Some(UNVERIFIED)
+                        });
+                        if !said {
+                            let why = anyhow!(
+                                "aegisd restarted; the original died before its kill and the \
+                                 copy in {b} was never checked; frozen, kill it to end it"
+                            );
+                            let mut c = act("box_cutover", Some(&q_unit(&id)), vec![], Err(why));
+                            c.detail = Some(UNVERIFIED.into());
+                            acts.push(c);
+                        }
+                    } else if !cut {
+                        // Cut over now, closed: its originals are dead.
+                        self.finish(&id, std::mem::take(&mut acts), None);
+                        self.cut_over(&id, a, Vec::new());
+                        continue;
+                    } else if is_open(&prior) {
+                        let c = self.close_acts(&id, &a.job, RESTARTED);
+                        if !c[0].ok {
+                            a.must_freeze = Some(RESTARTED);
+                        }
+                        acts.extend(c);
+                    } else {
+                        acts.extend(self.keep_frozen(&id, &mut a));
+                    }
+                    self.boxed.insert(id.clone(), a);
+                }
+            }
+            if !acts.is_empty() {
+                self.finish(&id, acts, None);
+            }
+        }
+    }
+
+    /// A kill of an incident from an earlier boot that had a box: nothing
+    /// of it runs, but its directory may still hold what the helper
+    /// tidies (a mount, a loop device) if aegisd was restarted without a
+    /// reboot. The teardown is asked for; the image stays.
+    pub(super) fn kill_earlier_box(
+        &mut self,
+        id: &str,
+        prior: &[ActionRecord],
+    ) -> Vec<ActionRecord> {
+        if !prior.iter().any(|a| a.ok && a.kind == "box") {
+            return Vec::new();
+        }
+        let job = self.job_of(id, prior);
+        // Without a reboot something may still run in it.
+        if !matches!(
+            self.sys.is_populated(QUARANTINE_SLICE, &b_unit(id)),
+            Ok(false)
+        ) {
+            return self.take_down(id, &job, None, job.keep_images);
+        }
+        self.box_emptied(id, &job, 0)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
@@ -1507,8 +2079,8 @@ pub(crate) mod tests {
     use aegis_proto::boxed::{BoxResult, JobOp, Stage};
     use anyhow::bail;
 
+    use super::super::q_unit;
     use super::super::tests::{alive, fx, hp, k, ok, rules, run_reply, summary, take, Fx, CALLS};
-    use super::super::{q_unit, Reply};
     use super::*;
     use crate::ebpf::Holds;
     use crate::incident::IncidentId;
@@ -1527,7 +2099,15 @@ pub(crate) mod tests {
             if self.fail {
                 bail!("systemctl start: exit Some(5): Unit aegis-box@{id}.service not found.")
             }
-            W.with(|w| w.borrow_mut().helper_started = true);
+            // A teardown touches only the box: criu never runs.
+            let job = W.with(|w| w.borrow().dir.join("job.json"));
+            let teardown = std::fs::read(job)
+                .ok()
+                .and_then(|j| serde_json::from_slice::<Job>(&j).ok())
+                .is_some_and(|j| j.op == JobOp::Teardown);
+            if !teardown {
+                W.with(|w| w.borrow_mut().helper_started = true);
+            }
             Ok(())
         }
         fn stop(&mut self, id: &str) -> Result<()> {
@@ -1553,6 +2133,8 @@ pub(crate) mod tests {
     #[derive(Clone)]
     struct World {
         id: String,
+        /// The incident's `box/`.
+        dir: PathBuf,
         q_pop: bool,
         q_frozen: bool,
         b_pop: bool,
@@ -1586,11 +2168,19 @@ pub(crate) mod tests {
         /// Per process, MiB.
         rss: u64,
         avail: u64,
+        b_frozen: bool,
+        /// The copies were sent SIGCONT: they run unless frozen.
+        b_cont: bool,
+        /// systemctl fails to freeze the box.
+        fail_b_freeze: bool,
+        /// The box's `memory.current`, bytes.
+        b_mem: u64,
     }
     impl Default for World {
         fn default() -> Self {
             Self {
                 id: String::new(),
+                dir: PathBuf::new(),
                 q_pop: true,
                 q_frozen: true,
                 b_pop: false,
@@ -1613,6 +2203,10 @@ pub(crate) mod tests {
                 reads_of_start: 0,
                 rss: 50,
                 avail: 4096,
+                b_frozen: false,
+                b_cont: false,
+                fail_b_freeze: false,
+                b_mem: 0,
             }
         }
     }
@@ -1691,6 +2285,10 @@ pub(crate) mod tests {
                 let w = w();
                 Some(u64::from(t) * 1000 + if w.start_moves { w.reads_of_start } else { 0 })
             },
+            memory: |d| {
+                assert!(d.ends_with("-b.scope"), "{d}");
+                Some(w().b_mem)
+            },
         }
     }
 
@@ -1734,6 +2332,12 @@ pub(crate) mod tests {
                 bail!("systemctl set-property: exit Some(1): Access denied")
             }
             ["freeze", u] if u == q => set(|w| w.q_frozen = true),
+            ["freeze", u] if u == b && w.fail_b_freeze => {
+                bail!("systemctl freeze: exit Some(1): Access denied")
+            }
+            ["freeze", u] if u == b => set(|w| w.b_frozen = true),
+            ["kill", "--signal=SIGCONT", u] if u == b && !w.fail_cont => set(|w| w.b_cont = true),
+            ["thaw", u] if u == b => set(|w| w.b_frozen = false),
             _ => {}
         }
         r
@@ -1742,8 +2346,12 @@ pub(crate) mod tests {
     /// Each scope's `cgroup.events`; a scope with nothing in it is gone.
     fn events(path: &str) -> Result<String> {
         let w = w();
+        // Another incident's scopes don't exist.
+        if !path.contains(&w.id) {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
         let (pop, frozen) = if path.contains("-b.scope") {
-            (w.b_pop, false)
+            (w.b_pop, w.b_pop && w.b_frozen)
         } else {
             (w.q_pop, w.q_pop && w.q_frozen)
         };
@@ -1788,6 +2396,7 @@ pub(crate) mod tests {
         W.with(|x| {
             *x.borrow_mut() = World {
                 id: f.id.clone(),
+                dir: f.dir.join(&f.id).join("box"),
                 ..World::default()
             }
         });
@@ -2004,6 +2613,7 @@ pub(crate) mod tests {
             gone: |_, _| panic!("liveness read"),
             kill: |_, _| panic!("a kill"),
             start: |_| panic!("stat read"),
+            memory: |_| panic!("memory.current read"),
         }
     }
 
@@ -2142,10 +2752,7 @@ pub(crate) mod tests {
     fn a_tree_that_fails_the_plan_gets_v03_behaviour_and_says_why() {
         let mut f = bx("box-plan-max");
         f.e.boxing.lock().unwrap().as_mut().unwrap().max_incidents = 1;
-        let other = Armed {
-            job: job_for("AEG-other"),
-            cgroup_id: 98,
-        };
+        let other = Armed::new(job_for("AEG-other"), 98);
         f.e.boxed.insert("AEG-other".into(), other);
         quarantine(&mut f);
         refused(&f, "max_incidents");
@@ -2783,12 +3390,12 @@ pub(crate) mod tests {
         let b = b_unit(&f.id);
         quarantine(&mut f);
         arm(&mut f);
+        set(|w| w.b_pop = true);
         let id = f.id.clone();
         run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
-        take();
+        assert!(calls(&take()).contains(&format!("systemctl kill {b}")));
         answer(&mut f, &ok_result());
         let c = calls(&take());
-        assert!(c.contains(&format!("systemctl kill {b}")), "{c:?}");
         assert!(!c
             .iter()
             .any(|c| c.contains("SIGCONT") || c.starts_with("boxes arm")));
@@ -2810,20 +3417,6 @@ pub(crate) mod tests {
             assert!(!w().b_pop);
             at_the_floor(&f);
         }
-    }
-
-    #[test]
-    fn release_waits_for_a_migration_to_end() {
-        let mut f = bx("box-release-mid");
-        quarantine(&mut f);
-        take();
-        let id = f.id.clone();
-        let r = run_reply(&mut f.e, |reply: Option<Reply>| EnforceJob::Release {
-            id,
-            reply,
-        });
-        assert!(r.unwrap_err().contains("being moved into a box"));
-        assert!(take().is_empty());
     }
 
     #[test]
@@ -3483,5 +4076,812 @@ pub(crate) mod tests {
         assert!(!failed[0].ok);
         assert!(f.log().contains("Operation not permitted"));
         assert!(f.e.pending.contains_key(&f.id));
+    }
+
+    #[test]
+    fn the_arm_is_on_the_record_before_the_original_is_sent_its_kill() {
+        // A restart reads the record to learn whether the kill may have
+        // been sent: the arm must be written before it.
+        let f = opened("box-arm-first");
+        let t = f.e.store.timeline(&IncidentId(f.id.clone())).unwrap();
+        let line = |kind: &str| {
+            t.iter()
+                .position(|l| {
+                    l["actions"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|a| a["kind"] == kind))
+                })
+                .unwrap()
+        };
+        assert!(line("box_arm") < line("box_cutover"));
+    }
+
+    /// A box running, opened with the window and memory as `migrate`
+    /// leaves them.
+    fn opened(name: &str) -> Fx {
+        let mut f = bx(name);
+        migrate(&mut f);
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
+        take();
+        f
+    }
+
+    /// No kill of anything, by any route.
+    fn no_kill(c: &[String]) {
+        assert!(
+            !c.iter()
+                .any(|c| c.contains("kill") && !c.contains("SIGCONT")),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn expiry_freezes_the_box_and_never_kills() {
+        for honeypot in [false, true] {
+            let mut f = if honeypot {
+                let mut f = bx_hp("box-expiry-hp");
+                migrate(&mut f);
+                take();
+                f
+            } else {
+                opened("box-expiry")
+            };
+            let b = b_unit(&f.id);
+            let n = names(&f).len();
+            f.e.run(EnforceJob::Reassert);
+            assert_eq!(names(&f).len(), n, "inside its window: nothing");
+            f.e.boxing.lock().unwrap().as_mut().unwrap().window = Duration::ZERO;
+            take();
+            f.e.run(EnforceJob::Reassert);
+            let c = calls(&take());
+            assert!(c.contains(&format!("systemctl freeze {b}")), "{c:?}");
+            no_kill(&c);
+            assert!(!c.iter().any(|c| c.contains("disarm")), "{c:?}");
+            let a = act_of(&f, "box_close");
+            assert!(a.ok);
+            assert_eq!(a.detail.as_deref(), Some("window ended"));
+            let hp = f.kinds().iter().any(|k| k.0 == "honeypot_close");
+            assert_eq!(hp, honeypot);
+            assert!(w().b_frozen && w().b_pop);
+            assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+            assert!(
+                !f.dir.join("observing").join(&b).exists(),
+                "unmarked once frozen"
+            );
+            assert_eq!(f.e.boxes.armed(), [99], "still armed");
+            // Once.
+            let n = names(&f).len();
+            f.e.run(EnforceJob::Reassert);
+            assert_eq!(names(&f).len(), n);
+        }
+    }
+
+    #[test]
+    fn a_box_past_high_plus_a_quarter_is_frozen_early() {
+        let mut f = opened("box-memory");
+        let b = b_unit(&f.id);
+        // memory.high is 228 MiB: two processes of 50, and 128.
+        let high: u64 = 228 << 20;
+        set(|w| w.b_mem = high + high / 4 - 1);
+        let n = names(&f).len();
+        f.e.run(EnforceJob::Reassert);
+        assert_eq!(names(&f).len(), n);
+        assert!(!w().b_frozen);
+        set(|w| w.b_mem = high + high / 4);
+        f.e.run(EnforceJob::Reassert);
+        let c = calls(&take());
+        assert!(c.contains(&format!("systemctl freeze {b}")), "{c:?}");
+        no_kill(&c);
+        let a = act_of(&f, "box_close");
+        assert_eq!((a.ok, a.detail.as_deref()), (true, Some("memory bound")));
+        assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+        assert!(f.e.boxed[&f.id].opened.is_none());
+    }
+
+    #[test]
+    fn release_of_a_boxed_incident_is_refused_with_the_reason() {
+        let mut f = opened("box-release-boxed");
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply });
+        let e = r.unwrap_err();
+        assert!(e.contains("no host process to release"), "{e}");
+        assert!(e.contains("kill it, then merge or discard"), "{e}");
+        assert!(take().is_empty());
+        assert_eq!(summary(&f).as_deref(), Some("boxed"));
+    }
+
+    #[test]
+    fn kill_of_a_boxed_incident_kills_the_scope_then_tears_down() {
+        let mut f = bx_hp("box-kill-boxed");
+        migrate(&mut f);
+        let b = b_unit(&f.id);
+        std::fs::write(dir(&f).join("upper.img"), "image").unwrap();
+        take();
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        let c = calls(&take());
+        let at = |p: &str| {
+            c.iter()
+                .position(|x| x == p)
+                .unwrap_or_else(|| panic!("{p}: {c:?}"))
+        };
+        assert!(at(&format!("systemctl kill {b}")) < at("boxes disarm 99"));
+        assert!(at("boxes disarm 99") < at(&format!("helper start {}", f.id)));
+        assert_eq!(job(&f).op, JobOp::Teardown);
+        let hp = act_of(&f, "honeypot_close");
+        assert_eq!(hp.detail.as_deref(), Some("killed"));
+        assert!(!f.dir.join("observing").join(&b).exists());
+        assert_eq!(std::fs::read(dir(&f).join("upper.img")).unwrap(), b"image");
+        assert_eq!(summary(&f).as_deref(), Some("killed"));
+        assert!(f.e.boxed.is_empty() && f.e.boxes.armed().is_empty());
+    }
+
+    #[test]
+    fn kill_of_a_box_from_an_earlier_boot_records_it_ended() {
+        let mut f = opened("box-kill-oldboot");
+        f.e.store = Arc::new(
+            crate::incident::IncidentStore::open_at(&f.dir, Some("later".into()), 0).unwrap(),
+        );
+        f.e.boxed.clear();
+        set(|w| w.b_pop = false);
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        assert!(r.unwrap().contains("earlier boot"));
+        assert_eq!(
+            calls(&take()),
+            [format!("helper start {}", f.id)],
+            "nothing to kill; the teardown asked for"
+        );
+        assert_eq!(job(&f).op, JobOp::Teardown);
+        assert_eq!(f.kinds().last().unwrap(), &("expired".into(), true));
+        // No reboot, only a new boot id: something still runs in the box.
+        let mut f = opened("box-kill-oldboot-live");
+        let b = b_unit(&f.id);
+        f.e.store = Arc::new(
+            crate::incident::IncidentStore::open_at(&f.dir, Some("later".into()), 0).unwrap(),
+        );
+        f.e.boxed.clear();
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        let c = calls(&take());
+        assert!(c.contains(&format!("systemctl kill {b}")), "{c:?}");
+        assert!(!w().b_pop);
+    }
+
+    #[test]
+    fn kill_mid_migration_stops_the_helper_then_kills_both_scopes() {
+        let mut f = bx("box-kill-mid");
+        let (q, b) = (q_unit(&f.id), b_unit(&f.id));
+        quarantine(&mut f);
+        arm(&mut f);
+        // The copies restored, stopped, not yet answered for.
+        set(|w| w.b_pop = true);
+        take();
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        let c = calls(&take());
+        let at = |p: &str| {
+            c.iter()
+                .position(|x| x == p)
+                .unwrap_or_else(|| panic!("{p}: {c:?}"))
+        };
+        assert!(at(&format!("helper stop {}", f.id)) < at(&format!("systemctl kill {b}")));
+        assert!(at(&format!("systemctl kill {b}")) < at(&format!("systemctl kill {q}")));
+        assert!(!c
+            .iter()
+            .any(|c| c.contains("SIGCONT") || c.starts_with("boxes arm")));
+        assert!(f.e.migrating.is_empty() && plain(&f.e.holds));
+        assert_eq!(summary(&f).as_deref(), Some("killed"));
+        // The helper's late answer arms nothing.
+        answer(&mut f, &ok_result());
+        assert!(!calls(&take()).iter().any(|c| c.starts_with("boxes arm")));
+        assert_eq!(summary(&f).as_deref(), Some("killed"));
+    }
+
+    #[test]
+    fn release_mid_migration_abandons_the_box_and_releases_the_original() {
+        // criu never let run: the box goes, then a v0.3 release.
+        let mut f = bx("box-release-mid");
+        let (q, b) = (q_unit(&f.id), b_unit(&f.id));
+        quarantine(&mut f);
+        set(|w| {
+            w.b_pop = true;
+            // Stopped before criu was let near the tree.
+            w.helper_started = false;
+        });
+
+        take();
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply });
+        assert!(r.is_ok(), "{r:?}");
+        let c = calls(&take());
+        let at = |p: &str| {
+            c.iter()
+                .position(|x| x == p)
+                .unwrap_or_else(|| panic!("{p}: {c:?}"))
+        };
+        assert!(at(&format!("helper stop {}", f.id)) < at(&format!("systemctl kill {b}")));
+        assert!(at(&format!("systemctl kill {b}")) < at(&format!("systemctl thaw {q}")));
+        assert!(!w().b_pop && f.e.migrating.is_empty());
+        assert_eq!(summary(&f).as_deref(), Some("released"));
+
+        // criu let run: refused, nothing done; kill only.
+        let mut f = bx("box-release-mid-criu");
+        quarantine(&mut f);
+        arm(&mut f);
+        take();
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply });
+        assert!(r.unwrap_err().contains("criu has run"));
+        assert!(take().is_empty());
+        assert!(f.e.migrating.contains_key(&f.id));
+    }
+
+    #[test]
+    fn a_reload_to_refuse_mid_migration_returns_to_the_floor() {
+        for audit in [false, true] {
+            let mut f = bx(&format!("box-reload-mid-{audit}"));
+            let b = b_unit(&f.id);
+            quarantine(&mut f);
+            arm(&mut f);
+            set(|w| w.b_pop = true);
+            if audit {
+                f.e.enforcing.store(false, Ordering::Relaxed);
+            } else {
+                *f.e.boxing.lock().unwrap() = None;
+            }
+            take();
+            f.e.run(EnforceJob::Reassert);
+            let c = calls(&take());
+            let at = |p: &str| {
+                c.iter()
+                    .position(|x| x == p)
+                    .unwrap_or_else(|| panic!("{p}: {c:?}"))
+            };
+            assert!(at(&format!("helper stop {}", f.id)) < at(&format!("systemctl kill {b}")));
+            let a = act_of(&f, "box");
+            assert!(!a.ok);
+            let why = if audit {
+                "audit mode"
+            } else {
+                "filesystem mode changed"
+            };
+            assert!(a.error.unwrap().contains(why));
+            assert_eq!(
+                a.detail.as_deref(),
+                Some(NOT_RESUMABLE),
+                "criu ran, no word"
+            );
+            assert!(!f.dir.join("observing").join(q_unit(&f.id)).exists());
+            at_the_floor(&f);
+        }
+    }
+
+    #[test]
+    fn a_reload_to_refuse_or_audit_freezes_running_boxes_at_the_next_tick() {
+        for audit in [false, true] {
+            let mut f = opened(&format!("box-reload-boxed-{audit}"));
+            let b = b_unit(&f.id);
+            if audit {
+                f.e.enforcing.store(false, Ordering::Relaxed);
+            } else {
+                *f.e.boxing.lock().unwrap() = None;
+            }
+            f.e.run(EnforceJob::Reassert);
+            let c = calls(&take());
+            assert!(c.contains(&format!("systemctl freeze {b}")), "{c:?}");
+            no_kill(&c);
+            let why = if audit {
+                "audit mode"
+            } else {
+                "filesystem mode changed"
+            };
+            assert_eq!(act_of(&f, "box_close").detail.as_deref(), Some(why));
+            assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+        }
+        // A pending cutover that lands after the reload never opens.
+        let mut f = bx("box-reload-pending");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        *f.e.boxing.lock().unwrap() = None;
+        land();
+        f.e.run(EnforceJob::Reassert);
+        assert!(!w().b_cont && w().b_frozen);
+        assert!(act_of(&f, "box_cutover").ok);
+        assert_eq!(
+            act_of(&f, "box_close").detail.as_deref(),
+            Some("filesystem mode changed")
+        );
+    }
+
+    #[test]
+    fn sigterm_freezes_marked_b_scopes_too() {
+        let f = bx("box-sigterm-marks");
+        let d = f.dir.join("marks");
+        std::fs::create_dir_all(&d).unwrap();
+        let (q, b) = (q_unit(&f.id), b_unit(&f.id));
+        for n in [
+            q.as_str(),
+            b.as_str(),
+            "aegis-incident-x.scope",
+            "other-b.scope",
+        ] {
+            std::fs::write(d.join(n), "").unwrap();
+        }
+        take();
+        assert!(super::super::freeze_marked(&d, &Systemd::with(ok, alive)).is_empty());
+        let c = calls(&take());
+        // Every marked scope frozen first; then the helper of the -q.
+        let mut froze = c[..2].to_vec();
+        froze.sort();
+        assert_eq!(
+            froze,
+            [
+                format!("systemctl freeze {b}"),
+                format!("systemctl freeze {q}")
+            ]
+        );
+        assert_eq!(
+            c[2..],
+            [format!("systemctl stop aegis-box@{}.service", f.id)]
+        );
+    }
+
+    #[test]
+    fn sigterm_mid_migration_stops_the_helper_and_keeps_the_original() {
+        let mut f = bx("box-sigterm-mid");
+        let q = q_unit(&f.id);
+        quarantine(&mut f);
+        arm(&mut f);
+        // criu's --freeze-cgroup thaws the scope while it dumps.
+        set(|w| w.q_frozen = false);
+        let n = names(&f).len();
+        take();
+        f.e.stop_at_exit();
+        let c = calls(&take());
+        assert_eq!(
+            c[..2],
+            [
+                format!("systemctl freeze {q}"),
+                format!("helper stop {}", f.id)
+            ]
+        );
+        assert!(w().q_frozen && w().q_pop);
+        no_kill(&c);
+        // Nothing that would end the box on the record: the next start
+        // resolves it.
+        assert!(
+            names(&f)[n..].iter().all(|k| k == "freeze"),
+            "{:?}",
+            names(&f)
+        );
+        assert!(box_live(&f.incident().actions));
+    }
+
+    /// A new aegisd over what the last one left: nothing in memory, the
+    /// holds and the box policy gone with it. Start-up's calls, which
+    /// never thaw, continue or arm a box.
+    fn restart(f: &mut Fx) -> Vec<String> {
+        f.e.migrating.clear();
+        f.e.pending.clear();
+        f.e.boxed.clear();
+        f.e.killing.clear();
+        f.e.draining.clear();
+        f.e.holds = Holds::default();
+        for c in f.e.boxes.armed() {
+            f.e.boxes.disarm(c).unwrap();
+        }
+        take();
+        f.e.resume_boxes();
+        let c = calls(&take());
+        assert!(
+            !c.iter()
+                .any(|c| c.contains("thaw") || c.contains("SIGCONT") || c.starts_with("boxes arm")),
+            "start-up let a box run: {c:?}"
+        );
+        sound(f);
+        c
+    }
+
+    /// Never both running, never neither alive, and never a box running
+    /// that isn't armed.
+    fn sound(f: &Fx) {
+        let w = w();
+        let orig = !w.orig_alive.is_empty();
+        let copy_runs = w.b_pop && w.b_cont && !w.b_frozen;
+        assert!(!(orig && copy_runs), "both run");
+        assert!(orig || w.b_pop, "neither is alive");
+        assert!(
+            !(copy_runs && f.e.boxes.armed().is_empty()),
+            "a box runs unarmed"
+        );
+    }
+
+    /// Start-up a second time adds nothing.
+    fn settled(f: &mut Fx) {
+        let n = names(f).len();
+        restart(f);
+        assert_eq!(names(f).len(), n, "{:?}", &names(f)[n..]);
+    }
+
+    #[test]
+    fn start_resolves_a_half_done_migration_by_which_scope_is_populated() {
+        // Steps 5 and 6: the helper started, nothing dumped, no box yet.
+        // Row 3: the helper stopped, teardown, the original at the floor.
+        let mut f = bx("box-start-5");
+        quarantine(&mut f);
+        let c = restart(&mut f);
+        assert_eq!(c[0], format!("helper stop {}", f.id), "{c:?}");
+        assert!(c.contains(&format!("helper start {}", f.id)), "{c:?}");
+        assert_eq!(job(&f).op, JobOp::Teardown);
+        let a = act_of(&f, "box");
+        assert!(!a.ok && a.detail.is_none(), "{a:?}");
+        assert!(w().q_pop && w().q_frozen && !w().b_pop);
+        assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+        settled(&mut f);
+
+        // Step 7: criu let run, no box yet. Row 3, and the original may
+        // carry criu's code: kill only.
+        let mut f = bx("box-start-7");
+        quarantine(&mut f);
+        arm(&mut f);
+        restart(&mut f);
+        assert_eq!(act_of(&f, "box").detail.as_deref(), Some(NOT_RESUMABLE));
+        assert!(w().q_pop && !w().b_pop);
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply });
+        assert!(r.unwrap_err().contains("can't run again"));
+        settled(&mut f);
+
+        // Steps 8 to 10: copies restored, maybe armed in the kernel and
+        // marked, the arm not recorded. Row 1: the box killed, the
+        // original kept.
+        let mut f = bx("box-start-8");
+        let (q, b) = (q_unit(&f.id), b_unit(&f.id));
+        quarantine(&mut f);
+        arm(&mut f);
+        set(|w| w.b_pop = true);
+        std::fs::create_dir_all(f.dir.join("observing")).unwrap();
+        std::fs::write(f.dir.join("observing").join(&b), "").unwrap();
+        let c = restart(&mut f);
+        let at = |p: &str| {
+            c.iter()
+                .position(|x| x == p)
+                .unwrap_or_else(|| panic!("{p}: {c:?}"))
+        };
+        assert!(at(&format!("helper stop {}", f.id)) < at(&format!("systemctl kill {b}")));
+        assert!(!c.contains(&format!("systemctl kill {q}")), "{c:?}");
+        assert!(!w().b_pop && w().q_pop && w().q_frozen);
+        assert!(!f.dir.join("observing").join(&b).exists());
+        assert_eq!(act_of(&f, "box").detail.as_deref(), Some(NOT_RESUMABLE));
+        settled(&mut f);
+
+        // Step 11, the arm recorded and the kill perhaps sent (cut off
+        // before its outcome was): row 2. Nothing killed at start; the
+        // copy frozen; each tick kills the originals by pid, and the
+        // cutover closes the box, never opening it.
+        let mut f = bx("box-start-11");
+        let (q, b) = (q_unit(&f.id), b_unit(&f.id));
+        quarantine(&mut f);
+        arm(&mut f);
+        set(|w| w.b_pop = true);
+        let id = f.id.clone();
+        f.e.finish(
+            &id,
+            vec![act("box_arm", Some(&b), vec![5001], Ok(None))],
+            None,
+        );
+        let c = restart(&mut f);
+        assert_eq!(c[0], format!("systemctl freeze {b}"), "{c:?}");
+        no_kill(&c);
+        assert!(!c.iter().any(|c| c.starts_with("helper")), "{c:?}");
+        assert!(w().b_frozen && w().q_pop);
+        assert_eq!(act_of(&f, "box_cutover").detail.as_deref(), Some(PENDING));
+        assert!(f.e.pending.contains_key(&f.id));
+        take();
+        f.e.run(EnforceJob::Reassert);
+        let c = calls(&take());
+        assert!(c.contains(&"kill-pid 10".to_string()), "{c:?}");
+        assert!(!c.contains(&format!("systemctl kill {b}")), "{c:?}");
+        set(|w| w.q_pop = false);
+        f.e.run(EnforceJob::Reassert);
+        assert!(act_of(&f, "box_cutover").ok);
+        assert!(!f.kinds().iter().any(|k| k.0 == "box_open"));
+        assert_eq!(
+            act_of(&f, "box_close").detail.as_deref(),
+            Some("aegisd restarted")
+        );
+        assert!(w().b_frozen && !w().b_cont);
+        assert!(f.e.boxed.contains_key(&f.id));
+        let _ = q;
+        settled(&mut f);
+
+        // Step 11, recorded pending, and the kill landed while aegisd was
+        // away: row 4 by way of the cutover, closed.
+        let mut f = bx("box-start-11-landed");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        land();
+        restart(&mut f);
+        assert!(act_of(&f, "box_cutover").ok);
+        assert_eq!(
+            act_of(&f, "box_close").detail.as_deref(),
+            Some("aegisd restarted")
+        );
+        assert!(w().b_frozen && !w().b_cont);
+        assert_eq!(f.e.holds.held(), 0);
+        settled(&mut f);
+
+        // Step 11 recorded pending, the kill still not landed: row 2.
+        let mut f = bx("box-start-11-pending");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        let n = names(&f).len();
+        restart(&mut f);
+        assert!(
+            names(&f)[n..].is_empty(),
+            "already on the record as pending"
+        );
+        assert!(f.e.pending.contains_key(&f.id) && w().b_frozen);
+
+        // Step 12: open and running. Row 4: frozen, closed, kept; and an
+        // admin's kill reaches it.
+        let mut f = opened("box-start-12");
+        let b = b_unit(&f.id);
+        let c = restart(&mut f);
+        assert_eq!(c, [format!("systemctl freeze {b}")]);
+        let a = act_of(&f, "box_close");
+        assert_eq!(
+            (a.ok, a.detail.as_deref()),
+            (true, Some("aegisd restarted"))
+        );
+        assert_eq!(summary(&f).as_deref(), Some("quarantined"));
+        settled(&mut f);
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply });
+        assert!(r.unwrap_err().contains("no host process"));
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        let c = calls(&take());
+        assert!(c.contains(&format!("systemctl kill {b}")), "{c:?}");
+        assert!(c.contains(&format!("helper start {}", f.id)), "{c:?}");
+        assert!(
+            !c.iter().any(|c| c.starts_with("boxes")),
+            "nothing armed to disarm"
+        );
+        assert_eq!(summary(&f).as_deref(), Some("killed"));
+        assert!(!w().b_pop);
+
+        // Row 5: the copy exited while aegisd was away, the original long
+        // gone: recorded, torn down, once.
+        let mut f = opened("box-start-gone");
+        set(|w| w.b_pop = false);
+        let c = restart_unsound(&mut f);
+        assert_eq!(c, [format!("helper start {}", f.id)]);
+        assert_eq!(act_of(&f, "box_close").detail.as_deref(), Some("gone"));
+        let n = names(&f).len();
+        restart_unsound(&mut f);
+        assert_eq!(names(&f).len(), n);
+
+        // The kill sent, the original alive, the box emptied: what is
+        // left of the original is all there is, frozen at the floor.
+        let mut f = bx("box-start-empty-box");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        set(|w| w.b_pop = false);
+        let c = restart(&mut f);
+        no_kill(&c);
+        assert_eq!(act_of(&f, "box").detail.as_deref(), Some(NOT_RESUMABLE));
+        assert!(w().q_pop && w().q_frozen);
+        assert!(f.e.pending.is_empty());
+    }
+
+    /// `restart` where nothing of the tree is left to keep alive.
+    fn restart_unsound(f: &mut Fx) -> Vec<String> {
+        f.e.migrating.clear();
+        f.e.pending.clear();
+        f.e.boxed.clear();
+        f.e.killing.clear();
+        f.e.draining.clear();
+        f.e.holds = Holds::default();
+        for c in f.e.boxes.armed() {
+            f.e.boxes.disarm(c).unwrap();
+        }
+        take();
+        f.e.resume_boxes();
+        let c = calls(&take());
+        assert!(!c
+            .iter()
+            .any(|c| c.contains("thaw") || c.contains("SIGCONT")));
+        c
+    }
+
+    #[test]
+    fn start_never_thaws_or_continues_a_box() {
+        // Every state a box can be left in, start-up run over each: the
+        // check is in `restart`.
+        let states: [fn(&mut Fx); 6] = [
+            quarantine,
+            |f| {
+                quarantine(f);
+                arm(f);
+                set(|w| w.b_pop = true);
+            },
+            |f| {
+                set(|w| w.kill = Kill::Slow);
+                migrate(f);
+            },
+            migrate,
+            |f| {
+                migrate(f);
+                f.e.boxing.lock().unwrap().as_mut().unwrap().window = Duration::ZERO;
+                f.e.run(EnforceJob::Reassert);
+            },
+            |f| {
+                set(|w| w.fail_cont = true);
+                migrate(f);
+            },
+        ];
+        for (i, s) in states.into_iter().enumerate() {
+            let mut f = bx(&format!("box-start-never-{i}"));
+            s(&mut f);
+            restart(&mut f);
+            restart(&mut f);
+        }
+    }
+
+    #[test]
+    fn a_failed_freeze_at_start_is_retried_each_tick_and_recorded_once() {
+        let mut f = opened("box-start-freeze-fails");
+        let b = b_unit(&f.id);
+        set(|w| w.fail_b_freeze = true);
+        restart_unsound(&mut f);
+        let a = act_of(&f, "box_close");
+        assert!(!a.ok, "{a:?}");
+        assert_eq!(a.detail.as_deref(), Some("aegisd restarted"));
+        assert!(f.e.boxed[&f.id].must_freeze.is_some());
+        assert!(
+            f.dir.join("observing").join(&b).exists(),
+            "kept for ExecStopPost"
+        );
+        let n = names(&f).len();
+        for _ in 0..2 {
+            f.e.run(EnforceJob::Reassert);
+            assert!(calls(&take()).contains(&format!("systemctl freeze {b}")));
+        }
+        assert_eq!(names(&f).len(), n, "once on the record");
+        set(|w| w.fail_b_freeze = false);
+        f.e.run(EnforceJob::Reassert);
+        let a = act_of(&f, "box_close");
+        assert!(a.ok && w().b_frozen);
+        assert!(f.e.boxed[&f.id].must_freeze.is_none());
+        assert!(!f.dir.join("observing").join(&b).exists());
+        sound(&f);
+        // A pending box too.
+        let mut f = bx("box-start-freeze-fails-pending");
+        set(|w| w.kill = Kill::Slow);
+        migrate(&mut f);
+        set(|w| w.fail_b_freeze = true);
+        restart(&mut f);
+        assert!(f.e.pending[&f.id].must_freeze.is_some());
+        set(|w| w.fail_b_freeze = false);
+        f.e.run(EnforceJob::Reassert);
+        assert!(w().b_frozen && f.e.pending[&f.id].must_freeze.is_none());
+    }
+
+    #[test]
+    fn a_box_draining_across_a_restart_is_frozen_and_killed_until_empty() {
+        let mut f = bx("box-drain-restart");
+        let b = b_unit(&f.id);
+        set(|w| w.b_kill_slow = true);
+        quarantine(&mut f);
+        arm(&mut f);
+        set(|w| w.b_pop = true);
+        write_result(&f, b"{");
+        f.e.run(EnforceJob::BoxResult {
+            id: f.id.clone(),
+            timed_out: false,
+        });
+        assert!(f.e.draining.contains_key(&f.id));
+        let c = restart(&mut f);
+        let at = |p: &str| {
+            c.iter()
+                .position(|x| x == p)
+                .unwrap_or_else(|| panic!("{p}: {c:?}"))
+        };
+        assert!(at(&format!("systemctl freeze {b}")) < at(&format!("systemctl kill {b}")));
+        assert!(f.e.draining.contains_key(&f.id), "killed again each tick");
+        set(|w| w.b_pop = false);
+        f.e.run(EnforceJob::Reassert);
+        assert!(calls(&take()).contains(&format!("helper start {}", f.id)));
+        assert!(f.e.draining.is_empty());
+        settled(&mut f);
+    }
+
+    #[test]
+    fn a_dumping_tree_is_marked_for_execstoppost_until_its_migration_ends() {
+        let mut f = bx("box-mark-q");
+        let m = f.dir.join("observing").join(q_unit(&f.id));
+        quarantine(&mut f);
+        assert!(!m.exists());
+        arm(&mut f);
+        assert!(m.exists(), "criu may thaw it from here");
+        answer(&mut f, &BoxResult::failure(Stage::Dump, "x"));
+        assert!(!m.exists());
+        // Stopped mid-way, by a kill.
+        let mut f = bx("box-mark-q-kill");
+        let m = f.dir.join("observing").join(q_unit(&f.id));
+        quarantine(&mut f);
+        arm(&mut f);
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        assert!(!m.exists());
+        // Never armed: never marked.
+        let mut f = bx("box-mark-q-thawed");
+        quarantine(&mut f);
+        set(|w| w.q_frozen = false);
+        arm(&mut f);
+        assert!(!f.dir.join("observing").join(q_unit(&f.id)).exists());
+    }
+
+    #[test]
+    fn a_box_whose_original_died_unasked_is_kept_frozen_and_unverified() {
+        let mut f = bx("box-start-unverified");
+        let b = b_unit(&f.id);
+        quarantine(&mut f);
+        arm(&mut f);
+        std::fs::create_dir_all(dir(&f).join("criu")).unwrap();
+        set(|w| {
+            w.b_pop = true;
+            w.orig_alive.clear();
+            w.q_pop = false;
+        });
+        let c = restart(&mut f);
+        assert!(c.contains(&format!("systemctl freeze {b}")), "{c:?}");
+        no_kill(&c);
+        let a = act_of(&f, "box_cutover");
+        assert!(!a.ok);
+        assert_eq!(a.detail.as_deref(), Some(UNVERIFIED));
+        assert!(!f
+            .kinds()
+            .iter()
+            .any(|k| k.0 == "box_open" || (k.0 == "box_cutover" && k.1)));
+        assert!(dir(&f).join("criu").exists(), "images kept");
+        assert!(f.e.boxed.contains_key(&f.id) && w().b_frozen);
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Release { id, reply });
+        assert!(r.unwrap_err().contains("no host process"));
+        settled(&mut f);
+        take();
+        let id = f.id.clone();
+        run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply }).unwrap();
+        assert!(calls(&take()).contains(&format!("systemctl kill {b}")));
+        assert!(dir(&f).join("criu").exists(), "still kept after the kill");
+    }
+
+    #[test]
+    fn start_drops_box_markers_of_empty_scopes_only() {
+        let mut f = opened("box-start-markers");
+        let m = f.dir.join("observing");
+        let gone = b_unit("AEG-20261204-000000-00000000000000aa");
+        std::fs::write(m.join(&gone), "").unwrap();
+        std::fs::write(m.join(q_unit(&f.id)), "").unwrap();
+        set(|w| w.fail_b_freeze = true);
+        restart_unsound(&mut f);
+        f.e.close_observing();
+        assert!(m.join(b_unit(&f.id)).exists(), "unfrozen: kept");
+        assert!(!m.join(&gone).exists());
+        assert!(!m.join(q_unit(&f.id)).exists());
+    }
+
+    #[test]
+    fn an_unreadable_boot_id_is_never_read_as_an_earlier_boot() {
+        let mut f = opened("box-boot-unknown");
+        let b = b_unit(&f.id);
+        f.e.store = Arc::new(crate::incident::IncidentStore::open_at(&f.dir, None, 0).unwrap());
+        let id = f.id.clone();
+        let r = run_reply(&mut f.e, |reply| EnforceJob::Kill { id, reply });
+        assert!(!r.unwrap().contains("earlier boot"));
+        assert!(calls(&take()).contains(&format!("systemctl kill {b}")));
     }
 }

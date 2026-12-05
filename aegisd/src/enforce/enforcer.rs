@@ -320,6 +320,9 @@ pub fn spawn_enforcer(
         .spawn(move || {
             // Holds and the guard died with the last aegisd, and its
             // ExecStopPost froze what it was observing.
+            // Each box first, so its marker is dealt with before the
+            // observations' go.
+            e.resume_boxes();
             e.close_observing();
             // The enforcer keeps a sender for the watchers it starts, so
             // the queue never disconnects: shutdown says so instead, and
@@ -332,6 +335,7 @@ pub fn spawn_enforcer(
                     Err(_) => break,
                 }
             }
+            e.stop_at_exit();
         })
         .expect("spawning the enforcer thread");
     h.thread = Some(t);
@@ -991,13 +995,23 @@ impl Enforcer {
         if let Some(r) = self.expire(id) {
             return r;
         }
-        if let Some(why) = self.box_refusal(id, &prior) {
-            return Err(why);
+        // A migration criu hasn't touched yet is abandoned first: the
+        // helper stopped and the box killed, then the original released.
+        let abandon = self.migrating.get(id).is_some_and(|m| m.criu.is_none());
+        if !abandon {
+            if let Some(why) = self.box_refusal(id, &prior) {
+                return Err(why);
+            }
         }
+        let mut acts = if abandon {
+            self.stop_migration(id).0
+        } else {
+            Vec::new()
+        };
         let quarantined = prior
             .iter()
             .any(|a| holding(a) || (a.ok && a.unit.as_deref() == Some(unit.as_str())));
-        let mut acts = self.stop_observing(id);
+        acts.extend(self.stop_observing(id));
         let mut done = format!("released {id}: limits lifted");
         if quarantined {
             // Unhold before the thaw: the tree is still frozen while the
@@ -1054,8 +1068,14 @@ impl Enforcer {
         let prior = self.actions(id);
         let unit = q_unit(id);
         self.refuse_ended(id, &prior)?;
-        if let Some(r) = self.expire(id) {
-            return r;
+        if self.earlier_boot(id) == Some(true) {
+            let mut acts = self.kill_earlier_box(id, &prior);
+            acts.push(act("expired", None, vec![], Ok(None)));
+            return self.conclude(
+                id,
+                acts,
+                format!("{id} is from an earlier boot; nothing of it is left on this host"),
+            );
         }
         if !prior
             .iter()
@@ -1066,7 +1086,9 @@ impl Enforcer {
             }
             return Err(format!("{id} was only throttled; release it instead"));
         }
-        let mut acts = self.stop_observing(id);
+        // Mid-migration the helper is stopped and the box killed first.
+        let mut acts = self.stop_migration(id).0;
+        acts.extend(self.stop_observing(id));
         // Looked up first: once the scope empties its cgroup goes, and
         // nft shows the rule by a bare id, no longer by the path.
         let found = self.find_rules(&prior, &unit);
@@ -1130,7 +1152,11 @@ impl Enforcer {
 
     /// Whether the incident is from an earlier boot; None if unknown.
     fn earlier_boot(&self, id: &str) -> Option<bool> {
-        let now = self.store.boot_id().unwrap_or_default();
+        // An unreadable boot id can't prove an earlier boot: treated as
+        // this one, so nothing live is left untouched as ended.
+        let Some(now) = self.store.boot_id() else {
+            return Some(false);
+        };
         Some(self.store.get(&IncidentId(id.into()))?.boot_id != now)
     }
 
@@ -1249,6 +1275,7 @@ impl Enforcer {
     /// any whose window has passed is closed first; then the honeypot's
     /// finished sessions are filed.
     fn reassert(&mut self) {
+        self.tick_boxes();
         self.recheck_cutovers();
         self.retry_kills();
         self.retry_drains();

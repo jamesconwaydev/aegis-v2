@@ -111,16 +111,38 @@ pub fn listening(tcp: u16, dns: u16) -> std::io::Result<Option<u32>> {
 }
 
 /// At SIGTERM, while the probes still hold: freezes each scope listed in
-/// `dir`, as ExecStopPost does once aegisd has gone. Returns the failures.
+/// `dir` (an observed tree's or a dumping tree's `-q`, a running box's
+/// `-b`), then stops the box helper of each `-q`, whose own stop freezes
+/// the tree and kills criu: as ExecStopPost does once aegisd has gone.
+/// Returns the failures.
 pub fn freeze_marked(dir: &std::path::Path, sys: &Systemd) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    rd.flatten()
+    let units: Vec<String> = rd
+        .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|u| u.starts_with("aegis-incident-") && u.ends_with("-q.scope"))
-        .filter_map(|u| sys.freeze(&u).err().map(|e| format!("{u}: {e:#}")))
-        .collect()
+        .filter(|u| {
+            u.starts_with("aegis-incident-") && (u.ends_with("-q.scope") || u.ends_with("-b.scope"))
+        })
+        .collect();
+    let mut errs: Vec<String> = units
+        .iter()
+        .filter_map(|u| sys.freeze(u).err().map(|e| format!("{u}: {e:#}")))
+        .collect();
+    for u in &units {
+        let Some(id) = u
+            .strip_prefix("aegis-incident-")
+            .and_then(|u| u.strip_suffix("-q.scope"))
+        else {
+            continue;
+        };
+        let helper = format!("aegis-box@{id}.service");
+        if let Err(e) = sys.stop_unit(&helper) {
+            errs.push(format!("{helper}: {e:#}"));
+        }
+    }
+    errs
 }
 
 /// A cgroup v2 id is its directory's inode.
@@ -744,8 +766,19 @@ impl Enforcer {
             let acts = self.close_observation(&id, "aegisd restarted");
             self.finish(&id, acts, None);
         }
+        // A box's marker is `resume_boxes`'s: it goes once the box is
+        // frozen, and stays for ExecStopPost while it isn't, unless the
+        // box is empty.
         if let Some(d) = &self.marks {
-            let _ = std::fs::remove_dir_all(d);
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let live = n.ends_with("-b.scope")
+                    && !matches!(self.sys.is_populated(QUARANTINE_SLICE, &n), Ok(false));
+                if !live {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+            let _ = std::fs::remove_dir(d);
         }
     }
 
@@ -846,10 +879,12 @@ mod tests {
             froze,
             [
                 "freeze aegis-incident-A-q.scope",
-                "freeze aegis-incident-bad-q.scope"
+                "freeze aegis-incident-bad-q.scope",
+                "stop aegis-box@A.service",
+                "stop aegis-box@bad.service",
             ]
         );
-        assert_eq!(failed.len(), 1);
+        assert_eq!(failed.len(), 2);
         assert!(failed[0].starts_with("aegis-incident-bad-q.scope: "));
         assert!(freeze_marked(&d.join("none"), &sys).is_empty());
         let _ = std::fs::remove_dir_all(&d);

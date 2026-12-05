@@ -215,7 +215,8 @@ records them with the reason in `detail`.
 `honeypot_close` gives one of: `observation window ended`,
 `quarantine.network is now "drop"`, `the honeypot ports changed`,
 `aegisd restarted`, `released`, `killed`, the reason the honeypot
-counts as down, or `a process in the tree could not be held`.
+counts as down, or `a process in the tree could not be held`. For a
+box, it's the same reason its `box_close` gives.
 
 ### The box
 
@@ -244,7 +245,7 @@ tree ends up back there.
 | `box_arm`     | the box contained in the kernel; the copies still stopped   |
 | `box_cutover` | the original killed, its drop rule and holds gone           |
 | `box_open`    | the copies let run                                          |
-| `box_close`   | the box's processes killed; `detail` says why               |
+| `box_close`   | the box frozen or killed; `detail` says why                 |
 
 A migration that worked reads `hold`, `box`, `scope`, `freeze`,
 `nft_drop`, `dumping` twice (`detail` "on, for criu" and its pid,
@@ -345,6 +346,97 @@ the original that has left them. The kill only counts once
 both are empty and every process of the original is dead: until then
 the reply says so, STATE doesn't say `killed`, aegisd sends the kill
 again every 10 seconds, and you can ask for it again yourself.
+
+#### When a box's run ends
+
+A box runs for `auto_expire_seconds` from its `box_open`, the same
+window an observed tree gets. Then aegisd freezes its `-b` scope and
+records a `box_close` with `detail` "window ended". Nothing in it is
+killed: the copies sit frozen, still contained, their writes still in
+the image, and STATE goes back to `quarantined`. A box is never ended
+for you. Killing it is your call.
+
+Memory ends a run early. The box's `memory.high` slows a tree that
+grows past it; it doesn't stop one. So every 10 seconds aegisd reads the
+`-b` scope's `memory.current`, and at `memory.high` plus a quarter it
+freezes the box, exactly as expiry does, with `detail` "memory bound".
+A frozen tree allocates nothing more, and nothing in it is OOM-killed.
+
+Two more things freeze a running box at the next 10-second tick: a
+reload that sets `filesystem` back to `"refuse"` (`detail` "filesystem
+mode changed") and a reload to audit mode ("audit mode"). A migration
+still under way at that tick is stopped instead, and the tree stays at
+the floor with a failed `box` saying why.
+
+In honeypot mode each of these also records a `honeypot_close` with the
+same reason, and the box's address is free again once its late sessions
+have filed.
+
+You can't release a boxed incident. Its original was killed at
+cutover, so there's no process on the host to give back, and the reply
+says so: "there is no host process to release: kill it, then merge or
+discard its box's changes".
+
+`aegisctl incidents kill` kills the `-b` scope, waits for it to empty,
+takes the box out of the kernel's box map and runs the helper once more
+to remove the veth, unmount the image and detach its loop device. A
+`box_close` with `detail` "killed" says it happened, and STATE says
+`killed`. `box/upper.img` stays, with everything the tree wrote.
+
+Mid-migration, kill and release stop the helper and kill the box
+first, then do what they always do to the original. Release works only
+while criu hasn't been let near the tree. Once it has, the original may
+carry criu's code until the helper says otherwise, and release is
+refused until the migration ends; kill works throughout.
+
+#### When aegisd stops or restarts
+
+A running box is listed in `/var/lib/aegis-v2/observing`, as an
+observed tree is, and so is a tree while criu dumps it, since criu
+thaws it for the length of the dump. aegisd freezes every listed scope
+on SIGTERM, and `freeze-quarantine` freezes them again after any stop,
+a crash or `kill -9` included. Then it stops the helper of each tree
+being dumped; the helper's own stop freezes the tree and ends criu. Between
+a crash and that freeze there's a moment when the box runs without its
+kernel policy, the same moment an observed tree has.
+
+At start, aegisd looks at each box the last one left and decides from
+what's alive now, not from the record. It never thaws a box, never lets
+one run, and never arms one again.
+
+- **Original alive, box populated, kill never sent:** the helper is
+  stopped, the box killed and torn down. The original stays frozen.
+- **Original alive, box populated, kill sent:** nothing is killed at
+  start. The box is frozen, and every 10 seconds aegisd kills what's
+  left of the original again. Once it's all dead, the cutover is
+  recorded with a `box_close` "aegisd restarted": the box is closed,
+  never opened.
+- **Original alive, box empty:** the box is torn down and the original
+  stays frozen.
+- **Original gone, box populated:** the copy is the process. The box is
+  frozen and a `box_close` says "aegisd restarted". If the original was
+  never sent its kill, though, nothing checked that copy: a failed
+  `box_cutover` with `detail` "unverified: the original died before
+  its kill" says so, the dump images are kept, and the box stays frozen
+  until you kill it.
+- **Both gone:** nothing of the tree is left. A `box_close` says "gone",
+  and the box is torn down.
+
+A freeze that fails at start goes on the record once as a failed
+`box_close` and is tried again every 10 seconds until it lands; the
+box's marker stays until then. A box that was being emptied when aegisd
+stopped is frozen and killed again until it's empty.
+
+"Kill sent" means `box_arm` is on the record: aegisd writes it there
+just before it sends the original its kill. A box cut off mid-migration
+gets a failed `box` saying aegisd restarted, with `detail`
+`not resumable` if criu had been let run. A frozen box after a restart
+is an ordinary quarantined incident: kill reaches it as it would have
+before.
+
+After a reboot the box is gone and the image isn't. Kill of an incident
+from an earlier boot records it as ended and still asks the helper to
+tidy up, which finds nothing to do.
 
 `systemctl show` on a `scope` or `attach` unit reports `Delegate=yes`.
 That's deliberate: systemd only lets processes join a running scope

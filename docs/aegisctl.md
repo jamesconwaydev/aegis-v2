@@ -388,6 +388,13 @@ It refuses, with exit code 1, an incident that was never enforced
 (`<id> was never enforced`) and one already released
 (`<id> is already released`).
 
+From v0.4.0 it also refuses a boxed incident, and one whose original
+was killed at cutover: there's no host process left to release, so kill
+it instead. Mid-migration, release stops the helper and kills the box
+before it releases the original, but only while criu hasn't touched the
+tree; after that it's refused until the migration ends. See
+[the box](incidents.md#when-a-boxs-run-ends).
+
 With `--json`, you get `{"done": "<the line above>"}`.
 
 ## `incidents kill <id>`
@@ -406,6 +413,13 @@ A throttled incident has nothing to kill: aegisctl says
 incident that was never enforced or was already released or killed.
 Every refusal exits 1. Like release, kill of an incident from an
 earlier boot runs nothing and records it as ended.
+
+From v0.4.0, kill of a boxed incident kills its `-b` scope too, and once
+both scopes are empty has the helper unmount the box's image, detach its
+loop device and remove its veth. The image itself, `box/upper.img`,
+stays. Mid-migration, kill stops the helper and kills the box before
+the original. After an aegisd restart, or a reboot, kill still reaches
+whatever of the box is left.
 
 With `--json`, you get `{"done": "killed <id>"}`.
 
