@@ -131,6 +131,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A tree run from an interactive shell without `setsid` was dumped
+  whole, then failed criu's restore with "No task found with sid": its
+  controlling terminal belongs to the shell's session, and criu restores
+  a terminal only through its session's leader. The helper's first
+  check now refuses such a tree, naming the process, the terminal and
+  the session, so it stays quarantined as in v0.3 and criu never
+  touches it.
 - A box whose processes all exited was never noticed. The incident
   stayed `boxed`, holding one of `[box] max_incidents` slots and its
   honeypot address until you killed it, and at the end of its window

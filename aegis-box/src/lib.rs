@@ -122,6 +122,11 @@ pub enum Refusal {
     Traced {
         tgid: u32,
     },
+    ForeignTty {
+        tgid: u32,
+        tty: String,
+        sid: u32,
+    },
     IoUring {
         tgid: u32,
     },
@@ -216,6 +221,11 @@ impl fmt::Display for Refusal {
                  tree, since it sets each task's label before its credentials"
             ),
             Self::Traced { tgid } => write!(f, "process {tgid} is being traced"),
+            Self::ForeignTty { tgid, tty, sid } => write!(
+                f,
+                "process {tgid} has {tty} as its controlling terminal, in session {sid}, \
+                 which is led from outside the tree: criu can't restore that terminal"
+            ),
             Self::IoUring { tgid } => write!(f, "process {tgid} has an io_uring"),
             Self::MemfdExe { tgid } => write!(
                 f,
