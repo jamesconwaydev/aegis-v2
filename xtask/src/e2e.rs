@@ -63,6 +63,10 @@ const MARKER: &str = "/etc/aegis-e2e-host";
 
 #[derive(Deserialize)]
 struct Scenarios {
+    /// Shell put before the run and check of each box scenario
+    /// (`filesystem = "overlay"`): the helpers they share.
+    #[serde(default)]
+    box_prelude: String,
     scenario: Vec<Scenario>,
 }
 
@@ -88,6 +92,10 @@ struct Scenario {
 impl Scenario {
     fn honeypot(&self) -> bool {
         self.set.iter().any(|l| l == "network = \"honeypot\"")
+    }
+
+    fn overlay(&self) -> bool {
+        self.set.iter().any(|l| l == "filesystem = \"overlay\"")
     }
 }
 
@@ -220,7 +228,8 @@ fn summarize(json: &str) -> Result<String> {
     })
 }
 
-/// True if SELinux logged a denial mentioning aegis since `marker`
+/// True if SELinux logged any denial since `marker`, whatever its
+/// domain: aegisd's, the box helper's, or a tree's
 /// (`date '+%x %T'` on the host). Fails closed: an ssh failure, a
 /// missing ausearch or any ausearch failure other than "no matches" is
 /// an error, never a clean result.
@@ -245,7 +254,13 @@ fn avc_since(remote: &Remote, marker: &str) -> Result<bool> {
 /// non-zero exit clean.
 fn judge_ausearch(ok: bool, out: &str, err: &str) -> Result<bool> {
     if ok {
-        return Ok(out.to_lowercase().contains("aegis"));
+        // An AVC record can be a grant (auditallow), as a policy load
+        // logs; only a denial counts.
+        return Ok(out.lines().any(|l| {
+            ((l.starts_with("type=AVC ") || l.starts_with("type=USER_AVC "))
+                && l.contains(" denied "))
+                || l.starts_with("type=SELINUX_ERR ")
+        }));
     }
     if err.lines().any(|l| l.trim() == "<no matches>") {
         return Ok(false);
@@ -268,9 +283,26 @@ const CONFIG_ORIG: &str = "/var/tmp/aegis-e2e-config.toml";
 /// runtime drop-in a scenario gave them, sessions left in the spool for
 /// a later incident on the same address to file, the witness nft table,
 /// beacon's log, its fork-bomb children's files, the macvtap link (and
-/// the module, if a scenario loaded it) and the checks' scratch files.
+/// the module, if a scenario loaded it) and the checks' scratch files;
+/// and from the box scenarios, each box helper's run (its stop takes
+/// down what the helper built), then anything of a box still there: a
+/// mount or loop device under the incidents, the `aegis-hp` namespace
+/// with its veths and units, the io_uring setting, the fixtures and
+/// what a merge put on the host.
 const SWEEP: &str = "systemctl kill -s KILL 'aegis-incident-*' 2>/dev/null; \
      systemctl stop 'aegis-incident-*' 2>/dev/null; \
+     systemctl stop 'aegis-box@*' 2>/dev/null; \
+     systemctl reset-failed 'aegis-box@*' 2>/dev/null; \
+     findmnt -rn -o TARGET | grep '^/var/lib/aegis-v2/incidents/' | sort -r \
+       | while read -r m; do umount -l \"$m\"; done; \
+     losetup -nO NAME,BACK-FILE | awk '$2 ~ \"^/var/lib/aegis-v2/incidents/\" {print $1}' \
+       | while read -r d; do losetup -d \"$d\"; done; \
+     systemctl stop aegis-honeypot-box.socket aegis-honeypot-netns.service 2>/dev/null; \
+     ip netns delete aegis-hp 2>/dev/null; \
+     systemctl reset-failed aegis-honeypot-box.socket aegis-honeypot-netns.service 2>/dev/null; \
+     if [ -s /run/aegis-e2e.uring ]; then \
+       sysctl -qw kernel.io_uring_disabled=$(cat /run/aegis-e2e.uring); fi; \
+     rm -rf /var/lib/aegis-e2e-box /tmp/aegis-sim-dropper /tmp/aegis-e2e-httpd; \
      systemctl stop aegis-e2e-target 2>/dev/null; \
      systemctl reset-failed 'aegis-incident-*' aegis-e2e-target 2>/dev/null; \
      systemctl stop aegis-honeypot.socket aegis-honeypot.service 2>/dev/null; \
@@ -290,7 +322,13 @@ const SWEPT: &str = "! systemctl list-units --all --no-legend 'aegis-incident-*'
      aegis-e2e-target.service | grep -q . && ! nft list table inet aegis >/dev/null 2>&1 \
      && ! nft list table inet aegis_e2e >/dev/null 2>&1 \
      && ! systemctl is-active -q aegis-honeypot.socket aegis-honeypot.service \
-     && ! ip link show aegtap0 >/dev/null 2>&1";
+     && ! ip link show aegtap0 >/dev/null 2>&1 \
+     && ! systemctl list-units --all --no-legend 'aegis-box@*' | grep -q . \
+     && ! systemctl is-active -q aegis-honeypot-box.socket aegis-honeypot-netns.service \
+     && ! ip netns list | grep -qw aegis-hp \
+     && ! ip -o link show | grep -q ': aeb' \
+     && ! findmnt -rn -o TARGET | grep -q '^/var/lib/aegis-v2/incidents/' \
+     && ! losetup -nO BACK-FILE | grep -q '^/var/lib/aegis-v2/incidents/'";
 const SHA_ETC: &str = "find /etc -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum";
 const PREREQS: [&str; 4] = ["gdb", "podman", "python3-pip", "strace"];
 /// What the package makes for the honeypot that `dnf remove` leaves, as
@@ -526,7 +564,12 @@ fn load_scenarios() -> Result<Vec<Scenario>> {
             setting(l).with_context(|| format!("scenario {}", sc.name))?;
         }
     }
-    Ok(s.scenario)
+    let mut out = s.scenario;
+    for sc in out.iter_mut().filter(|sc| sc.overlay()) {
+        sc.run = format!("{}\n{}", s.box_prelude, sc.run);
+        sc.check = sc.check.take().map(|c| format!("{}\n{c}", s.box_prelude));
+    }
+    Ok(out)
 }
 
 fn run_scenario(remote: &Remote, s: &Scenario) -> Result<Row> {
@@ -543,7 +586,19 @@ fn run_scenario(remote: &Remote, s: &Scenario) -> Result<Row> {
     // Whatever happens in the scenario, the host is put back after it.
     let row = set_mode(remote, "enforce", &s.set)
         .and_then(|()| {
-            if s.honeypot() {
+            if s.honeypot() && s.overlay() {
+                // As the docs have it: both socket units, then the
+                // service, which takes both sets and makes its CA at
+                // start. A box built before the CA is there doesn't
+                // trust it.
+                remote.check(
+                    "systemctl start aegis-honeypot.socket aegis-honeypot-netns.service \
+                     aegis-honeypot-box.socket \
+                     && systemctl start aegis-honeypot.service \
+                     && timeout 15 sh -c \
+                       'until [ -s /var/lib/aegis-honeypot/ca.pem ]; do sleep 0.2; done'",
+                )?;
+            } else if s.honeypot() {
                 remote.check("systemctl start aegis-honeypot.socket")?;
             }
             Ok(())
@@ -786,7 +841,7 @@ fn end_enforce(remote: &Remote) -> Result<()> {
 }
 
 /// Each incident aegisd still throttles or quarantines, with the command
-/// that ends it: a quarantine, observed or not, is killed, a throttle
+/// that ends it: a quarantine, observed, boxed or neither, is killed, a throttle
 /// released. One the
 /// scenario ended itself (release-enforce, say) is left alone. Any
 /// other state on a throttled or quarantined verdict, or none, is an
@@ -800,8 +855,9 @@ fn enforced(json: &str) -> Result<Vec<(String, &'static str)>> {
             continue;
         }
         let verb = match i["state"].as_str() {
-            // Observed (honeypot mode) is quarantined and running.
-            Some("quarantined" | "observing") => "kill",
+            // Observed (honeypot mode) is quarantined and running, and so
+            // is a box's copy.
+            Some("quarantined" | "observing" | "boxed") => "kill",
             Some("throttled") => "release",
             Some("released" | "killed") => continue,
             Some(s) => bail!("{id}: an enforced verdict with state {s}"),
@@ -905,6 +961,21 @@ mod tests {
         let s = load_scenarios().unwrap();
         assert!(s.iter().any(|s| s.mode == "enforce" && s.check.is_some()));
         assert!(s.iter().any(Scenario::honeypot));
+        // The box helpers go before each box scenario's run and check,
+        // and nowhere else.
+        let boxes: Vec<&Scenario> = s.iter().filter(|s| s.overlay()).collect();
+        assert!(boxes.iter().any(|s| s.honeypot()));
+        for b in &boxes {
+            assert!(b.run.contains("box_fixtures()"), "{}", b.name);
+            assert!(
+                b.check.as_ref().unwrap().contains("box_fixtures()"),
+                "{}",
+                b.name
+            );
+        }
+        for o in s.iter().filter(|s| !s.overlay()) {
+            assert!(!o.run.contains("box_fixtures()"), "{}", o.name);
+        }
     }
 
     #[test]
@@ -939,13 +1010,15 @@ mod tests {
                    {"id":"AEG-5","verdict":"quarantined","state":"killed"},
                    {"id":"AEG-6","verdict":"would_quarantine","state":"expired"},
                    {"id":"AEG-7","verdict":"would_throttle","state":null},
-                   {"id":"AEG-8","verdict":"quarantined","state":"observing"}]"#;
+                   {"id":"AEG-8","verdict":"quarantined","state":"observing"},
+                   {"id":"AEG-9","verdict":"quarantined","state":"boxed"}]"#;
         assert_eq!(
             enforced(j).unwrap(),
             [
                 ("AEG-1".into(), "kill"),
                 ("AEG-2".into(), "release"),
-                ("AEG-8".into(), "kill")
+                ("AEG-8".into(), "kill"),
+                ("AEG-9".into(), "kill")
             ]
         );
         assert!(enforced("{}").is_err());
@@ -993,8 +1066,31 @@ mod tests {
     #[test]
     fn ausearch_outcomes() {
         assert!(!judge_ausearch(false, "", "<no matches>\n").unwrap());
-        assert!(judge_ausearch(true, "type=AVC ... comm=\"aegisd\"", "").unwrap());
-        assert!(!judge_ausearch(true, "type=AVC ... comm=\"sshd\"", "").unwrap());
+        let deny =
+            |c: &str| format!("type=AVC msg=audit(1.2:3): avc:  denied  {{ read }} for comm={c}");
+        assert!(judge_ausearch(true, &deny("\"aegisd\""), "").unwrap());
+        // Any domain's denial counts: the helper's, a tree's, anyone's.
+        assert!(judge_ausearch(true, &deny("\"aegis-box\""), "").unwrap());
+        assert!(judge_ausearch(true, &deny("\"sshd\""), "").unwrap());
+        assert!(judge_ausearch(
+            true,
+            "type=USER_AVC msg=audit(1.2:3): pid=1 msg='avc:  denied  { start } for'",
+            ""
+        )
+        .unwrap());
+        assert!(judge_ausearch(
+            true,
+            "type=SELINUX_ERR msg=audit(1.2:3): op=security_bounded_transition result=denied",
+            ""
+        )
+        .unwrap());
+        // A grant is no denial.
+        assert!(!judge_ausearch(
+            true,
+            "type=AVC msg=audit(1.2:3): avc:  granted  { load_policy } for comm=\"load_policy\"",
+            ""
+        )
+        .unwrap());
         // Any other failure fails the check rather than reading clean.
         assert!(judge_ausearch(false, "", "Invalid start time\n").is_err());
         assert!(judge_ausearch(false, "", "ausearch not found\n").is_err());

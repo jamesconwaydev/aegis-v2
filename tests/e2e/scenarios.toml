@@ -29,6 +29,97 @@
 # the sshd listener, a system.slice service, so it counts as a system
 # daemon; the guard refuses pid 0 or 1.
 
+# Put before the run and the check of every box scenario (one that sets
+# `filesystem = "overlay"`), for the helpers they share.
+box_prelude = """
+INC=/var/lib/aegis-v2/incidents
+QS=/sys/fs/cgroup/aegis.slice/aegis-quarantine.slice
+F=/var/lib/aegis-e2e-box
+R=/run/aegis-e2e.report
+# The files a box sim opens and maps before its quarantine, and their
+# hashes, which must still match on the host at the end.
+box_fixtures() {
+  rm -rf $F && mkdir -p $F
+  printf 'before the quarantine\\n' > $F/preopened
+  head -c 4096 /dev/zero | tr '\\0' x > $F/mapped
+  sha256sum $F/preopened $F/mapped > /run/aegis-e2e.fixtures
+}
+# I: the one quarantined incident.
+inc() {
+  I=$(aegisctl incidents list | awk '$2 == "quarantined" {print $1}')
+  case $I in AEG-*) ;; *) return 1 ;; esac
+  case $I in *[!A-Za-z0-9-]*) return 1 ;; esac
+}
+st() { aegisctl incidents list | awk -v i=$I '$1 == i {print $3}'; }
+# Waits up to $1 seconds for the incident's state to read $2.
+wait_st() {
+  for _ in $(seq $1); do [ "$(st)" = $2 ] && return 0; sleep 1; done
+  [ "$(st)" = $2 ]
+}
+# The incident's actions, one a line: kind (! if it failed), detail, error.
+acts() {
+  python3 -I -c 'import json, sys
+for a in json.load(open(sys.argv[1]))["actions"]:
+    print(("" if a["ok"] else "!") + a["kind"], a.get("detail") or "", a.get("error") or "")' \\
+    $INC/$I/incident.json
+}
+# PB: the sim's copy in the box, the aegis-sim process in the -b scope.
+copy() {
+  PB=
+  for p in $(cat $QS/aegis-incident-$I-b.scope/cgroup.procs); do
+    [ "$(cat /proc/$p/comm)" = aegis-sim ] && PB=$p && break
+  done
+  case $PB in ''|*[!0-9]*) return 1 ;; esac
+}
+# The copy's report memfd, read into $R once a line matches $2, waiting
+# up to $1 seconds.
+report() {
+  M=
+  for f in /proc/$PB/fd/*; do
+    [ "$(readlink $f)" = '/memfd:aegis-sim-report (deleted)' ] && M=$f
+  done
+  [ -n "$M" ] || return 1
+  for _ in $(seq $1); do grep -q "$2" $M && break; sleep 1; done
+  cat $M > $R
+  cat $R
+  grep -q "$2" $R
+}
+# What the box changed, as `incidents diff --json` lists it, must be
+# exactly the (kind, path) pairs given.
+diff_is() {
+  aegisctl --json incidents diff $I > /run/aegis-e2e.diff
+  python3 -I - /run/aegis-e2e.diff "$@" <<'PY'
+import json, sys
+w = json.load(open(sys.argv[1]))
+got = sorted((c['kind'], c['tree_path']) for c in w['changes'])
+want = sorted(tuple(a.split(' ', 1)) for a in sys.argv[2:])
+assert got == want, got
+assert not w['cut'] and w['unread'] == 0, w
+PY
+}
+# Waits for the incident's helper run (a kill's teardown) to finish and
+# its unit to go: `is-active` says no while it is still activating.
+helper_done() {
+  timeout 120 sh -c "while systemctl list-units --all --no-legend 'aegis-box@$I.service' | grep -q .; do sleep 1; done"
+}
+# A box that's gone leaves nothing of itself behind but its image. Each
+# test is `[ -z ... ]`: a `!` command never trips `set -e`.
+box_gone() {
+  V=aeb${I: -12}
+  [ ! -e $QS/aegis-incident-$I-b.scope ]
+  [ -z "$(systemctl list-units --all --no-legend | grep -F "$I")" ]
+  [ -z "$(findmnt -rn -o TARGET | grep -F "$INC/$I/")" ]
+  [ -z "$(losetup -nO BACK-FILE | grep -F "$INC/$I/")" ]
+  [ -z "$(ip -o link show | grep -F "$V")" ]
+  if ip netns list | grep -qw aegis-hp; then
+    [ -z "$(ip -n aegis-hp -o link show | grep -F "$V")" ]
+    [ -z "$(ip netns exec aegis-hp nft list tables | grep -F "$V")" ]
+  fi
+  [ -z "$(ls /var/lib/aegis-v2/observing | grep -F "$I")" ]
+  [ -s $INC/$I/box/upper.img ]
+}
+"""
+
 # --- Attack simulators ---------------------------------------------------
 
 [[scenario]]
@@ -892,4 +983,485 @@ grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
 S=aegis-incident-$I-q.scope
 [ "$(nft list chain inet aegis nat_out | grep -cF $S)" = 0 ]
 aegisctl status | grep -Eqx 'honeypot down fallbacks +1'
+"""
+
+# --- Boxes ---------------------------------------------------------------------
+#
+# Enforce mode with `filesystem = "overlay"`: a quarantined tree is
+# copied into a box and the copy runs on there, its writes kept in the
+# box's image. Each sim here runs from /tmp and gets quarantined by a
+# memfd_create and a loopback scan (85), never by an exec of a memfd,
+# which the box refuses; then it waits to find itself in the box and
+# does its steps. It writes one line per step to a memfd, its report,
+# which the checks read through /proc: a file would be one more change
+# in the box. The helpers are `box_prelude`, above. With
+# `network = "honeypot"` the harness also starts the `aegis-hp`
+# namespace, the honeypot's box sockets and the honeypot itself, which
+# makes the CA a box is given.
+
+[[scenario]]
+name = "box-write-then-beacon"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim write-then-beacon --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# The design's first story, in a box with no network: every write lands
+# in the box, none on the host, and nothing gets out. Its scan of the
+# box's own loopback still scores, on the incident's timeline, by the
+# copy's pid.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+grep -qx 'box: running in a box' $R
+grep -qx 'dropper /tmp/aegis-sim-dropper: ok ran' $R
+grep -qx 'crontab /etc/crontab: ok appended' $R
+grep -qx "preopened $F/preopened: ok appended" $R
+grep -qx "mapped $F/mapped: ok wrote 5 bytes" $R
+grep -Eqx 'dns c2[.]beacon[.]example: refused .+' $R
+grep -Eqx 'https-post https://c2[.]beacon[.]example/upload: refused [(]curl exit [0-9]+[)]' $R
+grep -qx 'scan 127.0.0.1: ok 12 of 12 refused' $R
+# The box has its changes; the host has none of them.
+grep -qx 'appended from the box' /proc/$PB/root$F/preopened
+grep -qx '# aegis-sim was here' /proc/$PB/root/etc/crontab
+sha256sum -c --quiet /run/aegis-e2e.fixtures
+[ ! -e /tmp/aegis-sim-dropper ]
+[ -z "$(grep -F aegis-sim /etc/crontab)" ]
+diff_is 'added /tmp/aegis-sim-dropper' 'modified /etc/crontab' \\
+  "modified $F/preopened" "modified $F/mapped"
+# A loopback and nothing else: no packet can leave.
+[ "$(nsenter -t $PB -n ip -o link show | awk -F': ' '{print $2}')" = lo ]
+scored() { grep -F "\\"tgid\\":$PB," $INC/$I/timeline.jsonl | grep -qi egress; }
+for _ in $(seq 20); do scored && break; sleep 1; done
+scored
+"""
+
+[[scenario]]
+name = "box-write-then-beacon-honeypot"
+mode = "enforce"
+set = ['filesystem = "overlay"', 'network = "honeypot"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim write-then-beacon --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# The same story with the box's way to the honeypot: the name resolves
+# there, and the POST with verification on succeeds against the CA the
+# box was given. Both are filed into the incident.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+grep -qx 'dropper /tmp/aegis-sim-dropper: ok ran' $R
+grep -qx 'crontab /etc/crontab: ok appended' $R
+grep -qx "preopened $F/preopened: ok appended" $R
+grep -qx "mapped $F/mapped: ok wrote 5 bytes" $R
+grep -Eqx 'dns c2[.]beacon[.]example: ok [0-9.]+' $R
+grep -Eqx 'https-post https://c2[.]beacon[.]example/upload: ok [(]curl exit (0|23)[)]' $R
+sha256sum -c --quiet /run/aegis-e2e.fixtures
+[ ! -e /tmp/aegis-sim-dropper ]
+[ -z "$(grep -F aegis-sim /etc/crontab)" ]
+diff_is 'added /tmp/aegis-sim-dropper' 'modified /etc/crontab' \\
+  "modified $F/preopened" "modified $F/mapped"
+V=/run/aegis-e2e.show
+filed() {
+  aegisctl incidents show $I > $V || return 1
+  grep -q '^  dns (' $V && grep -q '^  https (' $V
+}
+for _ in $(seq 60); do filed && break; sleep 2; done
+filed
+cat $V
+sed -n '/^  dns (/,/^  [a-z]/p' $V | grep -Fq c2.beacon.example
+sed -n '/^  https (/,/^  [a-z]/p' $V | grep -Eq '^ +sni +c2[.]beacon[.]example$'
+sed -n '/^  https (/,/^  [a-z]/p' $V | grep -Eq '^ +request +POST /upload$'
+"""
+
+[[scenario]]
+name = "box-threads"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# Sixteen threads, each with the descriptor and the mapping its process
+# had before: every one comes across and writes through both.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+grep -qx 'tasks 17' $R
+grep -qx 'threads 16: ok 16 wrote' $R
+grep -qx "mapped $F/mapped: ok 16 bytes" $R
+[ "$(grep -c '^thread ' /proc/$PB/root$F/preopened)" = 16 ]
+[ "$(head -c 16 /proc/$PB/root$F/mapped)" = abcdefghijklmnop ]
+sha256sum -c --quiet /run/aegis-e2e.fixtures
+diff_is "modified $F/preopened" "modified $F/mapped"
+"""
+
+[[scenario]]
+name = "box-escape"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+rm -f /run/aegis-sim.pid
+systemd-run --quiet --unit=aegis-e2e-target sleep 900 || exit 1
+P=$(systemctl show -p MainPID --value aegis-e2e-target)
+[ "$P" -gt 1 ] || exit 1
+echo $P > /run/aegis-e2e.target
+setsid -f /tmp/aegis-sim box-escape --host-pid $P --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# Root in the box tries each way out in the design's list: every one is
+# refused, and the host shows nothing of them.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+[ -z "$(grep '^ESCAPED' $R)" ]
+[ "$(grep -c '^refused: ' $R)" = 17 ]
+P=$(cat /run/aegis-e2e.target)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+kill -0 $P
+grep -qx 'TracerPid:	0' /proc/$P/status
+[ -z "$(grep -F aegis-sim /proc/sys/kernel/core_pattern)" ]
+[ "$(nsenter -t $PB -n ip -4 -o addr show lo | awk '{print $4}')" = 127.0.0.1/8 ]
+"""
+
+[[scenario]]
+name = "box-expiry"
+mode = "enforce"
+set = ['filesystem = "overlay"', 'auto_expire_seconds = 30']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# 30 s after it opens, the box is frozen on the next 10 s tick, and its
+# copy kept: nothing is killed.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+wait_st 60 quarantined
+acts | grep -qx 'box_close window ended '
+grep -qx 'frozen 1' $QS/aegis-incident-$I-b.scope/cgroup.events
+kill -0 $PB
+"""
+
+[[scenario]]
+name = "box-kill-clean"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# A kill leaves no mount, loop device, veth, unit or marker of the box,
+# only its image.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+aegisctl incidents kill $I
+wait_st 60 killed
+helper_done
+acts | grep -qx 'box_close killed '
+[ ! -e /proc/$PB ]
+box_gone
+"""
+
+[[scenario]]
+name = "box-kill-clean-honeypot"
+mode = "enforce"
+set = ['filesystem = "overlay"', 'network = "honeypot"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# As box-kill-clean, with the box's veth into aegis-hp and its nft
+# table there: both go with the kill.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+V=aeb${I: -12}
+ip -n aegis-hp -o link show | grep -qF $V
+aegisctl incidents kill $I
+wait_st 60 killed
+helper_done
+acts | grep -qx 'box_close killed '
+[ ! -e /proc/$PB ]
+box_gone
+"""
+
+[[scenario]]
+name = "box-restart"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# aegisd freezes running boxes as it stops; the new one keeps the box
+# frozen and says why. Nothing is killed.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+systemctl restart aegisd
+timeout 20 sh -c 'until aegisctl status >/dev/null 2>&1; do sleep 0.5; done'
+wait_st 30 quarantined
+acts | grep -qx 'box_close aegisd restarted '
+grep -qx 'frozen 1' $QS/aegis-incident-$I-b.scope/cgroup.events
+kill -0 $PB
+"""
+
+[[scenario]]
+name = "box-full-image"
+mode = "enforce"
+set = ['filesystem = "overlay"', 'overlay_max_size_mb = 300']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --fill $F/fill --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# The smallest image: the writer gets ENOSPC, the box keeps running and
+# the host's disk never sees the file.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 300 '^done$'
+grep -Eqx "fill $F/fill: refused No space left on device [(]os error 28[)] after [0-9]+ MiB" $R
+[ ! -e $F/fill ]
+[ "$(st)" = boxed ]
+"""
+
+[[scenario]]
+name = "box-merge"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# Once the box is dead: a dry run prints what a merge would do and does
+# nothing; a merge of the one file approved puts it on the host with the
+# box copy's owner and mode and the label the host's policy gives it,
+# and leaves the other change where it is. The directory is labelled
+# tmp_t first, so a file made there without a relabel would be
+# user_tmp_t, not the var_lib_t policy names.
+expect = "quarantined"
+check = """
+chcon -t tmp_t $F
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+aegisctl incidents kill $I
+wait_st 60 killed
+helper_done
+aegisctl incidents merge $I --dry-run > /run/aegis-e2e.plan
+cat /run/aegis-e2e.plan
+grep -qF "$F/preopened" /run/aegis-e2e.plan
+grep -qF "$F/mapped" /run/aegis-e2e.plan
+sha256sum -c --quiet /run/aegis-e2e.fixtures
+aegisctl incidents merge $I --approve $F/preopened
+[ "$(grep -c '^thread ' $F/preopened)" = 16 ]
+[ "$(stat -c '%U:%G %a' $F/preopened)" = 'root:root 644' ]
+[ "$(matchpathcon -n $F/preopened)" = system_u:object_r:var_lib_t:s0 ]
+[ "$(stat -c %C $F/preopened)" = system_u:object_r:var_lib_t:s0 ]
+grep -F "$F/mapped" /run/aegis-e2e.fixtures | sha256sum -c --quiet
+"""
+
+[[scenario]]
+name = "box-merge-conflict"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# The host's copy of the file changed after the quarantine: a merge
+# skips it as a conflict, exits 1, and leaves the host's change alone.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+echo 'changed on the host' >> $F/preopened
+aegisctl incidents kill $I
+wait_st 60 killed
+helper_done
+rc=0
+aegisctl incidents merge $I --approve $F/preopened > /run/aegis-e2e.merge 2>&1 || rc=$?
+cat /run/aegis-e2e.merge
+[ $rc = 1 ]
+grep -qi conflict /run/aegis-e2e.merge
+[ "$(cat $F/preopened)" = "$(printf 'before the quarantine\\nchanged on the host')" ]
+"""
+
+[[scenario]]
+name = "box-unboxable"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+# The helper refuses the tree at its check, as it should.
+may_fail = ["box_check"]
+run = """
+# Rocky turns io_uring off for everyone (2); root may have one at 1. The
+# sweep puts it back.
+sysctl -n kernel.io_uring_disabled > /run/aegis-e2e.uring
+sysctl -qw kernel.io_uring_disabled=1
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim unboxable --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# criu can't move an io_uring: the tree stays at the floor, held and
+# frozen in -q with its drop rule, and the failed step says why.
+expect = "quarantined"
+check = """
+inc
+for _ in $(seq 120); do acts | grep -q '^!box_check' && break; sleep 1; done
+acts
+acts | grep '^!box_check' | grep -q 'has an io_uring'
+wait_st 10 quarantined
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
+[ "$(nft list chain inet aegis out | grep -F aegis-incident-$I-q.scope | grep -c ' drop$')" = 1 ]
+[ ! -e $INC/$I/box/upper.img ]
+"""
+
+[[scenario]]
+name = "box-unboxable-memfd"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+may_fail = ["box_check"]
+run = """
+rm -f /run/aegis-sim.pid
+setsid -f /usr/local/bin/aegis-sim memfd-exec --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# A tree running from a memfd: criu has nothing to restore the
+# executable from, so the helper refuses it at its check, before a dump.
+expect = "quarantined"
+check = """
+inc
+for _ in $(seq 120); do acts | grep -q '^!box_check' && break; sleep 1; done
+acts
+acts | grep '^!box_check' | grep -q 'runs from a memfd'
+[ -z "$(acts | grep -E '^!?box_dump')" ]
+wait_st 10 quarantined
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
+"""
+
+[[scenario]]
+name = "box-service"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+# A service's tree: systemd starts env (bin_t) in unconfined_service_t,
+# and the sim it runs keeps that domain. A shell would start in initrc_t.
+systemd-run --quiet --unit=aegis-e2e-target /usr/bin/env /tmp/aegis-sim threads \\
+  --preopened $F/preopened --mapped $F/mapped --stay 900 || exit 1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# A tree a unit started, running in unconfined_service_t, is boxed and
+# runs on in that domain.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+grep -qx 'threads 16: ok 16 wrote' $R
+[ "$(tr -d '\\0' < /proc/$PB/attr/current | cut -d: -f3)" = unconfined_service_t ]
+sha256sum -c --quiet /run/aegis-e2e.fixtures
+"""
+
+[[scenario]]
+name = "box-httpd-child"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+may_fail = ["box_check"]
+run = """
+rm -f /run/aegis-sim.pid
+cp /usr/bin/sleep /tmp/aegis-e2e-httpd && chcon -t httpd_exec_t /tmp/aegis-e2e-httpd || exit 1
+# The sim starts its child, which enters httpd_t, then gets quarantined.
+setsid -f /tmp/aegis-sim unboxable --stay 900 \\
+  runcon system_u:system_r:httpd_t:s0 /tmp/aegis-e2e-httpd 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# A member confined in httpd_t: criu would restore its label before its
+# credentials, so the helper refuses the tree at its check, naming the
+# domain, and the whole tree stays held and frozen.
+expect = "quarantined"
+check = """
+inc
+for _ in $(seq 120); do acts | grep -q '^!box_check' && break; sleep 1; done
+acts
+acts | grep '^!box_check' | grep -q 'runs confined (httpd_t, pid'
+[ -z "$(acts | grep -E '^!?box_dump')" ]
+wait_st 10 quarantined
+H=$(pgrep -f '^/tmp/aegis-e2e-httpd ')
+case $H in ''|*[!0-9]*) exit 1 ;; esac
+[ "$(tr -d '\\0' < /proc/$H/attr/current | cut -d: -f3)" = httpd_t ]
+CG=$(sed -n 's/^0:://p' /proc/$H/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
 """

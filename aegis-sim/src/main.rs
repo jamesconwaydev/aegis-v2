@@ -18,6 +18,9 @@
 //! `/tmp/aegis-sim` it also carries the 25-point "exec from a temp
 //! directory" signal on its own process.
 //!
+//! The box modes (`write-then-beacon`, `threads`, `box-escape`,
+//! `unboxable`) are for `filesystem = "overlay"`: see boxsim.rs.
+//!
 //! There is no ptrace code here: the scenarios attach with a copy of the
 //! real strace, which seizes and detaches cleanly (see
 //! tests/e2e/scenarios.toml).
@@ -85,6 +88,53 @@ enum Cmd {
         /// and try to open; the step reports skipped without one.
         #[arg(long)]
         tap: Option<String>,
+    },
+    /// Box mode (`filesystem = "overlay"`): get quarantined from /tmp,
+    /// then, once boxed, drop and run a payload in /tmp, append to
+    /// /etc/crontab, append through `--preopened` and write through a
+    /// shared mapping of `--mapped` (both opened before), look up a name,
+    /// POST over HTTPS with verification on, and scan the box's own
+    /// loopback. One line per step in its report memfd.
+    WriteThenBeacon {
+        #[command(flatten)]
+        stay: Stay,
+        #[arg(long)]
+        preopened: String,
+        #[arg(long)]
+        mapped: String,
+    },
+    /// Box mode: a descriptor on `--preopened` and a shared mapping of
+    /// `--mapped`, opened before, and 16 threads; once boxed each thread
+    /// writes through both. With `--fill`, then writes that file until
+    /// the box's image is full.
+    Threads {
+        #[command(flatten)]
+        stay: Stay,
+        #[arg(long)]
+        preopened: String,
+        #[arg(long)]
+        mapped: String,
+        #[arg(long)]
+        fill: Option<String>,
+    },
+    /// Box mode, as root: once boxed, try each way out of the box, one
+    /// `refused:` or `ESCAPED:` line each; exit 1 on any escape.
+    BoxEscape {
+        #[command(flatten)]
+        stay: Stay,
+        /// A process outside the box to signal (0) and trace.
+        #[arg(long)]
+        host_pid: i32,
+    },
+    /// Hold an io_uring, or run `child` first, then get quarantined as
+    /// the box modes do: a tree the box refuses.
+    Unboxable {
+        #[command(flatten)]
+        stay: Stay,
+        /// A command to run as a child instead, such as one that enters
+        /// a confined SELinux domain.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        child: Vec<String>,
     },
     /// Re-exec target for memfd-exec: exits 0, does nothing. Hidden.
     #[command(hide = true, name = "__noop")]
@@ -174,6 +224,29 @@ fn main() {
             linger,
             tap,
         } => beacon::run(stay.stay, old_socket, fork_bomb, linger, tap.as_deref()),
+        Cmd::WriteThenBeacon {
+            stay,
+            preopened,
+            mapped,
+        } => stay.announce().map_or_else(
+            |c| c,
+            |()| boxsim::write_then_beacon(stay.stay, &preopened, &mapped),
+        ),
+        Cmd::Threads {
+            stay,
+            preopened,
+            mapped,
+            fill,
+        } => stay.announce().map_or_else(
+            |c| c,
+            |()| boxsim::threads(stay.stay, &preopened, &mapped, fill.as_deref()),
+        ),
+        Cmd::BoxEscape { stay, host_pid } => stay
+            .announce()
+            .map_or_else(|c| c, |()| boxsim::escape(stay.stay, host_pid)),
+        Cmd::Unboxable { stay, child } => stay
+            .announce()
+            .map_or_else(|c| c, |()| boxsim::unboxable(stay.stay, &child)),
         Cmd::PortScan { target } => linux::port_scan(&target),
         Cmd::Chain { stay, cmd } => match stay.announce() {
             Ok(()) => {
@@ -411,3 +484,5 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 mod beacon;
+#[cfg(target_os = "linux")]
+mod boxsim;

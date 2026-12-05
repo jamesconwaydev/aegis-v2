@@ -208,20 +208,45 @@ fn linger_dns(secs: u64) -> Step {
 }
 
 /// Whether this process is, or within `WAIT` gets, in an incident's
-/// quarantine scope.
+/// quarantine scope or its box.
 fn in_quarantine() -> bool {
     let until = Instant::now() + WAIT;
     loop {
         let cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        if cg.lines().any(|l| {
-            l.contains("/aegis-quarantine.slice/aegis-incident-") && l.ends_with("-q.scope")
-        }) {
+        if in_incident_scope(&cg, root_fs()) {
             return true;
         }
         if Instant::now() >= until {
             return false;
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// `statfs(2)`'s `f_type` for overlayfs.
+pub const OVERLAYFS_MAGIC: i64 = 0x794c_7630;
+
+/// Whether this process is in an incident's quarantine scope, from its
+/// `/proc/self/cgroup` text and its root's `f_type`. In a box the cgroup
+/// namespace's root is the `-b` scope, so the path reads `/`, and the
+/// root is the box's overlay.
+pub fn in_incident_scope(cgroup: &str, root_fs: i64) -> bool {
+    cgroup.lines().any(|l| {
+        (l.contains("/aegis-quarantine.slice/aegis-incident-") && l.ends_with("-q.scope"))
+            || (l == "0::/" && root_fs == OVERLAYFS_MAGIC)
+    })
+}
+
+/// The `f_type` of `/`, 0 if it can't be read.
+pub fn root_fs() -> i64 {
+    // SAFETY: statfs fills a struct we own, through a NUL-terminated path.
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::statfs(c"/".as_ptr(), &mut st) == 0 {
+            st.f_type as i64
+        } else {
+            0
+        }
     }
 }
 
@@ -520,6 +545,27 @@ fn reap(end: Instant) {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_box_counts_as_quarantine() {
+    let q = "0::/aegis.slice/aegis-quarantine.slice/aegis-incident-AEG-1-q.scope\n";
+    assert!(in_incident_scope(q, XFS_MAGIC));
+    // Boxed: the cgroup namespace's root is the -b scope, and / an overlay.
+    assert!(in_incident_scope("0::/\n", OVERLAYFS_MAGIC));
+    assert!(!in_incident_scope("0::/\n", XFS_MAGIC));
+    assert!(!in_incident_scope(
+        "0::/user.slice/session-3.scope\n",
+        OVERLAYFS_MAGIC
+    ));
+    assert!(!in_incident_scope(
+        "0::/aegis.slice/aegis-throttle.slice/aegis-incident-AEG-1.scope\n",
+        XFS_MAGIC
+    ));
+}
+
+#[cfg(test)]
+const XFS_MAGIC: i64 = 0x5846_5342;
 
 /// Writes `lines` to stdout, retrying while the hold refuses it, until
 /// `end`.

@@ -265,21 +265,32 @@ cleared first. It passes when:
 - its `check`, if it has one, passes once the verdict settles,
 - in enforce mode, no incident recorded a failed action, read after the
   harness has released or killed it,
-- no SELinux denial mentioning aegis was logged since the scenario
-  started. `ausearch` must find some audit event in that window, or the
-  check fails: an empty answer means the log isn't being read, and
+- no SELinux denial was logged since the scenario started, from any
+  domain: aegisd's, the box helper's, the tree's or anyone else's. A
+  grant (`avc: granted`, as a policy load logs) doesn't count.
+  `ausearch` must find some audit event in that window, or the check
+  fails: an empty answer means the log isn't being read, and
 - `/etc` hashes the same before and after, in enforce mode too.
+
+The same denial check runs once more over the whole run, installs
+included. Don't poke the host while a run is going: a denial you cause
+fails it.
 
 A scenario with `mode = "enforce"` switches aegisd to enforce mode and
 reloads before it starts. Afterwards, pass or fail, the harness kills
-each quarantined incident, releases each throttled one, puts the config
-back, and sweeps away leftover scopes and the `inet aegis` table. The
-scenario fails if any of that does.
+each quarantined, observed or boxed incident, releases each throttled
+one, puts the config back, and sweeps away leftover scopes and the
+`inet aegis` table. After a box scenario it also stops each
+`aegis-box@` run, which takes down what that helper built, then removes
+anything of a box still there: a mount or loop device under
+`/var/lib/aegis-v2/incidents`, the `aegis-hp` namespace and its units,
+and the io_uring setting `box-unboxable` changed. The scenario fails if
+any of that does, or if any of it is still there afterwards.
 
 "No incident" has to hold for 8 seconds, past aegisd's 6-second hold on
 signals, and an expected incident has 15 seconds to appear.
 
-There are thirty scenarios. Twelve run in audit mode: five attack
+There are forty-eight scenarios. Twelve run in audit mode: five attack
 simulations (`tmp-dropper`, `memfd-exec`, `ptrace-daemon`, `port-scan`,
 `chain`), five benign workloads that must not trip anything
 (`dnf-install`, `gdb-attach`, `pip-download`, `podman-run`,
@@ -288,19 +299,20 @@ simulations (`tmp-dropper`, `memfd-exec`, `ptrace-daemon`, `port-scan`,
 which must still quarantine; `pinned-memfd` does the same without the
 preload, which must not.
 
-Nine run in enforce mode. `quarantine-memfd-enforce` and
+Eleven run in enforce mode. `quarantine-memfd-enforce` and
 `quarantine-chain-enforce` check that the whole tree lands frozen in its
 quarantine scope, and the first that an nftables rule drops its traffic;
 `throttle-ptrace-enforce` that a tracer lands in its throttle scope with
 its CPU limit. `release-enforce` and `kill-enforce` check that release
-thaws a tree, and that kill ends it and removes its rule.
-`nft-reload-enforce` reloads nftables under a quarantined tree, gives
+thaws a tree, and that kill ends it and removes its rule;
+`reload-kill-enforce` and `reload-release-enforce` do the same after a
+`systemctl daemon-reload`. `nft-reload-enforce` reloads nftables under a quarantined tree, gives
 its old rule handle to a stranger, and checks that the tree's rule is
 back within one 10-second check and that release takes out that rule
 and leaves the stranger's. `dnf-install-enforce`,
 `podman-run-enforce` and `ssh-login-enforce` must still trip nothing.
 
-Nine more run in enforce mode with `network = "honeypot"`, with the
+Ten more run in enforce mode with `network = "honeypot"`, with the
 honeypot's socket started for them. Each quarantines `aegis-sim
 beacon`, which memfd-execs itself (85) and, once observed, calls out
 every way a payload might: DNS, HTTP by name, HTTPS with and without
@@ -318,7 +330,9 @@ run that isn't redirected fails instead of reaching anyone.
   every refusal held, and release takes every rule.
 - `honeypot-forkbomb` checks `pids.max` stops a fork bomb, and that
   release unholds every child the kernel held.
-- `honeypot-kill` checks kill clears both chains.
+- `honeypot-kill` checks kill clears both chains, and
+  `honeypot-kill-exited` that kill still ends a tree that has already
+  exited.
 - `honeypot-expiry` sets a 30-second window and checks the tree is then
   frozen, with its drop rule and no redirect.
 - `honeypot-nft-reload` reloads nftables mid-observation: the rules come
@@ -331,13 +345,88 @@ run that isn't redirected fails instead of reaching anyone.
   up in drop quarantine, and the last two also check the reason it
   gives and the count in `aegisctl status`.
 
+### Box scenarios
+
+Fifteen run in enforce mode with `filesystem = "overlay"`, so a
+quarantined tree is copied into a box and runs on there. Each sim runs
+from `/tmp` and gets itself quarantined with a `memfd_create` and a
+loopback scan (85 in all), never by running from a memfd, which the box
+refuses. Then it waits to find itself in a box and does its steps. It
+writes one line per step to a memfd, its report, and the checks read
+that through `/proc/<pid>/fd` of the copy: a file would be one more
+change in the box, and the copy's stdout goes nowhere. The helpers the
+checks share are `box_prelude` at the top of `scenarios.toml`. With
+`network = "honeypot"` the harness starts `aegis-honeypot-netns.service`
+and both socket units, then the honeypot itself, as the enable steps in
+the honeypot's units do: it makes its CA at start, and a box built
+before the CA exists doesn't trust it.
+
+- `box-write-then-beacon` is the design's opening story. Once boxed it
+  drops and runs a script in `/tmp`, appends to `/etc/crontab`, appends
+  through a descriptor it opened before the quarantine, writes through
+  a shared mapping it had, looks up a name and POSTs over HTTPS with
+  the certificate checked. All of that stays in the box: the host's
+  files hash as before, `incidents diff --json` lists exactly those four
+  changes, the box has a loopback and nothing else, and its loopback
+  scan still lands on the incident's timeline under the copy's pid.
+  `box-write-then-beacon-honeypot` runs it with `network = "honeypot"`:
+  the name resolves, the POST goes through against the box's own CA,
+  and both are filed into the incident.
+- `box-threads` checks sixteen threads, a descriptor and a mapping all
+  come across and write.
+- `box-escape` runs as root in the box and tries each way out in the
+  design's list: mounts, `/proc/sys`, `core_pattern`, a device node for
+  the root disk, `/dev/kvm`, D-Bus and systemd's private socket, the
+  clock, `bpf()`, `init_module`, a host process, a cgroup file, a user
+  namespace, netlink and an address change. Every one must be refused.
+  Those that need a capability must fail on the permission check
+  itself, EPERM or EACCES; any other error reads as an escape.
+- `box-expiry` sets a 30-second window and checks the box is then
+  frozen, its copy still there. `box-restart` restarts aegisd and checks
+  the same.
+- `box-kill-clean` and `box-kill-clean-honeypot` kill the box and check
+  no mount, loop device, veth, nft table, unit or marker of it is left,
+  only its image.
+- `box-full-image` gives the box the smallest image, 300 MiB, and checks
+  the writer gets `ENOSPC` while the box runs on.
+- `box-merge` kills the box, checks `merge --dry-run` changes nothing,
+  then merges one file and checks its owner, mode and SELinux label on
+  the host. `box-merge-conflict` changes that file on the host first
+  and checks the merge skips it and exits 1.
+- `box-unboxable` holds an io_uring and `box-unboxable-memfd` runs from
+  a memfd. `box-httpd-child` has a child in `httpd_t`. The helper must
+  refuse each at its check, saying why, before any dump, and the tree
+  stays held and frozen. Rocky turns io_uring off for everyone, so
+  `box-unboxable` sets `kernel.io_uring_disabled` to 1 for the run.
+- `box-service` boxes a tree a unit started, in `unconfined_service_t`,
+  and checks the copy keeps that domain.
+
+### Which hosts
+
+The gate for a release is two hosts, every scenario passing and no
+denial: the aarch64 Lima VM above, and a native x86_64 Rocky 10 host.
+A third, the emulated x86_64 Lima VM, `aegis-rocky10-x86`, catches what
+differs on x86_64 when you have no native host to hand: syscall
+numbers, struct layouts, the BPF verifier. It runs under QEMU without
+hardware help, so it's slow. Every scenario without a box has to pass
+there. A box scenario that fails only there, and passes on the native
+host, is noted with its log and doesn't block a release.
+
+```sh
+limactl show-ssh --format=config aegis-rocky10-x86 > lima-x86.ssh
+cargo xtask e2e --host lima-aegis-rocky10-x86 --ssh-config lima-x86.ssh --sudo
+```
+
+### Adding a scenario
+
 Adding a scenario means adding a `[[scenario]]` with a `name`, a shell
 `run` command and an `expect`, plus `mode = "enforce"` and a `check`
 (a shell snippet run under `set -e`) when it needs them. `set` takes
 config lines for that scenario only, such as
 `set = ['network = "honeypot"']`, and `may_fail` lists the action kinds
-it expects to fail, such as `["observe"]`. `aegis-sim --help` lists the
-simulators.
+it expects to fail, such as `["observe"]`. A scenario that sets
+`filesystem = "overlay"` gets `box_prelude` put in front of its `run`
+and `check`. `aegis-sim --help` lists the simulators.
 
 ## Fuzzing
 
