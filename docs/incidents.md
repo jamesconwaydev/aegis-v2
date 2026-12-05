@@ -235,7 +235,8 @@ tree ends up back there.
 | Value         | Meaning                                                     |
 | ------------- | ----------------------------------------------------------- |
 | `box`         | whether the tree was tried; `detail` or `error` says why    |
-| `dumping`     | the holds set for criu to dump the tree, then cleared       |
+| `dumping`     | the holds set for criu to dump the tree, then cleared; see  |
+|               | "unrecorded" under the restart section                      |
 | `box_check`   | the helper's checks on the tree                             |
 | `box_build`   | the image, the mounts and the box's own first process       |
 | `box_dump`    | criu's copy of the frozen tree                              |

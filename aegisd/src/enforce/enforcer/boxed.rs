@@ -1111,8 +1111,9 @@ impl Enforcer {
 
     /// Its failure is never a return to the floor (`box_live`), and the -q
     /// marker stays for ExecStopPost until a stop lands: criu may live on.
-    /// A kill or release still unmarks it after: the tree is dead, or
-    /// criu never ran.
+    /// A kill or release still unmarks it after (`unobserve`), even if
+    /// the kill failed: ExecStopPost then won't stop a helper whose stop
+    /// failed twice.
     fn stop_helper(&mut self, id: &str) -> Vec<ActionRecord> {
         let q = q_unit(id);
         match self.helper.stop(id) {
@@ -2142,6 +2143,16 @@ pub(crate) mod tests {
                 let q = d.join(q_unit(id)).exists();
                 W.with(|w| w.borrow_mut().q_marked_at_stop.push(q));
             }
+            if let Some(d) = &w0.incident_dir {
+                let said = std::fs::read_dir(d)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| {
+                        std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(DUMP_UNRECORDED))
+                    });
+                W.with(|w| w.borrow_mut().unrecorded_at_stop.push(said));
+            }
             if w0.fail_helper_stop {
                 bail!("systemctl stop failed");
             }
@@ -2209,6 +2220,10 @@ pub(crate) mod tests {
         /// was marked.
         marks_dir: Option<std::path::PathBuf>,
         q_marked_at_stop: Vec<bool>,
+        /// The incident's directory, to note at each helper stop whether
+        /// the record already says criu may have run.
+        incident_dir: Option<std::path::PathBuf>,
+        unrecorded_at_stop: Vec<bool>,
         /// The box's `memory.current`, bytes.
         b_mem: u64,
     }
@@ -2227,6 +2242,8 @@ pub(crate) mod tests {
                 fail_helper_stop: false,
                 marks_dir: None,
                 q_marked_at_stop: Vec::new(),
+                incident_dir: None,
+                unrecorded_at_stop: Vec::new(),
                 init_alive: true,
                 init_in_box: true,
                 extra: Vec::new(),
@@ -5009,7 +5026,14 @@ pub(crate) mod tests {
         quarantine(&mut f);
         std::fs::create_dir_all(f.dir.join("observing")).unwrap();
         std::fs::write(f.dir.join("observing").join(q_unit(&f.id)), "").unwrap();
+        let d = f.e.store.dir_of(&IncidentId(f.id.clone())).unwrap();
+        set(|w| w.incident_dir = Some(d.clone()));
         restart(&mut f);
+        assert_eq!(
+            w().unrecorded_at_stop,
+            [true],
+            "on the record before the stop"
+        );
         let a = act_of(&f, "dumping");
         assert!(a.ok, "{a:?}");
         assert_eq!(a.detail.as_deref(), Some(DUMP_UNRECORDED));
