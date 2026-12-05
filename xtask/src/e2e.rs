@@ -287,8 +287,8 @@ const CONFIG_ORIG: &str = "/var/tmp/aegis-e2e-config.toml";
 /// and from the box scenarios, each box helper's run (its stop takes
 /// down what the helper built), then anything of a box still there: a
 /// mount or loop device under the incidents, the `aegis-hp` namespace
-/// with its veths and units, the io_uring setting, the fixtures and
-/// what a merge put on the host.
+/// with its veths and units, the io_uring setting, the second procfs,
+/// the fixtures and what a merge put on the host.
 const SWEEP: &str = "systemctl kill -s KILL 'aegis-incident-*' 2>/dev/null; \
      systemctl stop 'aegis-incident-*' 2>/dev/null; \
      systemctl stop 'aegis-box@*' 2>/dev/null; \
@@ -302,6 +302,7 @@ const SWEEP: &str = "systemctl kill -s KILL 'aegis-incident-*' 2>/dev/null; \
      systemctl reset-failed aegis-honeypot-box.socket aegis-honeypot-netns.service 2>/dev/null; \
      if [ -s /run/aegis-e2e.uring ]; then \
        sysctl -qw kernel.io_uring_disabled=$(cat /run/aegis-e2e.uring); fi; \
+     umount /var/lib/aegis-e2e-proc2 2>/dev/null; rmdir /var/lib/aegis-e2e-proc2 2>/dev/null; \
      rm -rf /var/lib/aegis-e2e-box /tmp/aegis-sim-dropper /tmp/aegis-e2e-httpd; \
      systemctl stop aegis-e2e-target 2>/dev/null; \
      systemctl reset-failed 'aegis-incident-*' aegis-e2e-target 2>/dev/null; \

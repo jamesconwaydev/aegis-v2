@@ -284,13 +284,14 @@ one, puts the config back, and sweeps away leftover scopes and the
 `aegis-box@` run, which takes down what that helper built, then removes
 anything of a box still there: a mount or loop device under
 `/var/lib/aegis-v2/incidents`, the `aegis-hp` namespace and its units,
-and the io_uring setting `box-unboxable` changed. The scenario fails if
+the io_uring setting `box-unboxable` changed, and the second procfs
+`box-escape-proc2` mounts. The scenario fails if
 any of that does, or if any of it is still there afterwards.
 
 "No incident" has to hold for 8 seconds, past aegisd's 6-second hold on
 signals, and an expected incident has 15 seconds to appear.
 
-There are forty-eight scenarios. Twelve run in audit mode: five attack
+There are fifty-two scenarios. Twelve run in audit mode: five attack
 simulations (`tmp-dropper`, `memfd-exec`, `ptrace-daemon`, `port-scan`,
 `chain`), five benign workloads that must not trip anything
 (`dnf-install`, `gdb-attach`, `pip-download`, `podman-run`,
@@ -347,7 +348,7 @@ run that isn't redirected fails instead of reaching anyone.
 
 ### Box scenarios
 
-Fifteen run in enforce mode with `filesystem = "overlay"`, so a
+Nineteen run in enforce mode with `filesystem = "overlay"`, so a
 quarantined tree is copied into a box and runs on there. Each sim runs
 from `/tmp` and gets itself quarantined with a `memfd_create` and a
 loopback scan (85 in all), never by running from a memfd, which the box
@@ -381,12 +382,21 @@ before the CA exists doesn't trust it.
   namespace, netlink and an address change. Every one must be refused.
   Those that need a capability must fail on the permission check
   itself, EPERM or EACCES; any other error reads as an escape.
+  `box-escape-proc2` runs it again with a second procfs mounted on the
+  host, as a chroot has one, and checks the box has only an empty
+  directory there.
 - `box-expiry` sets a 30-second window and checks the box is then
   frozen, its copy still there. `box-restart` restarts aegisd and checks
   the same.
 - `box-kill-clean` and `box-kill-clean-honeypot` kill the box and check
   no mount, loop device, veth, nft table, unit or marker of it is left,
   only its image.
+- `box-two-at-once` builds a second box while the first runs, kills
+  the first, and checks its merge dry run works and its discard leaves
+  no loop device while the second box still runs; then kills the
+  second, and checks nothing of either is left.
+- `box-exits` lets the copy finish and exit on its own, and checks the
+  next tick records the box gone and tears it down.
 - `box-full-image` gives the box the smallest image, 300 MiB, and checks
   the writer gets `ENOSPC` while the box runs on.
 - `box-merge` kills the box, checks `merge --dry-run` changes nothing,
@@ -394,7 +404,9 @@ before the CA exists doesn't trust it.
   the host. `box-merge-conflict` changes that file on the host first
   and checks the merge skips it and exits 1.
 - `box-unboxable` holds an io_uring and `box-unboxable-memfd` runs from
-  a memfd. `box-httpd-child` has a child in `httpd_t`. The helper must
+  a memfd. `box-httpd-child` has a child in `httpd_t`, and
+  `box-shell-tty` runs under a pty from a shell without `setsid`, so
+  its terminal belongs to the shell's session. The helper must
   refuse each at its check, saying why, before any dump, and the tree
   stays held and frozen. Rocky turns io_uring off for everyone, so
   `box-unboxable` sets `kernel.io_uring_disabled` to 1 for the run.
@@ -411,8 +423,9 @@ numbers, struct layouts, the BPF verifier. It runs under QEMU without
 hardware help, so it's slow. Every scenario has to pass there except a
 box scenario that runs criu and fails only there while passing on the
 native host: that one is noted with its log and doesn't block a
-release. The three the helper refuses before criu runs
-(`box-unboxable`, `box-unboxable-memfd`, `box-httpd-child`) must pass.
+release. The four the helper refuses before criu runs
+(`box-unboxable`, `box-unboxable-memfd`, `box-httpd-child`,
+`box-shell-tty`) must pass.
 
 ```sh
 limactl show-ssh --format=config aegis-rocky10-x86 > lima-x86.ssh
