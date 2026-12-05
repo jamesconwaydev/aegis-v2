@@ -768,7 +768,8 @@ mod tests {
     fn a_name_cannot_pass_for_the_host_path_or_an_escape() {
         use std::os::unix::ffi::OsStrExt;
         let b = upper_fx("ambig");
-        let names: [&[u8]; 5] = [
+        let names: [&[u8]; 6] = [
+            "evil\u{2800}(box\u{2800}only)".as_bytes(),
             b"x -> fake",
             b"y (box only)",
             b"lit\\x1bb",
@@ -784,6 +785,8 @@ mod tests {
         let paths: Vec<&str> = t.lines().skip(1).map(|l| &l[col..]).collect();
         assert!(paths.contains(&"\"/x -> fake\""), "{t}");
         assert!(paths.contains(&"\"/y (box only)\""), "{t}");
+        // A Braille blank prints as a space but isn't whitespace.
+        assert!(paths.contains(&"\"/evil\u{2800}(box\u{2800}only)\""), "{t}");
         // A backslash in the name is doubled; a real ESC is \x1b.
         assert!(paths.contains(&"/lit\\\\x1bb"), "{t}");
         assert!(paths.contains(&"/esc\\x1bb"), "{t}");

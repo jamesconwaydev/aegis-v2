@@ -430,9 +430,10 @@ is different, it follows after `->`, and a filesystem only the tree's
 own mount namespace had is marked `(box only)`. Both happen only to a
 tree with a mount namespace of its own, such as a service with
 `PrivateTmp=`, and v0.4.0 doesn't box those, so for now the two paths
-are always the same. A path with a space
-in it is shown in double quotes, a `"` in it as `\"`, so no name can
-pass for that arrow or that mark. A directory that only
+are always the same. A `\` in a name is written `\\`. A path with a
+space in it, or anything else that prints as one, is shown in double
+quotes, a `"` in it as `\"`, so no name can pass for that arrow or that
+mark. A directory that only
 holds a changed file isn't listed itself, and the files the box was
 seeded with (the honeypot's CA, in honeypot mode) are left out. The
 order is the same every time: grouped by mount, in the order
@@ -447,14 +448,15 @@ Otherwise diff mounts `upper.img` itself: read-only, `nosuid`, `nodev`,
 Nothing shows up in your mount table and nothing is written to the
 image. If the host went down with the box running, the image's log
 wasn't closed cleanly; diff reads it without replaying the log and
-says so on its last line, since the newest changes may be missing.
+says so in a line after the list, since the newest changes may be
+missing.
 
 The tree that wrote the image is hostile, and diff reads it that way.
 It never follows a link: a link is listed, and what it points to is
 neither read nor walked. Names are escaped as in
 [Text from processes](#text-from-processes). It stops at 100,000
 entries, at 128 directories deep, at a path over 4,096 bytes, or once
-it holds 64 MiB of paths, and its last line says which. Past 4 GiB of
+it holds 64 MiB of paths as printed, and its last line says which. Past 4 GiB of
 comparing in all, a file the same size as the host's is counted as
 modified without being read, and a line says so. Entries it couldn't
 read are counted on a line of their own.

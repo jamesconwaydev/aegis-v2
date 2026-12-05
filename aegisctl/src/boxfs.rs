@@ -530,22 +530,31 @@ fn mount_ro(dev: &CStr, norecovery: bool) -> Result<OwnedFd, (String, i32)> {
 /// What `diff` and `show` read from `box_dir`: the upper layer,
 /// `mounts.json`, and `seeded.json` if the box was seeded.
 pub fn load(box_dir: &Path) -> Result<(Upper, Mounts, Seeded), String> {
-    let b = match open_path_dir(box_dir) {
-        Ok(b) => b,
-        Err(_) if !box_dir.exists() => return Err("has no box".into()),
-        Err(e) => return Err(e),
-    };
-    match lstatat(b.as_fd(), c"upper.img") {
+    load_at(open_box(box_dir)?.as_fd())
+}
+
+/// `box_dir`, opened once for everything read from it.
+fn open_box(box_dir: &Path) -> Result<OwnedFd, String> {
+    match open_path_dir(box_dir) {
+        Ok(b) => Ok(b),
+        Err(_) if !box_dir.exists() => Err("has no box".into()),
+        Err(e) => Err(e),
+    }
+}
+
+/// `load`, for the box directory open at `b`.
+fn load_at(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
+    match lstatat(b, c"upper.img") {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return Err("has no box".into()),
         Err(e) => return Err(format!("box/upper.img: {e}")),
     }
-    let mounts: Mounts = read_capped(b.as_fd(), "mounts.json")?;
-    let seeded: Seeded = match lstatat(b.as_fd(), c"seeded.json") {
+    let mounts: Mounts = read_capped(b, "mounts.json")?;
+    let seeded: Seeded = match lstatat(b, c"seeded.json") {
         Err(e) if e.kind() == ErrorKind::NotFound => Seeded::default(),
-        _ => read_capped(b.as_fd(), "seeded.json")?,
+        _ => read_capped(b, "seeded.json")?,
     };
-    Ok((open_at(b.as_fd())?, mounts, seeded))
+    Ok((open_at(b)?, mounts, seeded))
 }
 
 /// How an upper entry differs from the host.
@@ -771,6 +780,19 @@ fn same_bytes(up: BorrowedFd, host: BorrowedFd, name: &CStr) -> bool {
     }
 }
 
+/// What a path costs once printed, at most: pretty JSON writes a
+/// path that isn't UTF-8 as an array, up to 13 bytes a byte (indent,
+/// `255`, comma, newline); a UTF-8 one takes at most 6 (`\u00XX`), which
+/// also covers the text's `\xNN`.
+fn rendered(p: &[u8]) -> usize {
+    p.len()
+        * if std::str::from_utf8(p).is_ok() {
+            6
+        } else {
+            13
+        }
+}
+
 struct Walker {
     out: Walk,
     seen: usize,
@@ -779,6 +801,9 @@ struct Walker {
     dev: libc::dev_t,
     /// Path bytes kept so far.
     path_bytes: usize,
+    /// Names listed and not yet let go, at every level; the most at once.
+    held: usize,
+    peak_held: usize,
     /// Bytes left to compare; None compares nothing.
     budget: Option<u64>,
 }
@@ -790,7 +815,7 @@ impl Walker {
         if self.seeded.contains(&c.tree_path) {
             return true;
         }
-        let n = c.tree_path.len() + c.host_path.as_ref().map_or(0, Vec::len);
+        let n = rendered(&c.tree_path) + c.host_path.as_deref().map_or(0, rendered);
         if self.path_bytes + n > MAX_PATH_BYTES {
             self.out.cut(Cut::PathBytes);
             return false;
@@ -829,16 +854,38 @@ impl Walker {
         hp: Option<&[u8]>,
         depth: usize,
     ) -> bool {
-        let Ok(list) = names(up.as_fd(), MAX_ENTRIES - self.seen + 1) else {
+        // Entries are counted as they're listed, so the names held at all
+        // levels together never pass MAX_ENTRIES.
+        let room = MAX_ENTRIES - self.seen;
+        let Ok(mut list) = names(up.as_fd(), room + 1) else {
             self.out.unread += 1;
             return true;
         };
+        let full = list.len() > room;
+        if full {
+            list.truncate(room);
+            self.out.cut(Cut::Entries);
+        }
+        self.seen += list.len();
+        let n = list.len();
+        self.held += n;
+        self.peak_held = self.peak_held.max(self.held);
+        let go_on = self.entries(list, up, host, tree, hp, depth);
+        self.held -= n;
+        go_on && !full
+    }
+
+    /// `dir`'s work on the names it listed.
+    fn entries(
+        &mut self,
+        list: Vec<Vec<u8>>,
+        up: &OwnedFd,
+        host: Option<&OwnedFd>,
+        tree: &[u8],
+        hp: Option<&[u8]>,
+        depth: usize,
+    ) -> bool {
         for name in list {
-            if self.seen == MAX_ENTRIES {
-                self.out.cut(Cut::Entries);
-                return false;
-            }
-            self.seen += 1;
             // readdir names never hold a NUL.
             let Ok(cname) = CString::new(name.clone()) else {
                 continue;
@@ -1002,6 +1049,16 @@ fn walk_with(
     host_root: &Path,
     budget: Option<u64>,
 ) -> Walk {
+    run(upper, mounts, seeded, host_root, budget).out
+}
+
+fn run(
+    upper: &Upper,
+    mounts: &Mounts,
+    seeded: &Seeded,
+    host_root: &Path,
+    budget: Option<u64>,
+) -> Walker {
     let mut w = Walker {
         out: Walk {
             stale: upper.stale,
@@ -1011,14 +1068,16 @@ fn walk_with(
         seeded: seeded.paths.iter().map(|p| p.as_bytes().to_vec()).collect(),
         dev: fstat(upper.root.as_fd()).map_or(0, |s| s.st_dev),
         path_bytes: 0,
+        held: 0,
+        peak_held: 0,
         budget,
     };
     let u = match openat(upper.root.as_fd(), c"u", DIR_FLAGS) {
         Ok(u) => u,
-        Err(e) if e.kind() == ErrorKind::NotFound => return w.out,
+        Err(e) if e.kind() == ErrorKind::NotFound => return w,
         Err(_) => {
             w.out.unread += 1;
-            return w.out;
+            return w;
         }
     };
     let mut ups: Vec<_> = mounts.uppers.iter().collect();
@@ -1073,7 +1132,7 @@ fn walk_with(
             break;
         }
     }
-    w.out
+    w
 }
 
 /// A path from the upper layer, for a terminal, one way to read it
@@ -1089,7 +1148,8 @@ pub fn shown(b: &[u8]) -> String {
         }
     }
     let o = aegis_proto::clean(&o);
-    if o.chars().any(char::is_whitespace) {
+    // U+2800 prints as a blank and isn't whitespace to Unicode.
+    if o.chars().any(|c| c.is_whitespace() || c == '\u{2800}') {
         format!("\"{}\"", o.replace('"', "\\\""))
     } else {
         o
@@ -1207,10 +1267,9 @@ pub struct BoxView {
     pub merge_log: Result<Option<u64>, String>,
 }
 
-/// Lines in `box/merge.log` in `dir`, if it's there.
-fn merge_lines(dir: &Path) -> Result<Option<u64>, String> {
-    let b = open_path_dir(dir)?;
-    let f = match openat(b.as_fd(), c"merge.log", FILE_FLAGS) {
+/// Lines in `merge.log` in the box directory `b`, if it's there.
+fn merge_lines(b: BorrowedFd) -> Result<Option<u64>, String> {
+    let f = match openat(b, c"merge.log", FILE_FLAGS) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("box/merge.log: {e}")),
@@ -1249,8 +1308,18 @@ pub fn view(config: &Path, id: &str, euid: u32) -> BoxView {
         Ok(d) => d.join("box"),
         Err(e) => return err(e),
     };
-    let merge_log = merge_lines(&dir);
-    match load(&dir) {
+    let b = match open_box(&dir) {
+        Ok(b) => b,
+        Err(e) if e == "has no box" => {
+            return BoxView {
+                merge_log: Ok(None),
+                ..err("no box image".into())
+            }
+        }
+        Err(e) => return err(e),
+    };
+    let merge_log = merge_lines(b.as_fd());
+    match load_at(b.as_fd()) {
         Ok((up, mounts, seeded)) => BoxView {
             state,
             image: up.usage().ok_or_else(|| "unreadable".to_string()),
@@ -1823,5 +1892,50 @@ mod tests {
         assert!(xattr(fd.as_fd(), c"user.big").is_some());
         assert_eq!(xattr(fd.as_fd(), c"user.small").as_deref(), Some(&b"y"[..]));
         assert_eq!(xattr(fd.as_fd(), c"user.none"), None);
+    }
+
+    fn mkdir_fd(d: BorrowedFd, name: &[u8]) -> OwnedFd {
+        let c = CString::new(name).unwrap();
+        // SAFETY: a valid fd and a NUL-terminated name.
+        assert_eq!(
+            unsafe { libc::mkdirat(d.as_raw_fd(), c.as_ptr(), 0o755) },
+            0
+        );
+        openat(d, &c, DIR_FLAGS).unwrap()
+    }
+
+    #[test]
+    fn printed_paths_stay_within_the_path_budget() {
+        let f = Fx::new("printed");
+        let base = open_path_dir(&f.up("")).unwrap();
+        let d = mkdir_fd(base.as_fd(), &[0xff; 255]);
+        for i in 0..12000 {
+            touch(d.as_fd(), &format!("{i:05}"));
+        }
+        let w = f.walk();
+        assert!(w.cut_why.contains(&Cut::PathBytes), "{:?}", w.cut_why);
+        // What prints, not what's kept, is what the budget bounds.
+        let (j, t) = (json(&w), text(&w));
+        assert!(j.len() < MAX_PATH_BYTES + (8 << 20), "{}", j.len());
+        assert!(t.len() < MAX_PATH_BYTES + (8 << 20), "{}", t.len());
+    }
+
+    #[test]
+    fn names_held_across_levels_never_pass_the_entry_cap() {
+        let f = Fx::new("held");
+        let mut d = open_path_dir(&f.up("")).unwrap();
+        for _ in 0..3 {
+            let next = mkdir_fd(d.as_fd(), b"a");
+            for i in 0..40_000 {
+                touch(d.as_fd(), &format!("f{i:05}"));
+            }
+            d = next;
+        }
+        let u = Upper::at(&f.base.join("img")).unwrap();
+        let m = mounts(&[(0, "/", Some("/"))]);
+        let w = run(&u, &m, &Seeded::default(), &f.base.join("host"), None);
+        assert!(w.out.cut_why.contains(&Cut::Entries), "{:?}", w.out.cut_why);
+        assert!(w.peak_held <= MAX_ENTRIES, "{}", w.peak_held);
+        assert!(w.out.changes.len() <= MAX_ENTRIES);
     }
 }
