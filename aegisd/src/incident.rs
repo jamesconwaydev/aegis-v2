@@ -387,21 +387,22 @@ impl IncidentStore {
     /// timeline at worst one line behind; memory matches the file.
     #[cfg(test)]
     pub fn record(&self, d: &Decision, tree: &[ProcInfo], mode: Mode) -> Result<IncidentId> {
-        self.record_as(d, tree, mode, None)
+        self.record_as(d, tree, mode, None, false)
     }
 
     /// `record`, with the id a new incident should get. The event loop
     /// picks it so telemetry can name the incident before the write is
     /// done. Ignored when the process already belongs to an incident; on
     /// the rare clash with an old directory a random id is used instead.
-    /// An id naming an incident already here is the event loop's own
-    /// grouping, a process in a box, and the decision joins it.
+    /// With `in_box`, the process runs in that incident's box, which the
+    /// event loop knows by its cgroup, and the decision joins it.
     pub fn record_as(
         &self,
         d: &Decision,
         tree: &[ProcInfo],
         mode: Mode,
         want: Option<&str>,
+        in_box: bool,
     ) -> Result<IncidentId> {
         let Some(verdict) = verdict(d.tier) else {
             bail!("tier log is not an incident");
@@ -419,9 +420,8 @@ impl IncidentStore {
         let (existing, boot_id) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // The process's own membership wins; then the nearest
-            // ancestor's; then the incident the event loop put it in, if
-            // it is one: a process in a box belongs to the box's incident,
-            // and its parent, the restore's criu, has exited.
+            // ancestor's; then, for a process in a box, the box's
+            // incident: its parent, the restore's criu, has exited.
             let existing = g
                 .index
                 .get(&d.key)
@@ -433,7 +433,7 @@ impl IncidentStore {
                         .cloned()
                 })
                 .or_else(|| {
-                    want.filter(|w| g.incidents.contains_key(*w))
+                    want.filter(|w| in_box && g.incidents.contains_key(*w))
                         .map(String::from)
                 });
             let existing = existing.map(|id| g.incidents[&id].clone());
@@ -1273,6 +1273,42 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn only_a_box_member_joins_the_incident_the_event_loop_names() {
+        let dir = tmp("want");
+        let st = IncidentStore::open(&dir).unwrap();
+        let a = &[proc(10, None, b"/tmp/x")];
+        let x = st
+            .record(&dec(10, Tier::Throttle, 60.0), a, Mode::Audit)
+            .unwrap();
+        // An unrelated process the store has never seen, named into x by
+        // the event loop: as in v0.3.0, a new incident, not x.
+        let b = &[proc(20, None, b"/tmp/y")];
+        let y = st
+            .record_as(
+                &dec(20, Tier::Throttle, 60.0),
+                b,
+                Mode::Audit,
+                Some(&x.0),
+                false,
+            )
+            .unwrap();
+        assert_ne!(y, x);
+        // A process in x's box (no parent the store knows) joins x.
+        let c = &[proc(30, None, b"/tmp/z")];
+        let z = st
+            .record_as(
+                &dec(30, Tier::Throttle, 60.0),
+                c,
+                Mode::Audit,
+                Some(&x.0),
+                true,
+            )
+            .unwrap();
+        assert_eq!(z, x);
+        assert_eq!(st.list().len(), 2);
     }
 
     #[test]

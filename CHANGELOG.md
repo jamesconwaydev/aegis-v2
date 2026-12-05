@@ -124,7 +124,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dropped a payload in its box opened nothing and showed on no
   timeline. aegisd now knows each box by its `-b` scope's cgroup, and
   every decision for a process in it lands in the incident the box was
-  made for.
+  made for. It's recorded and nothing more: the box already contains
+  it, so it is never given a scope of its own. Processes outside a box
+  are grouped exactly as before.
 - A tree running from a memfd was dumped whole before criu's restore
   failed on it, with "No entry for reg-file-ID". The helper now refuses
   such a tree at its first check, naming the pid, and it stays

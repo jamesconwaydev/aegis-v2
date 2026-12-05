@@ -57,8 +57,9 @@ use crate::verify::{Verification, RPM_TIMEOUT};
 pub type ExeKey = (PathBuf, (u64, u64));
 
 /// A decision and the tree to record it against, sent to the writer.
-/// The id is the one the loop assigned when it opened the incident.
-pub type RecordJob = (Decision, Vec<ProcInfo>, Mode, String);
+/// The id is the one the loop assigned when it opened the incident; the
+/// flag says the process runs in that incident's box.
+pub type RecordJob = (Decision, Vec<ProcInfo>, Mode, String, bool);
 
 /// How long a signal waits for its verdict before it scores Unverified.
 /// A verification is at worst two rpm calls at their timeout plus a
@@ -960,13 +961,17 @@ impl Pipeline {
             .chain(ancestors.iter().cloned())
             .filter(|p| !matches!(p.key.tgid, 1 | 2))
             .collect();
+        let in_box = self.boxes.get(&subject.cgroup_id) == Some(&g);
         // Dropped (writer queue full): nothing counts as said, so the
         // next decision tries again, telemetry included.
-        if !self.record(&d, tree, &g) {
+        if !self.record(&d, tree, &g, in_box) {
             return;
         }
         self.said(&g, subject.key, &d, ts_ns);
-        if self.mode == Mode::Enforce {
+        // A box is its own containment: what runs in it is never moved
+        // to a new scope, and by the time a job ran it may have exited,
+        // with nothing left in /proc to say it was boxed.
+        if self.mode == Mode::Enforce && !in_box {
             self.enforce(&g, subject.key, d.tier);
         }
         let incident = g;
@@ -1160,9 +1165,9 @@ impl Pipeline {
     }
 
     /// Sends the decision to be recorded; false if it was dropped.
-    fn record(&mut self, d: &Decision, tree: Vec<ProcInfo>, id: &str) -> bool {
+    fn record(&mut self, d: &Decision, tree: Vec<ProcInfo>, id: &str, in_box: bool) -> bool {
         match &self.incidents.tx {
-            Some(tx) => match tx.try_send((d.clone(), tree, self.mode, id.to_string())) {
+            Some(tx) => match tx.try_send((d.clone(), tree, self.mode, id.to_string(), in_box)) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     self.incident_dropped += 1;
@@ -1183,7 +1188,7 @@ impl Pipeline {
             None => match self
                 .incidents
                 .store
-                .record_as(d, &tree, self.mode, Some(id))
+                .record_as(d, &tree, self.mode, Some(id), in_box)
             {
                 Ok(_) => true,
                 Err(e) => {
@@ -2269,6 +2274,36 @@ mod tests {
     }
 
     #[test]
+    fn a_box_member_is_scored_but_never_given_a_scope_job() {
+        let (mut p, _d) = pipeline("joined-enforce");
+        p.mode = Mode::Enforce;
+        p.handle(&exec(60, "/tmp/x", 0));
+        p.handle(&ev(EventKind::MemfdCreate, 60));
+        p.handle(&exec(60, "/memfd:x (deleted)", EXEC_MEMFD | EXEC_FROM_TMP));
+        let g = p.groups[&key(60)].clone();
+        assert!(!p.to_enforce.is_empty(), "the tree itself is quarantined");
+        p.to_enforce.clear();
+        let mut e = exec(70, "/usr/sbin/criu", 0);
+        e.cgroup_id = 777;
+        p.handle(&e);
+        p.handle(&fork(70, 71));
+        p.handle(&ev(EventKind::Exit, 70));
+        p.joined.lock().unwrap().push((777, g.clone()));
+        // It scores and is recorded, then exits before any job could run:
+        // nothing may have asked for it to be moved.
+        p.handle(&ev(EventKind::MemfdCreate, 71));
+        p.handle(&ev(EventKind::Exit, 71));
+        let id = crate::incident::IncidentId(g);
+        assert!(p
+            .store()
+            .timeline(&id)
+            .unwrap()
+            .iter()
+            .any(|l| l["tgid"] == 71));
+        assert!(p.to_enforce.is_empty(), "{:?}", p.to_enforce.len());
+    }
+
+    #[test]
     fn a_rising_tier_is_always_recorded() {
         let (mut p, _d) = pipeline("rise");
         // Shell at 65 (throttle), then a ptrace in the same process: 110.
@@ -2402,8 +2437,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel::<RecordJob>(256);
         p.incidents.tx = Some(tx);
         split_chain(&mut p, 80, 81, 80);
-        for (dec, tree, mode, id) in rx.try_iter() {
-            p.store().record_as(&dec, &tree, mode, Some(&id)).unwrap();
+        for (dec, tree, mode, id, in_box) in rx.try_iter() {
+            p.store()
+                .record_as(&dec, &tree, mode, Some(&id), in_box)
+                .unwrap();
         }
         let log = d.0.with_extension("jsonl");
         let text = std::fs::read_to_string(&log).unwrap();

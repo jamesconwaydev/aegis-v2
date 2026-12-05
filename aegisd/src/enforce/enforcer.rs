@@ -2725,7 +2725,7 @@ mod tests {
                 evidence: vec![],
             };
             store
-                .record_as(&d, &[proc(20)], Mode::Enforce, Some(&want))
+                .record_as(&d, &[proc(20)], Mode::Enforce, Some(&want), false)
                 .unwrap();
         });
         f.e.run(EnforceJob::Quarantine {
