@@ -261,7 +261,11 @@ it, re-pin the path in a later drop-in.
   `"refuse"` freezes it instead, exactly as v0.3 did. In a box, its
   writes go to a scratch layer and never reach your files. Only trees
   in the host's mount namespace are boxed; a sandboxed service, such as
-  most packaged daemons, is frozen as with `"refuse"`. The two keys are
+  most packaged daemons, is frozen as with `"refuse"`. So is a tree
+  with any process in a confined SELinux domain: only trees running in
+  `unconfined_t` or `unconfined_service_t` are boxed, because criu
+  restores a task's label before its credentials (see
+  [SELinux](selinux.md#the-box-helper-aegis_box_t)). The two keys are
   independent, so `"overlay"` with `"honeypot"` boxes the tree and
   points its network at the honeypot. It needs criu and
   `aegis-box@.service`; if either is missing, aegisd warns at start and

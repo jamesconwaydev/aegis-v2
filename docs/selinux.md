@@ -147,6 +147,19 @@ unconfined. So does each box's init, the box's PID 1, which the helper
 forks: it stays in `aegis_box_t`, unconfined, for as long as the box
 lives. The restored processes under it go back to their own contexts.
 
+v0.4 boxes only trees that run unconfined: every member in
+`unconfined_t` or `unconfined_service_t`. criu's restorer sets each
+task's SELinux label before its credentials, and a confined domain,
+such as `staff_t`, has no right to `setuid` back to its own user, so
+its restore would fail. The helper refuses such a tree at its first
+check, before anything is dumped, naming the domain and the process,
+and the tree stays quarantined as v0.3 would leave it. So does a tree
+whose context can't be read. The check holds in permissive mode too, so
+`setenforce` doesn't change what's boxed; only with SELinux disabled
+(no selinuxfs mounted), when there are no labels to restore, is it
+skipped. The policy grants nothing extra for this: criu never touches a
+confined tree.
+
 That's deliberate. criu has to ptrace a tree in any domain, open its
 files read-write, mount, and recreate a root process's credentials,
 then set each restored process back to its own SELinux context. Write

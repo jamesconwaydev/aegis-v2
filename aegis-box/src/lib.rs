@@ -95,28 +95,75 @@ pub use check::{qualify, ExternalEnd, Tree};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     NotFrozen,
-    LowPid { tgid: u32 },
-    Gone { tgid: u32 },
-    Recycled { tgid: u32 },
-    OutsideScope { tgid: u32 },
+    LowPid {
+        tgid: u32,
+    },
+    Gone {
+        tgid: u32,
+    },
+    Recycled {
+        tgid: u32,
+    },
+    OutsideScope {
+        tgid: u32,
+    },
     NotOneRoot,
-    Container { tgid: u32 },
+    Container {
+        tgid: u32,
+    },
     MixedNamespaces,
     SandboxedUnit,
-    Traced { tgid: u32 },
-    IoUring { tgid: u32 },
-    SysvShm { tgid: u32 },
-    AbsentFs { tgid: u32, fstype: String },
+    /// A member's SELinux domain isn't one criu can restore into;
+    /// `domain` is empty when its context couldn't be read.
+    Confined {
+        tgid: u32,
+        domain: String,
+    },
+    Traced {
+        tgid: u32,
+    },
+    IoUring {
+        tgid: u32,
+    },
+    SysvShm {
+        tgid: u32,
+    },
+    AbsentFs {
+        tgid: u32,
+        fstype: String,
+    },
     ForeignNetNs,
-    HiddenMount { tgid: u32 },
-    UnsupportedMapping { tgid: u32, kind: String },
-    UnknownSocket { tgid: u32 },
-    Unlisted { tgid: u32 },
-    UnsupportedFd { tgid: u32, kind: String },
-    NamespaceFd { tgid: u32 },
-    Device { tgid: u32, major: u32, minor: u32 },
-    MountNotMigrated { mount_point: String },
-    Unreadable { what: String },
+    HiddenMount {
+        tgid: u32,
+    },
+    UnsupportedMapping {
+        tgid: u32,
+        kind: String,
+    },
+    UnknownSocket {
+        tgid: u32,
+    },
+    Unlisted {
+        tgid: u32,
+    },
+    UnsupportedFd {
+        tgid: u32,
+        kind: String,
+    },
+    NamespaceFd {
+        tgid: u32,
+    },
+    Device {
+        tgid: u32,
+        major: u32,
+        minor: u32,
+    },
+    MountNotMigrated {
+        mount_point: String,
+    },
+    Unreadable {
+        what: String,
+    },
 }
 
 impl fmt::Display for Refusal {
@@ -151,6 +198,16 @@ impl fmt::Display for Refusal {
                 f,
                 "the tree has its own mount namespace, as a sandboxed service does, \
                  and only trees in the host's are boxed"
+            ),
+            Self::Confined { tgid, domain } if domain.is_empty() => write!(
+                f,
+                "process {tgid}'s SELinux context can't be read, and only trees running \
+                 unconfined are boxed"
+            ),
+            Self::Confined { tgid, domain } => write!(
+                f,
+                "a member runs confined ({domain}, pid {tgid}); criu can't restore a confined \
+                 tree, since it sets each task's label before its credentials"
             ),
             Self::Traced { tgid } => write!(f, "process {tgid} is being traced"),
             Self::IoUring { tgid } => write!(f, "process {tgid} has an io_uring"),

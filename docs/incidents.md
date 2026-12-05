@@ -291,6 +291,15 @@ find this in `actions`:
 }
 ```
 
+The helper refuses a tree with any process in a confined SELinux
+domain, at `box_check`, before anything is dumped: criu restores a
+task's label before its credentials, and a confined domain can't then
+`setuid` back. Only trees running in `unconfined_t` or
+`unconfined_service_t` are boxed, and the error names the first other
+domain and its pid. Such a tree stays at the floor, as a v0.3 drop-mode
+quarantine does. The check runs whether SELinux is enforcing or
+permissive, and is skipped only when SELinux is disabled.
+
 The helper also checks for room on the incident filesystem: the dump,
 the image and 1 GiB to spare. Short of that, it's a failed `box_check`
 too, so such a tree stays frozen. In honeypot mode that means frozen,

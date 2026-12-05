@@ -67,6 +67,9 @@ pub struct Env {
     pub sock_proto: SockProtoFn,
     /// `statfs(2)`'s `f_type` through a path.
     pub statfs: StatfsFn,
+    /// Whether SELinux is on, enforcing or permissive: selinuxfs is
+    /// mounted. Off, nothing has a label for criu to restore.
+    pub selinux: bool,
 }
 
 /// `statfs(2)` through a path, as `Env` takes it: the magic number.
@@ -130,6 +133,10 @@ impl Env {
                 // SAFETY: a NUL-terminated path; statfs fills st, which we own.
                 (unsafe { libc::statfs(c.as_ptr(), &mut st) } == 0).then_some(st.f_type as i64)
             }),
+            // Only a clear "not there" means off: an error counts as on.
+            selinux: Path::new("/sys/fs/selinux/enforce")
+                .try_exists()
+                .unwrap_or(true),
         })
     }
 }
@@ -373,6 +380,42 @@ pub fn qualify_in(
     }
     if tree_ns[NS_MNT] != host_ns[NS_MNT] {
         return Err(Refusal::SandboxedUnit);
+    }
+    // criu's restorer sets each task's SELinux label before its
+    // credentials, and a confined domain may not then setuid back: only
+    // unconfined trees are boxed. A context that can't be read refuses.
+    // With SELinux off there are no labels, and nothing to check. Every
+    // thread: each has its own context, and a bounded type can be set on
+    // one alone.
+    for &t in procs.keys().filter(|_| env.selinux) {
+        let tids: Vec<u32> = std::fs::read_dir(base(t).join("task"))
+            .map(|r| {
+                r.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let confined = |domain: String| Err(Refusal::Confined { tgid: t, domain });
+        if tids.is_empty() {
+            return confined(String::new());
+        }
+        for tid in tids {
+            let at = if tid == t {
+                base(t)
+            } else {
+                base(t).join("task").join(tid.to_string())
+            };
+            let domain = read(&at.join("attr/current"))
+                .and_then(|c| {
+                    c.trim_end_matches(['\0', '\n'])
+                        .split(':')
+                        .nth(2)
+                        .map(String::from)
+                })
+                .unwrap_or_default();
+            if !UNCONFINED.contains(&domain.as_str()) {
+                return confined(domain);
+            }
+        }
     }
     // The socket table is this namespace's; a tree in another can't be checked.
     if tree_ns[NS_NET] != env.net_ns {
@@ -690,6 +733,9 @@ pub fn qualify_in(
     })
 }
 
+/// The SELinux domains criu can restore a tree into.
+const UNCONFINED: [&str; 2] = ["unconfined_t", "unconfined_service_t"];
+
 fn push(v: &mut Vec<ExternalEnd>, e: ExternalEnd) {
     if !v.contains(&e) {
         v.push(e);
@@ -750,6 +796,17 @@ mod tests {
                 let d = dir.join(t.to_string());
                 std::fs::create_dir_all(d.join("task").join(t.to_string())).unwrap();
                 std::fs::create_dir_all(d.join("map_files")).unwrap();
+                // A root shell's context, as the kernel gives it.
+                std::fs::create_dir_all(d.join("attr")).unwrap();
+                std::fs::write(
+                    d.join("attr/current"),
+                    "unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023\0",
+                )
+                .unwrap();
+                // Its thread's view, which a copied thread inherits.
+                let td = d.join("task").join(t.to_string()).join("attr");
+                std::fs::create_dir_all(&td).unwrap();
+                std::fs::copy(d.join("attr/current"), td.join("current")).unwrap();
                 for l in std::fs::read_to_string(d.join("maps")).unwrap().lines() {
                     let f: Vec<&str> = l.splitn(6, ' ').collect();
                     if let Some(path) = f
@@ -853,6 +910,7 @@ mod tests {
                 })
                 .collect();
             Env {
+                selinux: !self.p("no_selinux").exists(),
                 hz: 100,
                 offset_ns: 0,
                 page_size: 4096,
@@ -1015,6 +1073,70 @@ mod tests {
             fx.write(&format!("{t}/mountinfo"), &mi);
         }
         assert_eq!(fx.check().unwrap_err(), Refusal::SandboxedUnit);
+    }
+
+    #[test]
+    fn a_confined_member_is_refused_by_its_domain() {
+        // criu's restorer sets a task's label before its credentials, and
+        // a confined domain may not then setuid: only unconfined trees go.
+        let fx = Fx::new("confined");
+        fx.write(
+            "371837/attr/current",
+            "staff_u:staff_r:staff_t:s0-s0:c0.c1023\0",
+        );
+        let r = fx.check().unwrap_err();
+        assert_eq!(
+            r,
+            Refusal::Confined {
+                tgid: 371837,
+                domain: "staff_t".into()
+            }
+        );
+        let why = r.to_string();
+        assert!(why.contains("staff_t") && why.contains("371837"), "{why}");
+        // A service's unconfined domain goes, as a root shell's does.
+        let fx = Fx::new("unconfined-service");
+        for t in TREE {
+            fx.write(
+                &format!("{t}/attr/current"),
+                "system_u:system_r:unconfined_service_t:s0\n",
+            );
+        }
+        fx.check().unwrap();
+        // A context that can't be read, or doesn't parse, refuses.
+        let fx = Fx::new("no-context");
+        std::fs::remove_file(fx.p("371839/attr/current")).unwrap();
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Confined { tgid: 371839, .. }
+        ));
+        // A thread in a confined type, its leader unconfined.
+        let fx = Fx::new("confined-thread");
+        let th = fx.p("371837/task/371900");
+        std::fs::create_dir_all(th.join("attr")).unwrap();
+        fx.write(
+            "371837/task/371900/attr/current",
+            "staff_u:staff_r:staff_t:s0\0",
+        );
+        assert_eq!(
+            fx.check().unwrap_err(),
+            Refusal::Confined {
+                tgid: 371837,
+                domain: "staff_t".into()
+            }
+        );
+        let fx = Fx::new("bad-context");
+        fx.write("371833/attr/current", "kernel\0");
+        assert!(matches!(
+            fx.check().unwrap_err(),
+            Refusal::Confined { tgid: 371833, .. }
+        ));
+        // With SELinux off (no selinuxfs) there's no label to restore:
+        // a member with no context boxes.
+        let fx = Fx::new("selinux-off");
+        std::fs::remove_file(fx.p("371839/attr/current")).unwrap();
+        fx.write("no_selinux", "");
+        fx.check().unwrap();
     }
 
     #[test]

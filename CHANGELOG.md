@@ -95,6 +95,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   have failed. A reload that turns on `"overlay"` while the
   incidents are still elsewhere leaves the box off and says it takes a
   restart.
+- A box takes only trees running unconfined, in `unconfined_t` or
+  `unconfined_service_t`. The helper refuses any other at its first
+  check, before a dump, naming the domain and pid: criu restores a
+  task's SELinux label before its credentials, so a confined tree can't
+  be restored. The tree stays quarantined as in v0.3.
 - `aegis_box_t`, the box helper's unconfined domain, is never an
   exclusion: like `unconfined_t`, it's ignored in
   `excluded_selinux_domains`, and listing it prints a warning. Any
