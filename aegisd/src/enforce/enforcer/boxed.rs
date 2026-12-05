@@ -1555,6 +1555,7 @@ impl Enforcer {
             let mut done = act("box_close", Some(&b), vec![], Ok(None));
             done.detail = Some("emptied".into());
             let mut acts = vec![done];
+            acts.extend(self.honeypot_closed(&id, "killed"));
             acts.extend(self.box_emptied(&id, &a.job, a.cgroup_id));
             self.finish(&id, acts, None);
         }
@@ -1669,7 +1670,8 @@ impl Enforcer {
             acts.push(k);
         }
         // A box the kill didn't reach may still talk: its address stays
-        // its own until a later kill lands or it empties (take_down).
+        // its own until a later kill lands or it empties (take_down, or
+        // retry_drains on a later tick).
         if killed {
             acts.extend(self.honeypot_closed(id, "killed"));
         }
@@ -5445,5 +5447,19 @@ pub(crate) mod tests {
         let j = job(&f);
         let acts = f.e.take_down(&id, &j, None, false);
         assert!(!acts.iter().any(|a| a.kind == "honeypot_close"));
+        // It empties on a later tick: closed then, once.
+        f.e.finish(&id, acts, None);
+        assert!(f.e.draining.contains_key(&id));
+        set(|w| {
+            w.fail_b_kill = false;
+            w.b_pop = false;
+        });
+        f.e.run(EnforceJob::Reassert);
+        assert!(f.e.draining.is_empty());
+        let n = f.kinds().iter().filter(|k| k.0 == "honeypot_close").count();
+        assert_eq!(n, 1);
+        f.e.run(EnforceJob::Reassert);
+        let n = f.kinds().iter().filter(|k| k.0 == "honeypot_close").count();
+        assert_eq!(n, 1, "once");
     }
 }

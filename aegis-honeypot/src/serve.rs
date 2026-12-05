@@ -277,7 +277,10 @@ async fn run(
 /// Whether a box's connection or datagram came through `aegis-hp`'s
 /// rules, which rewrite both ends to the incident's address. One that
 /// didn't (the rules flushed) is from the box's own `10.77.x.y`, and
-/// could name any incident's address: it isn't served.
+/// could name any incident's address: it isn't served. A forged
+/// `127.77.x.y` source is strict rp_filter's to drop in `aegis-hp`, set
+/// by the netns unit and on each veth; it outlives a flush, and nothing
+/// here can tell such a datagram from a real one.
 pub fn box_nated(peer: Ipv4Addr, local: Ipv4Addr) -> bool {
     peer == local
 }
