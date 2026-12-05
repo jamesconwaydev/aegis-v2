@@ -550,7 +550,6 @@ pub fn open_box(box_dir: &Path) -> Result<OwnedFd, String> {
     }
 }
 
-/// `load`, for the box directory open at `b`.
 /// `load_at` for merge and discard, which must never read a box whose
 /// image is still mounted at `box/upper`: decided once, here, and
 /// refused.
@@ -564,6 +563,7 @@ pub fn load_dead(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
 /// What `load_dead` says of a box whose image is still mounted.
 pub const STILL_MOUNTED: &str = "box/upper is still mounted";
 
+/// `load`, for the box directory open at `b`.
 pub fn load_at(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
     load_with(b, true)
 }

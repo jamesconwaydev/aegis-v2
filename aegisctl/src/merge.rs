@@ -1235,8 +1235,11 @@ fn mkdir(
             });
         }
     }
-    // The one just made: looked up by name, then opened, and the two the
-    // same inode, or someone swapped it in between.
+    // The one just made: looked up by name, then opened, the two the same
+    // inode, and owned by us. A swap before the lookup passes the inode
+    // test, but not this one: only root can make a directory root owns.
+    // Not the mode: a default ACL on the parent sets its group bits.
+    hook(4);
     let made = if was.is_none() {
         Some(boxfs::lstatat(dir, name).map_err(failed)?)
     } else {
@@ -1250,7 +1253,9 @@ fn mkdir(
     })?;
     if let Some(m) = made {
         let o = boxfs::fstat(d.as_fd()).map_err(failed)?;
-        if (o.st_dev, o.st_ino) != (m.st_dev, m.st_ino) {
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if (o.st_dev, o.st_ino) != (m.st_dev, m.st_ino) || o.st_uid != me {
             return Err(Skip::Conflict(Conflict::ExistsWhereBoxCreated));
         }
     }
@@ -3062,6 +3067,30 @@ mod tests {
             fs::remove_dir(&hn).unwrap();
             fs::create_dir(&hn).unwrap();
             fs::set_permissions(&hn, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+        let (t, relabelled, _) = f.exec(&s);
+        no_hook();
+        assert_eq!(
+            t,
+            [sk("/new", Skip::Conflict(Conflict::ExistsWhereBoxCreated))]
+        );
+        assert_eq!(fs::metadata(f.host("new")).unwrap().mode() & 0o7777, 0o755);
+        assert!(relabelled.is_empty());
+    }
+
+    #[test]
+    fn a_directory_swapped_before_its_lookup_is_left_alone() {
+        let f = Fx::new("mkdir-swap-early");
+        fs::create_dir(f.up("new")).unwrap();
+        fs::set_permissions(f.up("new"), fs::Permissions::from_mode(0o750)).unwrap();
+        let s = f.plan();
+        let hn = f.host("new");
+        at_stage(4, move || {
+            // Another user's directory in its place.
+            fs::remove_dir(&hn).unwrap();
+            fs::create_dir(&hn).unwrap();
+            fs::set_permissions(&hn, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::chown(&hn, Some(65534), Some(65534)).unwrap();
         });
         let (t, relabelled, _) = f.exec(&s);
         no_hook();

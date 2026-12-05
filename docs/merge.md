@@ -178,8 +178,9 @@ host's own processes can do that; the box is dead. Where nothing was
 there at the plan, the rename refuses to replace whatever appeared,
 and that path is a conflict. A filesystem that can't rename that way
 (NFS, some FUSE ones) fails the step rather than fall back to a plain
-rename. A directory merge makes is checked to be the one it made
-before anything is set on it.
+rename. A directory merge makes is checked before anything is set on
+it: the one it opens must be the one it looked up and owned by root,
+so one swapped in by another user is left alone.
 
 A few things that look odd and are on purpose:
 
