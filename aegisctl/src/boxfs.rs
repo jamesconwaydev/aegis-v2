@@ -872,7 +872,9 @@ impl Walker {
         self.peak_held = self.peak_held.max(self.held);
         let go_on = self.entries(list, up, host, tree, hp, depth);
         self.held -= n;
-        go_on && !full
+        // A full listing only means "list no more": what it did list is
+        // counted and bounded, so it is still visited and reported.
+        go_on
     }
 
     /// `dir`'s work on the names it listed.
@@ -1937,5 +1939,28 @@ mod tests {
         assert!(w.out.cut_why.contains(&Cut::Entries), "{:?}", w.out.cut_why);
         assert!(w.peak_held <= MAX_ENTRIES, "{}", w.peak_held);
         assert!(w.out.changes.len() <= MAX_ENTRIES);
+    }
+
+    #[test]
+    fn a_subdirectory_at_the_cap_never_drops_what_was_already_listed() {
+        // The first name in order is a directory holding one file; the
+        // listing above it fills the cap exactly.
+        let f = Fx::new("cap-sub");
+        let d = open_path_dir(&f.up("")).unwrap();
+        let sub = mkdir_fd(d.as_fd(), b"0");
+        touch(sub.as_fd(), "inner");
+        for i in 1..MAX_ENTRIES {
+            touch(d.as_fd(), &format!("f{i:06}"));
+        }
+        let u = Upper::at(&f.base.join("img")).unwrap();
+        let m = mounts(&[(0, "/", Some("/"))]);
+        let w = run(&u, &m, &Seeded::default(), &f.base.join("host"), None);
+        assert!(w.out.cut_why.contains(&Cut::Entries), "{:?}", w.out.cut_why);
+        assert!(
+            w.out.changes.len() >= MAX_ENTRIES - 1,
+            "{}",
+            w.out.changes.len()
+        );
+        assert!(w.peak_held <= MAX_ENTRIES, "{}", w.peak_held);
     }
 }
