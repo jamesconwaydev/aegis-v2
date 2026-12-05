@@ -112,8 +112,8 @@ box_gone() {
   [ -z "$(losetup -nO BACK-FILE | grep -F "$INC/$I/")" ]
   [ -z "$(ip -o link show | grep -F "$V")" ]
   if ip netns list | grep -qw aegis-hp; then
-    [ -z "$(ip -n aegis-hp -o link show | grep -F "$V")" ]
-    [ -z "$(ip netns exec aegis-hp nft list tables | grep -F "$V")" ]
+    [ -z "$(nsenter --net=/run/netns/aegis-hp ip -o link show | grep -F "$V")" ]
+    [ -z "$(nsenter --net=/run/netns/aegis-hp nft list tables | grep -F "$V")" ]
   fi
   [ -z "$(ls /var/lib/aegis-v2/observing | grep -F "$I")" ]
   [ -s $INC/$I/box/upper.img ]
@@ -1217,7 +1217,10 @@ wait_st 240 boxed
 copy
 report 120 '^done$'
 V=aeb${I: -12}
-ip -n aegis-hp -o link show | grep -qF $V
+nsenter --net=/run/netns/aegis-hp ip -o link show | grep -qF $V
+# The namespace's unit set its sysctls: no forwarding, strict rp_filter.
+[ "$(nsenter --net=/run/netns/aegis-hp sysctl -n net.ipv4.ip_forward \\
+  net.ipv6.conf.all.forwarding net.ipv4.conf.all.rp_filter | tr '\\n' ' ')" = '0 0 1 ' ]
 aegisctl incidents kill $I
 wait_st 60 killed
 helper_done

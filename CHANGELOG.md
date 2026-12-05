@@ -118,6 +118,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `aegis-honeypot-netns.service` failed to start on a stock Rocky 10
+  host, so a box couldn't reach the honeypot at all: `ip netns exec` and
+  `ip -n` mount a fresh sysfs over `/sys`, which SELinux refuses there.
+  It now brings up the namespace's loopback and sets its sysctls through
+  `nsenter`, which mounts nothing.
 - What a boxed tree did never reached its incident. aegisd linked a
   process to its incident through its parents, and a copy's parent is
   the criu that restored it, which exits; so a copy that scanned or

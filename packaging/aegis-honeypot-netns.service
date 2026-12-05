@@ -19,8 +19,11 @@ Documentation=https://github.com/jamesconwaydev/aegis-v2
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/ip netns add aegis-hp
-ExecStart=/usr/sbin/ip -n aegis-hp link set lo up
-ExecStart=/usr/sbin/ip netns exec aegis-hp sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0 net.ipv4.conf.all.rp_filter=1
+# nsenter, not `ip -n` or `ip netns exec`, which mount a fresh sysfs
+# over /sys: SELinux refuses that on a stock host. ip and
+# /proc/sys/net follow the network namespace alone.
+ExecStart=/usr/bin/nsenter --net=/run/netns/aegis-hp /usr/sbin/ip link set lo up
+ExecStart=/usr/bin/nsenter --net=/run/netns/aegis-hp sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0 net.ipv4.conf.all.rp_filter=1
 ExecStop=/usr/sbin/ip netns delete aegis-hp
 
 [Install]

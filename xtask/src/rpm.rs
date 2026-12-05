@@ -465,6 +465,28 @@ fn only_these_enter(text: &str, perm: &str, want: &[(&str, &str)]) -> Result<()>
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_netns_unit_mounts_nothing() {
+        // `ip netns exec` and `ip -n` mount a fresh sysfs over /sys, which
+        // SELinux refuses on a stock host; nsenter enters the namespace
+        // alone.
+        let unit =
+            std::fs::read_to_string(crate::root().join("packaging/aegis-honeypot-netns.service"))
+                .unwrap();
+        let exec: Vec<&str> = unit.lines().filter(|l| l.starts_with("Exec")).collect();
+        assert!(
+            exec.iter()
+                .all(|l| !l.contains("netns exec") && !l.contains("ip -n ")),
+            "{exec:?}"
+        );
+        assert!(
+            exec.iter()
+                .any(|l| l
+                    .starts_with("ExecStart=/usr/bin/nsenter --net=/run/netns/aegis-hp sysctl")),
+            "{exec:?}"
+        );
+    }
+
     const SPEC: &str = include_str!("../../packaging/aegis-v2.spec");
 
     /// Every spec section whose header is `name` (any subpackage), each

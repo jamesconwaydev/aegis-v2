@@ -439,7 +439,7 @@ share an address.
 To see what each box sent, and what its rules dropped:
 
 ```sh
-ip netns exec aegis-hp nft list ruleset
+nsenter --net=/run/netns/aegis-hp nft list ruleset
 ```
 
 A packet to an address outside never reaches a rule counter: with no
@@ -447,7 +447,7 @@ route out, it dies at routing in `aegis-hp`. Those show only in the
 namespace's own counters, `IpInNoRoutes` and `IpInAddrErrors`:
 
 ```sh
-ip netns exec aegis-hp nstat -az IpInNoRoutes IpInAddrErrors
+nsenter --net=/run/netns/aegis-hp nstat -az IpInNoRoutes IpInAddrErrors
 ```
 
 ### The CA inside a box

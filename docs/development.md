@@ -148,17 +148,6 @@ One difference from a real Rocky box: Lima's image boots with SELinux
 permissive, so a policy denial won't show up here. Test anything
 SELinux-sensitive on an enforcing x86_64 host as well.
 
-Lima's image also leaves the directory under the `/sys` mountpoint on
-its root disk unlabelled. `ip netns exec` mounts sysfs there, so
-`aegis-honeypot-netns.service` fails on it once SELinux is enforcing,
-and with it every box scenario in honeypot mode. Give that one
-directory the label the policy names for `/sys`, once per VM:
-
-```sh
-limactl shell aegis-rocky10 sudo sh -c 'mkdir -p /mnt/root && mount --bind / /mnt/root \
-  && chcon system_u:object_r:sysfs_t:s0 /mnt/root/sys; umount /mnt/root; rmdir /mnt/root'
-```
-
 `limactl stop aegis-rocky10` when you're done; `limactl delete` throws
 it away.
 
