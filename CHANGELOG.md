@@ -115,6 +115,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to follow a redirect, and any reply other than 2xx counts as a failed
   export and shows up as `http status 302` (or whichever code) in the
   log and the failure count.
+- A procfs, sysfs or other kernel filesystem mounted anywhere but its
+  usual place (a chroot's `/srv/jail/proc`, an rbind of `/proc`) came
+  into the box as a fresh, writable instance with none of the read-only
+  or masked paths a box's `/proc` and `/sys` get. A root tree in the box
+  could write `core_pattern` there and run a command as root on the
+  host. The box now leaves such a mount out, and a tree that has a file,
+  a mapping or its working directory on one is refused before the dump,
+  naming the mount. The same refusal ends a single procfs file bound
+  elsewhere, which used to fail every build on that host.
 - A boxed root tree could read `/etc/aegis-v2` (an OTLP token, a webhook
   URL) and `/var/lib/aegis-honeypot` (the CA key, other incidents'
   captured sessions). Both are now hidden in the box, as
@@ -122,6 +131,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A box built while another box was running kept that box's image
+  mounted, under an overlay of its own, until it ended. The first box
+  couldn't be merged meanwhile ("not unmounted cleanly"), `diff` could
+  miss its newest changes, and after `discard` its loop device and
+  blocks stayed allocated. A box now leaves out every mount under a path
+  it hides, Aegis's own state among them.
 - `aegis-honeypot-netns.service` failed to start on a stock Rocky 10
   host, so a box couldn't reach the honeypot at all: `ip netns exec` and
   `ip -n` mount a fresh sysfs over `/sys`, which SELinux refuses there.

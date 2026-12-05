@@ -14,8 +14,18 @@ use crate::Refusal;
 
 /// Filesystems a writable directory mount may be overlaid on.
 pub const OVERLAY_FS: [&str; 5] = ["xfs", "ext4", "btrfs", "tmpfs", "nfs4"];
-/// Made afresh inside the box, never carried over.
-pub const FRESH_FS: [&str; 6] = ["proc", "sysfs", "devtmpfs", "devpts", "mqueue", "selinuxfs"];
+/// Made afresh inside the box, never carried over, each at the one
+/// mount point it has. One mounted anywhere else (a chroot's procfs, an
+/// rbind of `/sys`) is left out: the masks and read-only paths the box
+/// puts on a fresh one are fixed paths under `/proc` and `/sys`.
+pub const FRESH_FS: [(&str, &str); 6] = [
+    ("proc", "/proc"),
+    ("sysfs", "/sys"),
+    ("devtmpfs", "/dev"),
+    ("devpts", "/dev/pts"),
+    ("mqueue", "/dev/mqueue"),
+    ("selinuxfs", "/sys/fs/selinux"),
+];
 /// Never in the box at all.
 pub const ABSENT_FS: [&str; 8] = [
     "cgroup",
@@ -172,10 +182,24 @@ pub fn plan(tree: &[Mount], used: &BTreeSet<u32>) -> Result<Vec<(Mount, Planned)
     let mut out = Vec::with_capacity(tree.len());
     for m in tree {
         let fs = m.fstype.as_str();
+        let fresh = FRESH_FS.iter().find(|(f, _)| *f == fs);
+        // Hidden in the box whatever it is: another box's image, say,
+        // which an overlay here would keep mounted.
+        let hidden = crate::build::HIDDEN
+            .iter()
+            .any(|h| under(&m.mount_point, h).is_some());
         let w = if ABSENT_FS.contains(&fs) {
             Planned::Dropped
-        } else if FRESH_FS.contains(&fs) {
-            Planned::Fresh
+        } else if fresh.is_some() || hidden {
+            if fresh.is_some_and(|(_, at)| *at == m.mount_point) && !hidden {
+                Planned::Fresh
+            } else if used.contains(&m.id) {
+                return Err(Refusal::MountLeftOut {
+                    mount_point: m.mount_point.clone(),
+                });
+            } else {
+                Planned::Dropped
+            }
         } else if m.read_only() {
             Planned::Keep
         } else if !m.file && OVERLAY_FS.contains(&fs) {
@@ -360,6 +384,86 @@ mod tests {
             let e = plan(&m, &BTreeSet::from([id])).unwrap_err();
             assert!(matches!(e, Refusal::MountNotMigrated { .. }), "{e}");
         }
+    }
+
+    #[test]
+    fn a_fresh_filesystem_anywhere_but_its_own_mount_point_is_left_out() {
+        // A chroot's procfs, an rbind of /proc and /sys, and one procfs
+        // file bound over another path.
+        let t = line(10, "0:22", "/", "/proc", "rw,nosuid", "proc")
+            + &line(11, "0:90", "/", "/srv/jail/proc", "rw,nosuid", "proc")
+            + &line(12, "0:22", "/", "/mnt/rproc", "rw,nosuid", "proc")
+            + &line(
+                13,
+                "0:22",
+                "/sys/kernel/core_pattern",
+                "/etc/cp",
+                "rw",
+                "proc",
+            )
+            + &line(14, "0:21", "/", "/srv/jail/sys", "ro,nosuid", "sysfs")
+            + &line(15, "0:5", "/", "/srv/jail/dev", "rw,nosuid", "devtmpfs")
+            + &line(
+                16,
+                "0:23",
+                "/",
+                "/srv/jail/sys/fs/selinux",
+                "rw",
+                "selinuxfs",
+            );
+        let mut m = parse(&t).unwrap();
+        m[3].file = true;
+        let p = plan(&m, &BTreeSet::new()).unwrap();
+        assert_eq!(*at(&p, "/proc"), Planned::Fresh);
+        for mp in [
+            "/srv/jail/proc",
+            "/mnt/rproc",
+            "/etc/cp",
+            "/srv/jail/sys",
+            "/srv/jail/dev",
+            "/srv/jail/sys/fs/selinux",
+        ] {
+            assert_eq!(*at(&p, mp), Planned::Dropped, "{mp}");
+        }
+        // One the tree uses refuses the box, by name, instead.
+        for (id, mp) in [(11, "/srv/jail/proc"), (12, "/mnt/rproc"), (13, "/etc/cp")] {
+            let e = plan(&m, &BTreeSet::from([id])).unwrap_err();
+            assert!(
+                matches!(&e, Refusal::MountLeftOut { mount_point } if mount_point == mp),
+                "{e}"
+            );
+            assert!(e.to_string().contains(mp), "{e}");
+        }
+        assert_eq!(
+            *at(&plan(&m, &BTreeSet::from([10])).unwrap(), "/proc"),
+            Planned::Fresh
+        );
+    }
+
+    #[test]
+    fn a_mount_where_the_box_hides_everything_is_left_out() {
+        // Another box's image, mounted while that box runs, and a read-only
+        // mount below the honeypot's state.
+        let t = line(1, "252:3", "/", "/", "rw", "xfs")
+            + &line(
+                2,
+                "7:0",
+                "/",
+                "/var/lib/aegis-v2/incidents/AEG-20261203-101500-0123456789abcdef/box/upper",
+                "rw,nosuid,nodev",
+                "xfs",
+            )
+            + &line(3, "252:3", "/x", "/var/lib/aegis-honeypot/x", "ro", "xfs")
+            + &line(4, "0:40", "/", "/var/lib/aegis-v2x", "rw", "tmpfs");
+        let m = parse(&t).unwrap();
+        let p = plan(&m, &BTreeSet::new()).unwrap();
+        assert_eq!(p[0].1, Planned::Overlay { n: 0 });
+        assert_eq!(p[1].1, Planned::Dropped);
+        assert_eq!(p[2].1, Planned::Dropped);
+        // Only whole components count.
+        assert_eq!(p[3].1, Planned::Overlay { n: 1 });
+        let e = plan(&m, &BTreeSet::from([2])).unwrap_err();
+        assert!(matches!(e, Refusal::MountLeftOut { .. }), "{e}");
     }
 
     /// The per-mount options of each line, split from the raw text: an

@@ -164,6 +164,9 @@ pub enum Refusal {
     MountNotMigrated {
         mount_point: String,
     },
+    MountLeftOut {
+        mount_point: String,
+    },
     Unreadable {
         what: String,
     },
@@ -262,6 +265,10 @@ impl fmt::Display for Refusal {
             Self::MountNotMigrated { mount_point } => write!(
                 f,
                 "the tree uses {mount_point:?}, a writable mount the box can't overlay"
+            ),
+            Self::MountLeftOut { mount_point } => write!(
+                f,
+                "the tree uses {mount_point:?}, a mount the box leaves out"
             ),
             Self::Unreadable { what } => write!(f, "couldn't read {what}"),
         }
