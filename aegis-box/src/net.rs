@@ -53,6 +53,10 @@ pub fn hp_rules(ifname: &str, addr: Ipv4Addr, tcp: u16, dns: u16) -> String {
     let own = box_addr(addr);
     format!(
         "table ip {t} {{
+\tchain hp_raw {{
+\t\ttype filter hook prerouting priority raw; policy accept;
+\t\tiifname \"{ifname}\" ip saddr != {own} counter drop
+\t}}
 \tchain hp_pre {{
 \t\ttype nat hook prerouting priority dstnat; policy accept;
 \t\tiifname \"{ifname}\" meta l4proto tcp counter dnat to {addr}:{tcp}
@@ -145,6 +149,7 @@ pub(crate) fn setup_with(
     if crate::build::start_time_ns(init_pid)? != init_start_ns {
         return Err(format!("process {init_pid} isn't the box init any more"));
     }
+    // The helper's pid, not /proc/self: ip and nsenter resolve it.
     let box_ns = format!("/proc/{}/fd/{}", std::process::id(), ns.as_raw_fd());
     let v = veth_name(id);
     let own = box_addr(addr);
@@ -311,6 +316,10 @@ mod tests {
         // boxes' tables don't drop each other's traffic, and IPv6 from it
         // dropped too.
         let want = "table ip aegis_aeb456789abcdef {
+\tchain hp_raw {
+\t\ttype filter hook prerouting priority raw; policy accept;
+\t\tiifname \"aeb456789abcdef\" ip saddr != 10.77.0.5 counter drop
+\t}
 \tchain hp_pre {
 \t\ttype nat hook prerouting priority dstnat; policy accept;
 \t\tiifname \"aeb456789abcdef\" meta l4proto tcp counter dnat to 127.77.0.5:2580
@@ -358,6 +367,16 @@ table ip6 aegis_aeb456789abcdef {
             assert!(lines[i].ends_with("policy drop;"), "{}", lines[i]);
             assert_eq!(lines[i + 1], "}", "a forward chain has a rule");
         }
+        // Before conntrack, anything not from the box's own address goes.
+        let raw = lines
+            .iter()
+            .position(|l| l.contains("hook prerouting priority raw;"))
+            .expect("a raw prerouting chain");
+        assert_eq!(
+            lines[raw + 1],
+            format!("iifname \"{ifname}\" ip saddr != 10.77.1.2 counter drop")
+        );
+        assert_eq!(lines[raw + 2], "}");
         // Each family's input chain ends in a drop for the interface.
         let drop = format!("iifname \"{ifname}\" counter drop");
         for (i, l) in lines

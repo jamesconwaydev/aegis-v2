@@ -17,7 +17,7 @@ use tokio::net::UdpSocket;
 use tokio::time::{sleep_until, Instant};
 
 use crate::dns;
-use crate::serve::{incident_addr, reserve, Server};
+use crate::serve::{box_nated, incident_addr, reserve, Server};
 use crate::session::{Conn, Session, Slot, Slots, Transport};
 
 /// Queries from one client port this close together are one session.
@@ -50,6 +50,22 @@ impl Group {
 pub struct Groups(HashMap<(Ipv4Addr, SocketAddrV4), Group>);
 
 impl Groups {
+    /// `datagram` for the box socket: one `box_nated` refuses is
+    /// ignored.
+    pub fn box_datagram(
+        &mut self,
+        srv: &Server,
+        msg: &[u8],
+        src: SocketAddrV4,
+        local: SocketAddrV4,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        if !box_nated(*src.ip(), *local.ip()) {
+            return None;
+        }
+        self.datagram(srv, msg, src, local, now)
+    }
+
     /// Records one datagram from `src` to `local` and returns the reply
     /// to send. Over a cap the reply is still sent, since it costs no
     /// disk and no fd, but nothing is recorded.
@@ -293,7 +309,8 @@ fn send(fd: RawFd, data: &[u8], to: SocketAddrV4, from: Ipv4Addr) -> io::Result<
 }
 
 /// Answers and records DNS on `sock` forever.
-pub async fn serve(srv: Rc<Server>, sock: UdpSocket) {
+/// `boxed`: the box socket, whose datagrams `box_datagram` takes.
+pub async fn serve(srv: Rc<Server>, sock: UdpSocket, boxed: bool) {
     let port = sock.local_addr().map_or(0, |a| a.port());
     let fd = sock.as_raw_fd();
     // The largest UDP payload there is, so no datagram is cut short.
@@ -308,7 +325,13 @@ pub async fn serve(srv: Rc<Server>, sock: UdpSocket) {
             r = sock.async_io(Interest::READABLE, || recv(fd, &mut buf)) => match r {
                 Ok(Some((n, src, ip))) => {
                     let local = SocketAddrV4::new(ip, port);
-                    if let Some(reply) = groups.datagram(&srv, &buf[..n], src, local, Instant::now()) {
+                    let now = Instant::now();
+                    let reply = if boxed {
+                        groups.box_datagram(&srv, &buf[..n], src, local, now)
+                    } else {
+                        groups.datagram(&srv, &buf[..n], src, local, now)
+                    };
+                    if let Some(reply) = reply {
                         // Lost like any datagram if it fails; the client asks again.
                         let _ = sock.async_io(Interest::WRITABLE, || send(fd, &reply, src, ip)).await;
                     }
@@ -569,7 +592,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 tokio::select! {
-                    () = serve(srv.clone(), sock) => unreachable!(),
+                    () = serve(srv.clone(), sock, false) => unreachable!(),
                     () = client => {}
                 }
             })
@@ -607,6 +630,26 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read_dir(&srv.spool).unwrap().count(), 0);
+        std::fs::remove_dir_all(&srv.spool).unwrap();
+    }
+
+    #[test]
+    fn the_box_socket_ignores_a_datagram_aegis_hp_didnt_nat() {
+        let srv = server("uboxpeer", 10_000, Duration::from_secs(300));
+        let mut g = Groups::default();
+        let q = query(1, "a.example.", A);
+        // Another box's own address, straight at this incident's.
+        let raw = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 6), 4000);
+        assert_eq!(
+            g.box_datagram(&srv, &q, raw, at(INCIDENT), Instant::now()),
+            None
+        );
+        assert_eq!(std::fs::read_dir(&srv.spool).unwrap().count(), 0);
+        // NATed: peer and local both the incident's address.
+        let nated = SocketAddrV4::new(INCIDENT, 4000);
+        assert!(g
+            .box_datagram(&srv, &q, nated, at(INCIDENT), Instant::now())
+            .is_some());
         std::fs::remove_dir_all(&srv.spool).unwrap();
     }
 }

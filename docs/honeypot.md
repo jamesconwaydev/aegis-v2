@@ -419,10 +419,14 @@ to the gateway included) and IPv6.
 `aegis-honeypot-netns.service` turns forwarding off inside `aegis-hp`,
 whatever the host's setting, and `aegis-hp` has no route out. So if
 every rule there is flushed, a box reaches no other box and nothing
-outside. All it can reach is the honeypot's sockets at its gateway,
-and the honeypot closes a connection, or ignores a datagram, whose
-address isn't an incident's, without recording it. `systemctl reload
-nftables` doesn't touch another namespace's rules.
+outside: nothing that answers it or files what it sends. What it can
+still reach is the honeypot's box sockets, at its gateway or at any
+incident's address, and a TCP connect there does complete its
+handshake. But those sockets serve only what the rules rewrote, where
+both ends are the incident's address. A connection from a box's own
+`10.77.x.y` is closed at once with no data, and a datagram from it is
+ignored; neither is recorded. `systemctl reload nftables` doesn't
+touch another namespace's rules.
 
 The honeypot answers as it does for an observed tree, and sessions
 file by address in the same way. The box opens its address at
@@ -432,10 +436,18 @@ address is reused is the same too. `[box] max_incidents` caps boxes,
 not `[honeypot] max_incidents`, and a box and an observed tree never
 share an address.
 
-To see what each box sent and what was dropped:
+To see what each box sent, and what its rules dropped:
 
 ```sh
 ip netns exec aegis-hp nft list ruleset
+```
+
+A packet to an address outside never reaches a rule counter: with no
+route out, it dies at routing in `aegis-hp`. Those show only in the
+namespace's own counters, `IpInNoRoutes` and `IpInAddrErrors`:
+
+```sh
+ip netns exec aegis-hp nstat -az IpInNoRoutes IpInAddrErrors
 ```
 
 ### The CA inside a box

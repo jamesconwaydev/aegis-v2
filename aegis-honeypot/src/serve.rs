@@ -274,10 +274,41 @@ async fn run(
     Ok(())
 }
 
+/// Whether a box's connection or datagram came through `aegis-hp`'s
+/// rules, which rewrite both ends to the incident's address. One that
+/// didn't (the rules flushed) is from the box's own `10.77.x.y`, and
+/// could name any incident's address: it isn't served.
+pub fn box_nated(peer: Ipv4Addr, local: Ipv4Addr) -> bool {
+    peer == local
+}
+
 /// Accepts forever, one local task per connection.
 pub async fn accept(srv: Rc<Server>, l: TcpListener, forced: Option<Protocol>) {
+    accept_if(srv, l, forced, |_| true).await;
+}
+
+/// `accept` for the box sockets: a connection `box_nated` refuses is
+/// closed at once.
+pub async fn accept_box(srv: Rc<Server>, l: TcpListener, forced: Option<Protocol>) {
+    accept_if(srv, l, forced, |io| {
+        matches!(
+            (io.local_addr(), io.peer_addr()),
+            (Ok(SocketAddr::V4(l)), Ok(SocketAddr::V4(p))) if box_nated(*p.ip(), *l.ip())
+        )
+    })
+    .await;
+}
+
+async fn accept_if(
+    srv: Rc<Server>,
+    l: TcpListener,
+    forced: Option<Protocol>,
+    admit: impl Fn(&TcpStream) -> bool,
+) {
     loop {
         match l.accept().await {
+            // Dropped: closed, nothing recorded.
+            Ok((io, _)) if !admit(&io) => {}
             Ok((io, _)) => {
                 let srv = srv.clone();
                 tokio::task::spawn_local(async move {
@@ -727,5 +758,54 @@ pub(crate) mod tests {
         let (c, io) = pair(INCIDENT).await;
         drop(c);
         assert_eq!(original_dst(&io), None);
+    }
+
+    #[test]
+    fn a_box_peer_is_served_only_when_natted() {
+        let other = Ipv4Addr::new(127, 77, 0, 9);
+        assert!(box_nated(INCIDENT, INCIDENT));
+        assert!(!box_nated(Ipv4Addr::new(10, 77, 0, 6), other));
+        assert!(!box_nated(Ipv4Addr::new(10, 77, 0, 6), INCIDENT));
+    }
+
+    /// What a client from `from` gets for an HTTP request to a box
+    /// listener on the incident address.
+    async fn box_answer(srv: &Rc<Server>, from: Ipv4Addr) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let l = TcpListener::bind((INCIDENT, 0)).await.unwrap();
+        let at = l.local_addr().unwrap();
+        let task = tokio::task::spawn_local(accept_box(srv.clone(), l, Some(Protocol::Http)));
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.bind((from, 0).into()).unwrap();
+        let mut c = s.connect(at).await.unwrap();
+        c.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        let _ = bounded(srv, c.read_to_end(&mut got)).await;
+        task.abort();
+        got
+    }
+
+    #[tokio::test]
+    async fn the_box_socket_refuses_a_peer_aegis_hp_didnt_nat() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let srv = server("hboxpeer", 1000, Duration::from_secs(5));
+                // Another box's own address, straight at this incident's.
+                let refused = box_answer(&srv, Ipv4Addr::new(127, 0, 0, 6)).await;
+                assert!(
+                    refused.is_empty(),
+                    "{:?}",
+                    String::from_utf8_lossy(&refused)
+                );
+                assert_eq!(std::fs::read_dir(&srv.spool).unwrap().count(), 0);
+                // NATed: peer and local both the incident's address.
+                let served = box_answer(&srv, INCIDENT).await;
+                assert!(
+                    served.starts_with(b"HTTP/1."),
+                    "{:?}",
+                    String::from_utf8_lossy(&served)
+                );
+            })
+            .await;
     }
 }

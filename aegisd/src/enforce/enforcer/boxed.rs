@@ -1190,10 +1190,12 @@ impl Enforcer {
         let mut acts = Vec::new();
         let live = !matches!(self.sys.is_populated(QUARANTINE_SLICE, &b), Ok(false));
         let r = if live { Some(self.sys.kill(&b)) } else { None };
-        if r.as_ref().is_none_or(Result::is_ok) {
+        let empty = self.wait_empty(&b);
+        // Closed once nothing in the box can talk: the kill landed, or it
+        // emptied (a kill fails on a scope that has just unloaded).
+        if r.as_ref().is_none_or(Result::is_ok) || empty {
             acts.extend(self.honeypot_closed(id, "killed"));
         }
-        let empty = self.wait_empty(&b);
         if let Some(r) = r {
             let mut a = act("box_close", Some(&b), vec![], r.map(|()| None));
             // An emptied scope is unloaded, so the kill can fail for want
@@ -2300,6 +2302,8 @@ pub(crate) mod tests {
         shared_at_start: Vec<bool>,
         /// `systemctl kill` of the box fails.
         fail_b_kill: bool,
+        /// ... after its last process has gone.
+        b_gone_on_kill: bool,
     }
     impl Default for World {
         fn default() -> Self {
@@ -2340,6 +2344,7 @@ pub(crate) mod tests {
                 fail_b_freeze: false,
                 b_mem: 0,
                 fail_b_kill: false,
+                b_gone_on_kill: false,
             }
         }
     }
@@ -2464,6 +2469,9 @@ pub(crate) mod tests {
                 Kill::Errs => bail!("systemctl kill: exit Some(1): Access denied"),
             },
             ["kill", "--signal=SIGKILL", u] if u == b && w.fail_b_kill => {
+                if w.b_gone_on_kill {
+                    set(|w| w.b_pop = false);
+                }
                 bail!("systemctl kill: exit Some(1): Access denied")
             }
             ["kill", "--signal=SIGKILL", u] if u == b && !w.b_kill_slow => set(|w| w.b_pop = false),
@@ -5411,5 +5419,31 @@ pub(crate) mod tests {
         assert_eq!((c.ok, c.detail.as_deref()), (true, Some("killed")));
         assert_eq!(count(&f, "honeypot_close"), 1);
         assert_eq!(f.e.closed[&addr].0, f.id);
+    }
+
+    #[test]
+    fn a_box_that_empties_as_its_kill_fails_closes_its_address() {
+        let mut f = bx_hp("box-hp-takedown-empties");
+        migrate(&mut f);
+        let addr = job(&f).addr.unwrap();
+        // The last process goes, then the kill fails on the unloaded unit.
+        set(|w| {
+            w.fail_b_kill = true;
+            w.b_gone_on_kill = true;
+        });
+        let id = f.id.clone();
+        let j = job(&f);
+        let acts = f.e.take_down(&id, &j, None, false);
+        let close = acts.iter().find(|a| a.kind == "honeypot_close");
+        assert_eq!(close.and_then(|a| a.detail.as_deref()), Some("killed"));
+        assert_eq!(f.e.closed[&addr].0, id);
+        // A kill that fails with the box still full closes nothing.
+        let mut f = bx_hp("box-hp-takedown-full");
+        migrate(&mut f);
+        set(|w| w.fail_b_kill = true);
+        let id = f.id.clone();
+        let j = job(&f);
+        let acts = f.e.take_down(&id, &j, None, false);
+        assert!(!acts.iter().any(|a| a.kind == "honeypot_close"));
     }
 }

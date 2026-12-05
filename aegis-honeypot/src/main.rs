@@ -33,7 +33,7 @@ use aegis_proto::honeypot::{HoneypotConfig, Protocol};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use serve::{accept, Server};
+use serve::{accept, accept_box, Server};
 use session::{Slots, FLOOR};
 
 /// aegisd writes the `[honeypot]` table here, and only that: its own
@@ -310,34 +310,37 @@ fn run() -> Result<()> {
         };
         // Nothing redirects to dns-tcp, but a client that finds the port
         // gets DNS.
-        let serve_dns_tcp = |fd: Option<RawFd>| -> Result<_> {
+        // `boxed`: the box set, where only what aegis-hp NATed is served.
+        let serve_dns_tcp = |fd: Option<RawFd>, boxed: bool| -> Result<_> {
             fd.map(|d| {
                 let l = listener(d)?;
-                Ok(tokio::task::spawn_local(accept(
-                    srv.clone(),
-                    l,
-                    Some(Protocol::Dns),
-                )))
+                let (srv, dns) = (srv.clone(), Some(Protocol::Dns));
+                Ok(if boxed {
+                    tokio::task::spawn_local(accept_box(srv, l, dns))
+                } else {
+                    tokio::task::spawn_local(accept(srv, l, dns))
+                })
             })
             .transpose()
         };
-        let serve_dns_udp = |fd: Option<RawFd>| -> Result<_> {
+        let serve_dns_udp = |fd: Option<RawFd>, boxed: bool| -> Result<_> {
             fd.map(|d| {
                 // SAFETY: as for the listeners.
                 let s = unsafe { std::net::UdpSocket::from_raw_fd(d) };
                 s.set_nonblocking(true)?;
                 let s = tokio::net::UdpSocket::from_std(s)?;
-                Ok(tokio::task::spawn_local(udp::serve(srv.clone(), s)))
+                Ok(tokio::task::spawn_local(udp::serve(srv.clone(), s, boxed)))
             })
             .transpose()
         };
-        let (dns_tcp_task, dns_udp_task) = (serve_dns_tcp(dns)?, serve_dns_udp(dns_udp)?);
+        let (dns_tcp_task, dns_udp_task) =
+            (serve_dns_tcp(dns, false)?, serve_dns_udp(dns_udp, false)?);
         // The box set gets the same handlers, so sessions file alike.
         let (box_tcp, box_dns_tcp, box_dns_udp) = match boxed {
             Some((t, d, u)) => {
                 let l = listener(t)?;
-                let t = tokio::task::spawn_local(accept(srv.clone(), l, None));
-                (Some(t), serve_dns_tcp(d)?, serve_dns_udp(u)?)
+                let t = tokio::task::spawn_local(accept_box(srv.clone(), l, None));
+                (Some(t), serve_dns_tcp(d, true)?, serve_dns_udp(u, true)?)
             }
             None => (None, None, None),
         };
