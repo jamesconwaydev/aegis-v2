@@ -92,7 +92,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `[incidents] dir` from its default, naming both settings, and
   `aegisctl preflight` fails its `box` line: the helper and the SELinux
   policy know only `/var/lib/aegis-v2/incidents`, so every box would
-  have failed.
+  have failed. A reload that turns on `"overlay"` while the
+  incidents are still elsewhere leaves the box off and says it takes a
+  restart.
+- `aegis_box_t`, the box helper's unconfined domain, is never an
+  exclusion: like `unconfined_t`, it's ignored in
+  `excluded_selinux_domains`, and listing it prints a warning. Any
+  unconfined login can enter it.
 
 ### Security
 

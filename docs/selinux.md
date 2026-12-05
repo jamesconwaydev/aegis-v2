@@ -159,10 +159,17 @@ So the confinement is in who can start it:
 
 - **systemd enters it.** This module adds one transition into
   `aegis_box_t`, from `init_t`, on `aegis_box_exec_t`. The base policy
-  also lets `unconfined_t`, root's shell, enter any domain, and the
-  helper's own domain may transition to itself. A confined process that
-  runs the binary doesn't get the domain. The RPM build fails if any
-  other domain may enter it.
+  also lets `unconfined_t` enter any domain, and the helper's own
+  domain may transition to itself. On Rocky's targeted policy every
+  default login runs in `unconfined_t`, root or not, so any such user
+  can run the helper binary in `aegis_box_t` with `runcon`. That gives
+  them nothing their own unconfined domain didn't already have, and
+  file permissions are unchanged, but from there they could switch to
+  any other domain. So aegisd never treats `aegis_box_t` as an
+  exclusion: like `unconfined_t`, it's ignored in
+  `excluded_selinux_domains`, and listing it prints a warning. A
+  confined process that runs the binary doesn't get the domain. The RPM
+  build fails if any other domain may enter it.
 - **aegisd and root ask for it.** The unit file has its own type, and
   this module lets `aegisd_t` start it, nothing else. The base policy
   already lets some domains start any unit; on Rocky 10, `sesearch`
@@ -170,17 +177,13 @@ So the confinement is in who can start it:
   `systemctl start aegis-box@<id>.service` as with any unit),
   `logrotate_t`, `pegasus_openlmi_admin_t`, the D-Bus domains, and the
   login domains `staff_t` and `user_t`, whose requests systemd still
-  sends to polkit, which wants root. Confined domains outside that list
-  shouldn't be able to. <!-- host proof: replace with the list the
-  Task 13 host proof reports -->
+  sends to polkit, which wants root. That is every domain the policy
+  lets start the unit; no other has the permission. <!-- host proof:
+  replace with the list the Task 13 host proof reports -->
 - **An override changes the label.** A full copy of the unit at
   `/etc/systemd/system/aegis-box@.service` is labelled
   `systemd_unit_file_t`, so any domain allowed to start ordinary units
   can start it. Use a drop-in directory instead if you must change it.
-- **It only does what its job file says,** and checks that first: the
-  incident id comes from its instance name, and every process it's told
-  to dump must still be the same process, in that incident's scope,
-  frozen.
 - **It only does what its job file says,** and checks that first: the
   incident id comes from its instance name, and every process it's told
   to dump must still be the same process, in that incident's scope,

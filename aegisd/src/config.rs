@@ -190,7 +190,7 @@ pub struct Allowlist {
     #[serde(deserialize_with = "abs_paths")]
     pub excluded_parent_processes: Vec<PathBuf>,
     /// Confined domains whose processes skip the tmp exec and
-    /// memfd_create scores. unconfined_t is ignored here.
+    /// memfd_create scores. unconfined_t and aegis_box_t are ignored here.
     pub excluded_selinux_domains: Vec<String>,
     /// Verified executables allowed to call memfd_create and exec a memfd.
     #[serde(deserialize_with = "abs_paths")]
@@ -695,16 +695,31 @@ struct SpanGeneral {
     score_threshold_quarantine: Option<Spanned<u32>>,
 }
 
-fn unconfined_warning(path: &Path, a: &Allowlist) -> Option<Warning> {
-    a.excluded_selinux_domains
+/// SELinux types that are never an exclusion, listed or not, with why.
+/// Anyone at an unconfined login can be in either.
+pub const NEVER_EXCLUDED: &[(&str, &str)] = &[
+    (
+        "unconfined_t",
+        "every root shell and many services run in it",
+    ),
+    (
+        "aegis_box_t",
+        "it's the box helper's unconfined domain, which any unconfined login can enter",
+    ),
+];
+
+fn unconfined_warning(path: &Path, a: &Allowlist) -> Vec<Warning> {
+    NEVER_EXCLUDED
         .iter()
-        .any(|d| d == "unconfined_t")
-        .then(|| Warning {
+        .filter(|(t, _)| a.excluded_selinux_domains.iter().any(|d| d == t))
+        .map(|(t, why)| Warning {
             path: path.to_owned(),
-            message: "unconfined_t is in excluded_selinux_domains; every root shell and \
-                      many services run in it, so this lets an attacker skip scoring"
-                .into(),
+            message: format!(
+                "{t} is in excluded_selinux_domains; {why}, so this lets an attacker skip \
+                 scoring; it is ignored"
+            ),
         })
+        .collect()
 }
 
 /// Where enforce mode looks for what it needs, so tests can point
@@ -1469,6 +1484,17 @@ mod tests {
         assert!(load(&t, "[scoring.weights]\ntmp_exec = nan\n").is_err());
         assert!(load(&t, "[scoring]\nhalf_life_secs = 0.0\n").is_err());
         assert!(load(&t, "[scoring.weights]\ntmp_exec = 0.0\n").is_ok());
+    }
+
+    #[test]
+    fn aegis_box_t_in_allowlist_warns() {
+        let t = Dir::new("box-domain");
+        let m =
+            t.main("[allowlist]\nexcluded_selinux_domains = [\"aegis_box_t\", \"unconfined_t\"]\n");
+        let (_, w) = Config::load_checked(&m, &t.dir()).unwrap();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().any(|w| w.message.contains("aegis_box_t")));
+        assert!(w.iter().any(|w| w.message.contains("unconfined_t")));
     }
 
     #[test]

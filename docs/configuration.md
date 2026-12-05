@@ -180,7 +180,8 @@ can't be read, or after a debugger attached to it. See
 - `excluded_selinux_domains`: SELinux types, such as `"rpm_t"`. A process
   running in one is forgiven `tmp_exec` and `memfd_create`. `unconfined_t`
   is ignored even if listed, and listing it prints a warning: every root
-  shell runs in it.
+  shell runs in it. So is `aegis_box_t`, the box helper's unconfined
+  domain, which an unconfined user can enter.
 
 - `pinned`: Trust a binary that isn't in the RPM database. The key is its
   absolute path, the value its SHA-256 as exactly 64 hex characters. A

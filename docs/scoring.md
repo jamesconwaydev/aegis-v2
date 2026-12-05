@@ -243,7 +243,7 @@ find out what's normal before you turn on enforce mode.
      and pin its SHA-256 (`sha256sum /path/to/binary`) under
      `[allowlist.pinned]`.
    - A confined service with its own SELinux type: add the type to
-     `excluded_selinux_domains`. Never `unconfined_t`.
+     `excluded_selinux_domains`. Never `unconfined_t` or `aegis_box_t`.
 5. Check and reload:
 
    ```sh

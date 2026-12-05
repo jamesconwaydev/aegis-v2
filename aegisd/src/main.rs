@@ -282,6 +282,9 @@ async fn run(cli: &Cli, cfg: ConfigHandle) -> Result<()> {
     // enforce mode, and a reload can switch modes.
     let honeypot = Arc::new(std::sync::Mutex::new(Honeypot::from_config(&c)));
     let boxing = Arc::new(std::sync::Mutex::new(BoxSettings::from_config(&c)));
+    // The store stays where it opened until a restart, whatever a reload says.
+    let store_dir = c.incidents.dir.clone();
+    let mut told_box_restart = false;
     let guard = handle.guard.take().context("no egress guard")?;
     let enforcer = spawn_enforcer(
         store.clone(),
@@ -401,7 +404,7 @@ async fn run(cli: &Cli, cfg: ConfigHandle) -> Result<()> {
                         *honeypot.lock().unwrap_or_else(|e| e.into_inner()) =
                             Honeypot::from_config(&c);
                         *boxing.lock().unwrap_or_else(|e| e.into_inner()) =
-                            BoxSettings::from_config(&c);
+                            BoxSettings::on_reload(&c, &store_dir, &mut told_box_restart);
                         // Pins may have changed, and the cache holds verdicts
                         // made with the old ones. A verification already in
                         // flight still lands with its old-pin verdict.

@@ -125,6 +125,26 @@ impl BoxSettings {
             window: Duration::from_secs(c.quarantine.auto_expire_seconds),
         })
     }
+
+    /// `from_config` for a reload, with the store opened at `open_dir`.
+    /// A reload can't move the store, so while it's anywhere but the
+    /// default the helper would never find its job: the box stays off,
+    /// and `told` makes aegisd say so only once.
+    pub fn on_reload(c: &Config, open_dir: &Path, told: &mut bool) -> Option<Self> {
+        let settings = Self::from_config(c)?;
+        if open_dir == Path::new(aegis_proto::INCIDENTS) {
+            return Some(settings);
+        }
+        if !std::mem::replace(told, true) {
+            eprintln!(
+                "aegisd: filesystem = \"overlay\" takes a restart here: incidents are still in \
+                 {}, and a box works only with {}; boxes stay off until aegisd restarts",
+                open_dir.display(),
+                aegis_proto::INCIDENTS
+            );
+        }
+        None
+    }
 }
 
 /// What the enforcer needs from main for the box: the settings, which a
@@ -5301,6 +5321,26 @@ pub(crate) mod tests {
         let j = d.join("incident.json");
         std::fs::remove_file(&j).unwrap();
         std::fs::create_dir_all(j.join("full")).unwrap();
+    }
+
+    #[test]
+    fn a_reload_to_overlay_keeps_the_box_off_while_the_store_is_elsewhere() {
+        let mut c = Config::default();
+        c.quarantine.filesystem = crate::config::FilesystemMode::Overlay;
+        let mut told = false;
+        // The store aegisd opened at start is still where it was.
+        let elsewhere = Path::new("/srv/incidents");
+        assert!(BoxSettings::on_reload(&c, elsewhere, &mut told).is_none());
+        assert!(told, "said once that it takes a restart");
+        assert!(BoxSettings::on_reload(&c, elsewhere, &mut told).is_none());
+        // Opened at the default, the reload applies as ever.
+        let mut told = false;
+        let at = Path::new(aegis_proto::INCIDENTS);
+        assert!(BoxSettings::on_reload(&c, at, &mut told).is_some());
+        assert!(!told);
+        c.quarantine.filesystem = crate::config::FilesystemMode::Refuse;
+        assert!(BoxSettings::on_reload(&c, elsewhere, &mut told).is_none());
+        assert!(!told, "nothing to say without a box");
     }
 
     #[test]

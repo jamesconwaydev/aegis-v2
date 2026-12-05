@@ -366,7 +366,8 @@ impl Preflight {
             out.push(if let Some(d) = elsewhere {
                 Check {
                     check: "box",
-                    status: bad,
+                    // aegisd refuses this config in audit mode too.
+                    status: Status::Fail,
                     detail: format!(
                         "[incidents] dir is {d}; a box works only with {}",
                         aegis_proto::INCIDENTS
@@ -942,6 +943,9 @@ mod tests {
             "{enforce}[incidents]\ndir = \"/var/lib/aegis-v2/incidents\"\n"
         ));
         assert_eq!(get(&run(), "box").status, Status::Pass);
+        // aegisd refuses that config in audit mode too, so it fails there.
+        cfg("[quarantine]\nfilesystem = \"overlay\"\n[incidents]\ndir = \"/srv/incidents\"\n");
+        assert_eq!(get(&run(), "box").status, Status::Fail);
     }
 
     #[test]

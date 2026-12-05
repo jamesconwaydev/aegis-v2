@@ -265,14 +265,16 @@ impl Scorer {
         self.scores.remove(key);
     }
 
-    /// Listed in excluded_selinux_domains, by type. unconfined_t never is.
+    /// Listed in excluded_selinux_domains, by type. unconfined_t and
+    /// aegis_box_t never are.
     pub fn selinux_excluded(&self, p: &ProcInfo) -> bool {
         let Some(ctx) = p.selinux_domain.as_deref() else {
             return false;
         };
         // user:role:type:level; a bare type is taken as is.
         let ty = ctx.split(':').nth(2).unwrap_or(ctx);
-        ty != "unconfined_t" && self.allow.excluded_selinux_domains.iter().any(|d| d == ty)
+        !crate::config::NEVER_EXCLUDED.iter().any(|(t, _)| *t == ty)
+            && self.allow.excluded_selinux_domains.iter().any(|d| d == ty)
     }
 
     /// (base, modifier, reason).
@@ -656,6 +658,16 @@ mod tests {
         // Nor does a verified binary at another path calling itself dnf.
         let other = proc(50, "/tmp/dnf", "dnf", rpm("dnf"));
         let d = Scorer::new(&cfg()).observe(&evil(), &[&other], Signal::TmpExec, None, S);
+        assert_eq!(d.score, 25.0);
+    }
+
+    #[test]
+    fn aegis_box_t_never_reduces_score() {
+        let mut c = cfg();
+        c.allowlist.excluded_selinux_domains = vec!["aegis_box_t".into()];
+        let mut p = evil();
+        p.selinux_domain = Some("system_u:system_r:aegis_box_t:s0".into());
+        let d = Scorer::new(&c).observe(&p, &[&bash()], Signal::TmpExec, None, S);
         assert_eq!(d.score, 25.0);
     }
 

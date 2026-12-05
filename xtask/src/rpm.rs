@@ -82,21 +82,27 @@ const ACCEPTED: &[&str] = &[
 const ACCEPTED_ATTRIBUTES: &[&str] = &[];
 
 /// Who may enter aegis_box_t, as `sesearch -A -t aegis_box_t -c process`
-/// prints the sources. Anything else fails the build.
-const ENTER_BY_TRANSITION: &[&str] = &[
+/// prints each source and the condition after its rule ("" for none).
+/// Anything else, or the same source under another condition, fails
+/// the build.
+const ENTER_BY_TRANSITION: &[(&str, &str)] = &[
     // systemd starting the unit: the one rule this module adds.
-    "init_t",
+    ("init_t", ""),
     // Unconfined domains may transition to themselves.
-    "aegis_box_t",
-    // The base policy's root shell may enter any domain; it's root.
-    "unconfined_t",
+    ("aegis_box_t", ""),
+    // The base policy lets unconfined_t enter any domain. On Rocky's
+    // targeted policy every default login runs in it, root or not, so
+    // any such user can run the helper in aegis_box_t. That's no wider
+    // than unconfined_t already is, and DAC is unchanged; aegisd never
+    // takes aegis_box_t as an SELinux exclusion, so it skips no scoring.
+    ("unconfined_t", ""),
 ];
-const ENTER_BY_DYNTRANSITION: &[&str] = &[
+const ENTER_BY_DYNTRANSITION: &[(&str, &str)] = &[
     // criu's restorer, putting a restored task back in its own context.
-    "aegis_box_t",
-    // The base policy's root shell, behind the unconfined_dyntrans_all
-    // boolean, off by default.
-    "unconfined_t",
+    ("aegis_box_t", ""),
+    // The base policy's unconfined_t (any default login, see above),
+    // only behind the unconfined_dyntrans_all boolean, off by default.
+    ("unconfined_t", "[ unconfined_dyntrans_all ]:True"),
 ];
 
 /// Runs the shipped-files and policy checks over the RPMs just built.
@@ -207,66 +213,107 @@ fn no_box_unit_is_enabled(dump: &str, scripts: &str) -> Result<()> {
     {
         bail!("{p} is shipped");
     }
-    // `rpm --scripts --triggers` heads each one "<kind> scriptlet (...)".
     let mut section = "";
     for l in scripts.lines() {
-        if l.split_whitespace().nth(1) == Some("scriptlet") {
+        if scriptlet_header(l) {
             section = l;
             continue;
         }
         let erase = ["preuninstall", "postuninstall", "preuntrans", "postuntrans"]
             .iter()
             .any(|k| section.starts_with(k));
-        let named = BOX_UNITS
-            .iter()
-            .any(|u| l.contains(u.rsplit('/').next().unwrap_or(u)));
-        ensure!(erase || !named, "{section} names a box unit: {l}");
+        ensure!(
+            erase || !names_a_box_unit(l),
+            "{section} names a box unit: {l}"
+        );
     }
     Ok(())
 }
 
-/// Anything in the helper's unit that would cross fork into the box
-/// init and so bind the restored tree for good: the plan's list, what
-/// systemd says implies NoNewPrivileges, every mount namespace and
-/// root change, and every change of credentials, label, umask or
-/// rlimit. Each is a key prefix.
-const SANDBOXING: &[&str] = &[
-    "NoNewPrivileges",
-    "SystemCall",
-    "CapabilityBoundingSet",
-    "AmbientCapabilities",
-    "SecureBits",
-    "Private",
-    "Protect",
-    "Restrict",
-    "MemoryDenyWriteExecute",
-    "LockPersonality",
-    "DynamicUser",
-    "ReadOnlyPaths",
-    "ReadWritePaths",
-    "InaccessiblePaths",
-    "BindPaths",
-    "BindReadOnlyPaths",
-    "TemporaryFileSystem",
-    "RootDirectory",
-    "RootImage",
-    "SELinuxContext",
-    "User",
-    "Group",
-    "SupplementaryGroups",
-    "UMask",
-    "Limit",
+/// rpm's own header for a scriptlet or trigger, as `rpm -q --scripts
+/// --triggers --filetriggers` prints it: `<kind> scriptlet (using
+/// <interpreter>):`, or for a trigger `... (using <interpreter>) -- <on>`.
+fn scriptlet_header(l: &str) -> bool {
+    let Some((kind, rest)) = l.split_once(" scriptlet (using ") else {
+        return false;
+    };
+    let Some((interp, tail)) = rest.split_once(')') else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_lowercase())
+        && !interp.is_empty()
+        && (tail == ":" || tail.starts_with(" -- "))
+}
+
+/// Whether a script line names a box unit, by its name or by a glob
+/// that matches it, or presets every unit.
+fn names_a_box_unit(l: &str) -> bool {
+    let names: Vec<&str> = BOX_UNITS
+        .iter()
+        .filter_map(|u| u.rsplit('/').next())
+        .collect();
+    l.contains("preset-all")
+        || names.iter().any(|n| l.contains(n))
+        || l.split_whitespace()
+            .map(|w| w.trim_matches(|c| c == '\'' || c == '"'))
+            .filter(|w| w.contains(['*', '?', '[']))
+            .any(|g| names.iter().any(|n| glob(g.as_bytes(), n.as_bytes())))
+}
+
+/// Shell-style `*` and `?`; a `[` set is taken to match any one byte,
+/// which only errs towards a match.
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    match p.split_first() {
+        None => s.is_empty(),
+        Some((b'*', rest)) => (0..=s.len()).any(|i| glob(rest, &s[i..])),
+        Some((b'[', _)) => {
+            let rest = p
+                .iter()
+                .position(|&b| b == b']')
+                .map_or(&p[1..], |i| &p[i + 1..]);
+            !s.is_empty() && glob(rest, &s[1..])
+        }
+        Some((&c, rest)) => s.first().is_some_and(|&b| c == b'?' || c == b) && glob(rest, &s[1..]),
+    }
+}
+
+/// The only sections and keys the helper's unit may have: the ones it
+/// has. Any other key, sandboxing or not, could cross fork into the
+/// box init and bind the restored tree for good, so a new one has to be
+/// added here, on purpose, after asking whether it does.
+const UNIT_KEYS: &[(&str, &[&str])] = &[
+    ("[Unit]", &["Description", "Documentation"]),
+    (
+        "[Service]",
+        &[
+            "Type",
+            "ExecStart",
+            "TimeoutStartSec",
+            "KillMode",
+            "ExecStopPost",
+        ],
+    ),
 ];
 
 fn no_sandboxing_directive(unit: &str) -> Result<()> {
+    let mut keys: &[&str] = &[];
     for l in unit.lines().map(str::trim) {
-        if l.starts_with(['#', ';']) {
+        if l.is_empty() || l.starts_with(['#', ';']) {
+            continue;
+        }
+        if l.starts_with('[') {
+            keys = match UNIT_KEYS.iter().find(|(s, _)| *s == l) {
+                Some((_, k)) => k,
+                None => bail!("{HELPER_UNIT} has a section it never had: {l}"),
+            };
             continue;
         }
         let key = l.split('=').next().unwrap_or("").trim();
-        if let Some(s) = SANDBOXING.iter().find(|s| key.starts_with(*s)) {
-            bail!("{HELPER_UNIT} sets {key}, a {s} directive: {l}");
-        }
+        ensure!(
+            keys.contains(&key),
+            "{HELPER_UNIT} sets {key}, which isn't one of its own keys: {l}"
+        );
     }
     Ok(())
 }
@@ -391,13 +438,16 @@ fn nothing_of_ours_is_permissive(text: &str) -> Result<()> {
 
 /// The sources of `sesearch -A -t aegis_box_t -c process -p <perm>` are
 /// exactly `want`.
-fn only_these_enter(text: &str, perm: &str, want: &[&str]) -> Result<()> {
-    let got: BTreeSet<&str> = text
+fn only_these_enter(text: &str, perm: &str, want: &[(&str, &str)]) -> Result<()> {
+    let got: BTreeSet<(&str, &str)> = text
         .lines()
         .filter_map(|l| l.trim().strip_prefix("allow "))
-        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|l| {
+            let (rule, cond) = l.split_once(';')?;
+            Some((rule.split_whitespace().next()?, cond.trim()))
+        })
         .collect();
-    let want: BTreeSet<&str> = want.iter().copied().collect();
+    let want: BTreeSet<(&str, &str)> = want.iter().copied().collect();
     ensure!(
         got == want,
         "domains with {perm} into aegis_box_t: {got:?}, expected {want:?}"
@@ -525,6 +575,24 @@ mod tests {
                 "{head}"
             );
         }
+        // Only rpm's own header lines start a section: a body line that
+        // looks like one doesn't make what follows an erase scriptlet.
+        let fake = "postinstall scriptlet (using /bin/sh):\n\
+                    preuninstall scriptlet comes later\n\
+                    systemctl enable aegis-box@.service\n";
+        assert!(no_box_unit_is_enabled(&dump(&full()), fake).is_err());
+        // A glob that matches a box unit counts as naming it.
+        for g in [
+            "systemctl enable 'aegis-*'",
+            "systemctl preset aegis-honeypot-*.socket",
+            "systemctl enable --now *",
+            "systemctl preset-all",
+        ] {
+            let bad = format!("postinstall scriptlet (using /bin/sh):\n{g}\n");
+            assert!(no_box_unit_is_enabled(&dump(&full()), &bad).is_err(), "{g}");
+        }
+        let fine = "postinstall scriptlet (using /bin/sh):\nsystemctl preset 'aegisd*'\n";
+        no_box_unit_is_enabled(&dump(&full()), fine).unwrap();
     }
 
     #[test]
@@ -553,10 +621,16 @@ mod tests {
             "SupplementaryGroups=wheel",
             "UMask=0077",
             "LimitNOFILE=1024",
+            "NoExecPaths=/",
+            "Environment=LD_PRELOAD=/x.so",
         ] {
             let u = format!("[Service]\n# NoNewPrivileges is fine in a comment\n{d}\n");
             assert!(no_sandboxing_directive(&u).is_err(), "{d}");
         }
+        // Only the two sections it has.
+        let install = "[Install]\nWantedBy=multi-user.target\n";
+        let unit = include_str!("../../packaging/aegis-box@.service");
+        assert!(no_sandboxing_directive(&format!("{unit}{install}")).is_err());
     }
 
     #[test]
@@ -645,6 +719,14 @@ allow domain aegis_box_t:process sigchld;
         only_these_enter(dy, "dyntransition", ENTER_BY_DYNTRANSITION).unwrap();
         let extra = format!("{dy}allow sshd_t domain:process dyntransition;\n");
         assert!(only_these_enter(&extra, "dyntransition", ENTER_BY_DYNTRANSITION).is_err());
+        // unconfined_t's only behind its boolean: unconditional, or
+        // behind another, fails.
+        let bare = dy.replace(" [ unconfined_dyntrans_all ]:True", "");
+        assert!(only_these_enter(&bare, "dyntransition", ENTER_BY_DYNTRANSITION).is_err());
+        let other = dy.replace("unconfined_dyntrans_all", "secure_mode");
+        assert!(only_these_enter(&other, "dyntransition", ENTER_BY_DYNTRANSITION).is_err());
+        let both = format!("{dy}allow unconfined_t aegis_box_t:process dyntransition;\n");
+        assert!(only_these_enter(&both, "dyntransition", ENTER_BY_DYNTRANSITION).is_err());
     }
 
     #[test]
