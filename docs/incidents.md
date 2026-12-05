@@ -462,9 +462,11 @@ gets a failed `box` saying aegisd restarted, with `detail`
 is an ordinary quarantined incident: kill reaches it as it would have
 before.
 
-After a reboot the box is gone and the image isn't. Kill of an incident
-from an earlier boot records it as ended and still asks the helper to
-tidy up, which finds nothing to do.
+After a reboot the box is gone and the image isn't. At start aegisd
+records a `box_close` with `detail` "host rebooted" for each box that
+was running when the host went down, so its record doesn't end at
+`box_open`. Kill of an incident from an earlier boot records it as
+ended and still asks the helper to tidy up, which finds nothing to do.
 
 `systemctl show` on a `scope` or `attach` unit reports `Delegate=yes`.
 That's deliberate: systemd only lets processes join a running scope

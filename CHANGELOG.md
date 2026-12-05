@@ -122,6 +122,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failed on it, with "No entry for reg-file-ID". The helper now refuses
   such a tree at its first check, naming the pid, and it stays
   quarantined as in v0.3.
+- A box running when the host went down kept `box_open` as the last
+  word on it. aegisd now records a `box_close` with `detail` "host
+  rebooted" at its next start.
 - With the disk full, a box's record could lose that criu had been let
   run on the tree, and stopping the helper then removed the marker that
   said so too, the one thing a restart reads. aegisd now keeps that

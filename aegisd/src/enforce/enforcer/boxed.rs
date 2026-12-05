@@ -71,6 +71,9 @@ const MEMORY: &str = "memory bound";
 const RESTARTED: &str = "aegisd restarted";
 const MODE_CHANGED: &str = "filesystem mode changed";
 const AUDIT: &str = "audit mode";
+/// The detail on a `box_close` recorded at start for a box that was
+/// running when the host went down.
+const REBOOTED: &str = "host rebooted";
 /// The detail on a `box_close` for a box found empty at start, its
 /// original gone too: nothing of the tree is left.
 const GONE: &str = "gone";
@@ -2028,11 +2031,22 @@ impl Enforcer {
     /// original is never let run and the copy is kept, frozen. A box is
     /// never thawed, continued or armed again here.
     pub fn resume_boxes(&mut self) {
-        let ids: Vec<String> = self
-            .store
-            .list()
+        let all: Vec<String> = self.store.list().into_iter().map(|s| s.id).collect();
+        // A box running when the host went down ended with it: its record
+        // says so, or its timeline would stop at box_open.
+        let earlier: Vec<&String> = all
+            .iter()
+            .filter(|id| self.earlier_boot(id) == Some(true))
+            .collect();
+        for id in earlier {
+            if is_open(&self.actions(id)) {
+                let mut a = act("box_close", Some(&b_unit(id)), vec![], Ok(None));
+                a.detail = Some(REBOOTED.into());
+                self.finish(id, vec![a], None);
+            }
+        }
+        let ids: Vec<String> = all
             .into_iter()
-            .map(|s| s.id)
             .filter(|id| self.earlier_boot(id) == Some(false))
             .collect();
         for id in ids {
@@ -4577,6 +4591,37 @@ pub(crate) mod tests {
         let c = calls(&take());
         assert!(c.contains(&format!("systemctl kill {b}")), "{c:?}");
         assert!(!w().b_pop);
+    }
+
+    #[test]
+    fn a_box_open_at_a_reboot_is_closed_at_the_next_start() {
+        let mut f = opened("box-reboot");
+        let b = b_unit(&f.id);
+        f.e.store = Arc::new(
+            crate::incident::IncidentStore::open_at(&f.dir, Some("later".into()), 0).unwrap(),
+        );
+        // A reboot: nothing in memory, nothing in the kernel, nothing alive.
+        f.e.boxed.clear();
+        f.e.holds = Holds::default();
+        set(|w| {
+            w.b_pop = false;
+            w.orig_alive.clear();
+        });
+        take();
+        f.e.resume_boxes();
+        assert!(calls(&take()).is_empty(), "nothing is left to act on");
+        let last = f.incident().actions.last().cloned().unwrap();
+        assert_eq!(
+            (last.kind.as_str(), last.ok, last.detail.as_deref()),
+            ("box_close", true, Some("host rebooted"))
+        );
+        assert_eq!(last.unit.as_deref(), Some(b.as_str()));
+        assert!(!is_open(&f.incident().actions));
+        assert_eq!(summary(&f).as_deref(), Some("expired"));
+        // Said once: a second start finds it closed and adds nothing.
+        let n = f.incident().actions.len();
+        f.e.resume_boxes();
+        assert_eq!(f.incident().actions.len(), n);
     }
 
     #[test]
