@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-policy_module(aegis, 0.3.0)
+policy_module(aegis, 0.4.0)
 
 ########################################
 #
@@ -16,7 +16,8 @@ policy_module(aegis, 0.3.0)
 gen_tunable(aegisd_can_network_connect, false)
 
 gen_require(`
-	type tracefs_t, default_context_t, semanage_store_t, iptables_t;
+	type tracefs_t, default_context_t, semanage_store_t, iptables_t, init_t;
+	role system_r;
 	class process2 nnp_transition;
 ')
 
@@ -57,6 +58,20 @@ files_pid_file(aegis_honeypot_var_run_t)
 
 type aegis_honeypot_port_t;
 corenet_port(aegis_honeypot_port_t)
+
+# The box helper (v0.4.0), started only by systemd as aegis-box@<id>,
+# and the unit file aegisd may start, stop and ask about. Not
+# init_daemon_domain: that lets SysV init scripts and a handful of
+# cluster domains enter it too. systemd alone does here.
+type aegis_box_t;
+type aegis_box_exec_t;
+domain_type(aegis_box_t)
+domain_entry_file(aegis_box_t, aegis_box_exec_t)
+role system_r types aegis_box_t;
+domtrans_pattern(init_t, aegis_box_exec_t, aegis_box_t)
+
+type aegis_box_unit_file_t;
+systemd_unit_file(aegis_box_unit_file_t)
 
 ########################################
 #
@@ -127,6 +142,12 @@ logging_log_filetrans(aegisd_t, aegis_log_t, dir)
 # cutover, in whatever domain it runs. Nothing but sigkill, and the
 # capability for another user's process.
 domain_kill_all_domains(aegisd_t)
+
+# The box: start the helper for an incident, stop it at its time limit
+# or before a teardown, and ask how it is doing. getattr is the config
+# check that the unit is installed. Nothing else of the helper's.
+allow aegisd_t aegis_box_unit_file_t:service { start stop status };
+allow aegisd_t aegis_box_unit_file_t:file getattr;
 
 # Enforce mode: busctl (bin_t) and systemctl, run in our domain.
 corecmd_exec_bin(aegisd_t)
@@ -208,3 +229,23 @@ fs_getattr_xattr_fs(aegis_honeypot_t)
 kernel_read_kernel_sysctls(aegis_honeypot_t)
 
 logging_send_syslog_msg(aegis_honeypot_t)
+
+########################################
+#
+# aegis-box local policy
+#
+
+# Unconfined, on purpose. criu has to ptrace a tree in any domain, open
+# its files read-write, mount, and recreate a root process's
+# credentials; a list of that is unconfined minus very little, and would
+# break on the first unusual tree. What stays tight is who may start it:
+# only init_t enters this domain, and this module lets only aegisd_t ask
+# systemd for the unit (docs/selinux.md names the few base policy
+# domains that may start any unit).
+unconfined_domain(aegis_box_t)
+# criu's restorer puts each restored task back in the context it was
+# dumped in, by a dynamic transition, whatever its SELinux user and
+# role.
+domain_dyntrans(aegis_box_t)
+domain_subj_id_change_exemption(aegis_box_t)
+domain_role_change_exemption(aegis_box_t)

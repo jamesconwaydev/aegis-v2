@@ -3,8 +3,10 @@
 The `aegis-v2-selinux` package confines aegisd to its own SELinux
 domain, `aegisd_t`, so that even a compromised daemon can only reach
 what it needs. From v0.3.0 it also confines the honeypot, in
-`aegis_honeypot_t`. The policy is written to run with SELinux enforcing, and
-the release is tested that way with no denials.
+`aegis_honeypot_t`. From v0.4.0 the box helper has a domain of its own,
+`aegis_box_t`, which is [unconfined on purpose](#the-box-helper-aegis_box_t).
+The policy is written to run with SELinux enforcing, and the release is
+tested that way with no denials.
 
 ## What the package does
 
@@ -44,6 +46,14 @@ And for the honeypot:
 | `aegis_honeypot_var_run_t` | `/run/aegis-honeypot` (its settings)        |
 | `aegis_honeypot_port_t`    | TCP 2580 and 2553, UDP 2553                 |
 
+And for the box helper:
+
+| Type                    | Labels                                         |
+| ----------------------- | ---------------------------------------------- |
+| `aegis_box_t`           | the helper while it runs, and criu under it    |
+| `aegis_box_exec_t`      | `/usr/libexec/aegis-v2/aegis-box`              |
+| `aegis_box_unit_file_t` | `/usr/lib/systemd/system/aegis-box@.service`   |
+
 Rocky 10 labels `/usr/sbin` as if it were `/usr/bin`, so the module also
 labels `/usr/bin/aegisd`.
 
@@ -75,6 +85,12 @@ labels `/usr/bin/aegisd`.
   with the `kill` capability for another user's process. aegisd sends
   it through a pidfd, only after checking that the process is still the
   one it dumped.
+- **Start, stop and ask about the box helper,** with
+  `filesystem = "overlay"`: `start`, `stop` and `status` on
+  `aegis_box_unit_file_t`, and `getattr` on that file, which is how the
+  config check sees the unit is installed. That's all aegisd has of the
+  helper. It can't enter `aegis_box_t`, run criu, or read what a box
+  wrote.
 - **Honeypot mode:** read `/proc/net/tcp` and `/proc/net/udp` to see
   whether the honeypot listens, write its settings into
   `/run/aegis-honeypot`, and read, list and delete in its spool. It
@@ -101,6 +117,63 @@ them over, so the honeypot itself:
 
 The unit adds its own walls: no capabilities, its own user, a private
 network namespace with only a loopback in it, and `IPAddressDeny=any`.
+
+## What `aegisd_t` gained in v0.4.0
+
+Against v0.3.0's policy, these and no others:
+
+- `start`, `stop` and `status` on the helper's unit, and `getattr` on
+  its unit file;
+- `sigkill` on every domain, and the `kill` capability, for an original
+  that outlives its cutover;
+- `start`, `stop` and `status` on `systemd_unit_file_t`, the fix for a
+  scope systemd checks against its unit file after a `daemon-reload`.
+
+The design asked for `start` and `status` alone. The helper has to be
+stopped at its time limit and before a teardown, and the original's
+kill has to land in whatever domain it runs, so the first two grew to
+this. `cargo xtask rpm` compares `sesearch -A -s aegisd_t` on the built
+policy with v0.3.0's and fails the build on any rule outside this list.
+
+## The box helper: `aegis_box_t`
+
+`aegis-box`, run as `aegis-box@<incident>.service`, moves a quarantined
+tree into a box with criu. It runs in `aegis_box_t`, and that domain is
+unconfined.
+
+That's deliberate. criu has to ptrace a tree in any domain, open its
+files read-write, mount, and recreate a root process's credentials,
+then set each restored process back to its own SELinux context. Write
+that out as rules and you get unconfined minus very little, and the
+first unusual tree breaks it. The unit file has no sandboxing either,
+for the same reason in a different place: anything set there crosses
+`fork` into the restored tree and binds it for good.
+
+So the confinement is in who can start it:
+
+- **Only systemd enters it.** The one transition into `aegis_box_t` is
+  from `init_t`, on `aegis_box_exec_t`. A confined process that runs the
+  binary itself doesn't get the domain.
+- **Only aegisd and root ask for it.** The unit file has its own type,
+  and this module lets `aegisd_t` start it, nothing else. The base
+  policy already lets a few domains start any unit: unconfined ones, so
+  root at a shell can run `systemctl start aegis-box@<id>.service` as
+  with any unit; `logrotate_t`; and the login domains `staff_t` and
+  `user_t`, whose requests systemd still sends to polkit, which wants
+  root. A process in any other confined domain is refused.
+- **It only does what its job file says,** and checks that first: the
+  incident id comes from its instance name, and every process it's told
+  to dump must still be the same process, in that incident's scope,
+  frozen.
+
+The cost, stated plainly: a hostile tree's state is read by criu as
+root in an unconfined domain, so a criu bug the tree can trigger is root
+on the host. `filesystem = "refuse"`, the default, never starts the
+helper.
+
+The helper needs the `deny_ptrace` boolean off, as it is by default.
+With it on, criu can't attach and every migration fails at its dump,
+leaving the tree quarantined as v0.3 would.
 
 ## The one boolean
 
@@ -157,7 +230,9 @@ semodule -B      # turn them back on when you're done
 
 Please report a real denial as a bug, with the `ausearch` output. Don't
 work around it with `semanage permissive -a aegisd_t`, or
-`aegis_honeypot_t`: that removes the confinement entirely.
+`aegis_honeypot_t`: that removes the confinement entirely. `aegis_box_t`
+is unconfined already, so a denial naming it as the source is a bug in
+the policy.
 
 ## Without SELinux
 

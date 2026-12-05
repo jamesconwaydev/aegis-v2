@@ -1847,6 +1847,31 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_helper_pin_loads_and_forgives_only_the_helper_by_hash() {
+        // The package fills in the hash of the helper it ships.
+        let t = Dir::new("helper-pin");
+        let helper = PathBuf::from("/usr/libexec/aegis-v2/aegis-box");
+        t.dropin(
+            "00-default.toml",
+            include_str!("../../packaging/allowlist.d/00-default.toml"),
+        );
+        t.dropin(
+            "01-aegis-box.toml",
+            &include_str!("../../packaging/allowlist.d/01-aegis-box.toml.in")
+                .replace("@AEGIS_BOX_SHA256@", &"5a".repeat(32)),
+        );
+        let (c, w) = Config::load_checked(&t.main(""), &t.dir()).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(c.allowlist.pinned, [(helper.clone(), [0x5a; 32])]);
+        assert_eq!(c.allowlist.memfd_callers.last(), Some(&helper));
+        assert_eq!(c.allowlist.memfd_callers.len(), 8);
+        // Nothing else: no other list gains the helper.
+        assert!(!c.allowlist.excluded_parent_processes.contains(&helper));
+        assert!(!c.allowlist.ptrace_tracers.contains(&helper));
+        assert!(!c.allowlist.scan_binaries.contains(&helper));
+    }
+
+    #[test]
     fn modifier_lists_merge_and_refuse_bare_names() {
         let t = Dir::new("modlists");
         t.dropin(

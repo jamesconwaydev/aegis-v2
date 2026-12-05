@@ -65,27 +65,65 @@ it before you start the daemon.
 
 ## What the package installs
 
-| Path                                        | Purpose                   |
-| ------------------------------------------- | ------------------------- |
-| `/usr/sbin/aegisd`                          | the daemon                |
-| `/usr/bin/aegisctl`                         | the CLI                   |
-| `/usr/lib/systemd/system/aegisd.service`    | the systemd unit          |
-| `/usr/libexec/aegis-v2/freeze-quarantine`   | freezes observed trees    |
-| `/usr/libexec/aegis-v2/aegis-honeypot`      | the honeypot              |
-| `/usr/lib/systemd/system/aegis-honeypot.*`  | its socket and service    |
-| `/var/lib/aegis-honeypot/`                  | its CA, keys and spool    |
-| `/etc/aegis-v2/config.toml`                 | main config, mode 0600    |
-| `/etc/aegis-v2/allowlist.d/00-default.toml` | default allowlist         |
-| `/var/lib/aegis-v2/`                        | incident store, mode 0700 |
-| `/var/log/aegis-v2/`                        | optional JSONL log, 0700  |
-| `/usr/share/licenses/aegis-v2/`             | licence texts             |
+| Path                                          | Purpose                   |
+| --------------------------------------------- | ------------------------- |
+| `/usr/sbin/aegisd`                            | the daemon                |
+| `/usr/bin/aegisctl`                           | the CLI                   |
+| `/usr/lib/systemd/system/aegisd.service`      | the systemd unit          |
+| `/usr/libexec/aegis-v2/freeze-quarantine`     | freezes observed trees    |
+| `/usr/libexec/aegis-v2/aegis-honeypot`        | the honeypot              |
+| `/usr/lib/systemd/system/aegis-honeypot.*`    | its socket and service    |
+| `/var/lib/aegis-honeypot/`                    | its CA, keys and spool    |
+| `/usr/libexec/aegis-v2/aegis-box`             | the box helper            |
+| `/etc/aegis-v2/config.toml`                   | main config, mode 0600    |
+| `/etc/aegis-v2/allowlist.d/00-default.toml`   | default allowlist         |
+| `/etc/aegis-v2/allowlist.d/01-aegis-box.toml` | the helper's pin          |
+| `/var/lib/aegis-v2/`                          | incident store, mode 0700 |
+| `/var/log/aegis-v2/`                          | optional JSONL log, 0700  |
+| `/usr/share/licenses/aegis-v2/`               | licence texts             |
 
-Both files under `/etc/aegis-v2` are marked `%config(noreplace)`, so an
-upgrade keeps your edits.
+The box adds three units in `/usr/lib/systemd/system`: the helper's
+`aegis-box@.service`, and `aegis-honeypot-netns.service` and
+`aegis-honeypot-box.socket`, which let a box reach the honeypot.
+
+`config.toml` and `00-default.toml` are marked `%config(noreplace)`, so
+an upgrade keeps your edits. `01-aegis-box.toml` isn't: it pins the
+helper by the hash of the build beside it, so every upgrade replaces it.
+Put your own rules in a [later drop-in](configuration.md#drop-ins).
 
 The package also creates the `aegis-honeypot` user and group, and
 `/run/aegis-honeypot` at every boot. `aegis-honeypot.socket` stays off
 until you turn on [honeypot mode](honeypot.md#turning-it-on).
+
+No box unit is enabled or started by the package, and with the default
+`filesystem = "refuse"` none ever runs: installing v0.4 adds no running
+unit, network namespace or socket.
+
+## Turning on the box
+
+The box is off by default. To use it, set `filesystem = "overlay"` in
+`[quarantine]` (see [configuration](configuration.md#quarantine)) and
+reload aegisd. There's nothing to enable for the helper itself:
+`aegis-box@.service` is a template aegisd starts once per migration,
+`aegis-box@<incident>.service`, and it exits when its job is done.
+
+With `network = "honeypot"` as well, a box reaches the honeypot through
+a network namespace of its own, which two units provide. Enable them,
+then restart the honeypot so it picks up the new sockets:
+
+```sh
+systemctl enable --now aegis-honeypot-netns.service aegis-honeypot-box.socket
+systemctl restart aegis-honeypot.service
+```
+
+Without them, a migration in honeypot mode fails and the tree stays
+quarantined, frozen and cut off. [Honeypot mode](honeypot.md#turning-it-on)
+has the details. `aegisctl preflight` checks both: its `box` line looks
+for criu and the helper's unit, and, in honeypot mode, for the socket.
+
+The helper runs unconfined, for reasons
+[SELinux](selinux.md#the-box-helper-aegis_box_t) gives, and only
+systemd starts it.
 
 ## Start the daemon
 
@@ -165,10 +203,16 @@ aegisctl incidents release <id>   # a tree you want to keep running
 Do that for every incident whose verdict is `throttled` or
 `quarantined`. A throttled one can only be released.
 
+A boxed tree's changes live in its incident, in
+`/var/lib/aegis-v2/incidents/<id>/box/upper.img`. Merge what you want
+to keep with `aegisctl incidents merge <id>` first. Removal warns when
+any image is left and never deletes one.
+
 Then remove it:
 
 ```sh
-systemctl disable --now aegisd aegis-honeypot.socket
+systemctl disable --now aegisd aegis-honeypot.socket \
+    aegis-honeypot-box.socket aegis-honeypot-netns.service
 dnf remove aegis-v2 aegis-v2-selinux
 rm -rf /var/lib/aegis-v2 /var/log/aegis-v2   # only if you want the incidents gone
 rm -rf /var/lib/aegis-honeypot               # the honeypot's CA and keys

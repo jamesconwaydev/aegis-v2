@@ -778,13 +778,18 @@ impl Enforcer {
             for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
                 // A -q marker whose helper wouldn't stop stays: criu may
-                // still run, and ExecStopPost stops it.
+                // still run, and ExecStopPost stops it. So does one whose
+                // record couldn't be written: it may be the only proof
+                // that criu was let run.
                 let live = if n.ends_with("-b.scope") {
                     !matches!(self.sys.is_populated(QUARANTINE_SLICE, &n), Ok(false))
                 } else {
                     n.strip_prefix("aegis-incident-")
                         .and_then(|r| r.strip_suffix("-q.scope"))
                         .is_some_and(|id| {
+                            if self.unsaved.contains_key(id) {
+                                return true;
+                            }
                             let acts = self.actions(id);
                             self.earlier_boot(id) == Some(false)
                                 && !matches!(super::state(&acts), Some("thaw" | "kill" | "expired"))

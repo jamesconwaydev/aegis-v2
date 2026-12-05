@@ -5,6 +5,8 @@
 /usr/bin/aegisd	--	gen_context(system_u:object_r:aegisd_exec_t,s0)
 /usr/sbin/aegisd	--	gen_context(system_u:object_r:aegisd_exec_t,s0)
 /usr/libexec/aegis-v2/aegis-honeypot	--	gen_context(system_u:object_r:aegis_honeypot_exec_t,s0)
+/usr/libexec/aegis-v2/aegis-box	--	gen_context(system_u:object_r:aegis_box_exec_t,s0)
+/usr/lib/systemd/system/aegis-box@\.service	--	gen_context(system_u:object_r:aegis_box_unit_file_t,s0)
 
 /etc/aegis-v2(/.*)?		gen_context(system_u:object_r:aegis_etc_t,s0)
 

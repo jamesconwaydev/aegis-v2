@@ -207,7 +207,7 @@ Lists in drop-ins add to the main file's lists. A pin for a path that's
 already pinned replaces the earlier pin, so a later file can re-pin a
 binary.
 
-Put your own rules in a file that sorts after the shipped one, such as
+Put your own rules in a file that sorts after the shipped ones, such as
 `50-site.toml`, so a package upgrade never touches them.
 
 ## The default allowlist
@@ -228,6 +228,14 @@ systemd and cockpit-tls are there because systemd 255 and later hands
 each unit's settings to `systemd-executor` in a memfd, and cockpit-tls
 creates memfds as it serves. Without them, pid 1 alone would score on
 every unit start.
+
+`allowlist.d/01-aegis-box.toml` comes with the package too, from
+v0.4.0. It puts the box helper, `/usr/libexec/aegis-v2/aegis-box`, on
+`memfd_callers` and pins it by the SHA-256 of the build in the same
+package: the helper starts each box from a sealed memfd copy of itself,
+and a name alone never forgives that. It isn't a config file, so every
+upgrade replaces it with the new build's hash. Don't edit it; to change
+it, re-pin the path in a later drop-in.
 
 ## `[quarantine]`
 

@@ -78,6 +78,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for signals the root process fired itself, naming the rest.
   `aegisctl incidents discard <id>` deletes a dead box after saying
   how much of it was never merged.
+- The package ships the box: the helper at
+  `/usr/libexec/aegis-v2/aegis-box`, `aegis-box@.service`,
+  `aegis-honeypot-netns.service` and `aegis-honeypot-box.socket`, none
+  of them enabled, so the default config runs nothing new. The SELinux
+  module adds `aegis_box_t`, an unconfined domain that only systemd
+  enters, and lets `aegisd_t` start, stop and ask about the helper's
+  unit and nothing more of it. `allowlist.d/01-aegis-box.toml` forgives
+  the helper its memfds by the SHA-256 of the build in the same
+  package, never by name. Removing the package warns when a box image
+  is left behind, and never deletes it.
 
 ### Security
 
@@ -92,6 +102,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- With the disk full, a box's record could lose that criu had been let
+  run on the tree, and stopping the helper then removed the marker that
+  said so too, the one thing a restart reads. aegisd now keeps that
+  marker until the record is written.
 - aegisd scored the criu restoring a tree into its box as an attack.
   The restore makes memfds and attaches to the copies it builds, which
   came to 65, so in enforce mode aegisd opened an incident on criu

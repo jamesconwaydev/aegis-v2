@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Built by `cargo xtask rpm`, which compiles aegisd, aegisctl and
-# aegis-honeypot first and runs rpmbuild with _sourcedir at the
+# Built by `cargo xtask rpm`, which compiles aegisd, aegisctl,
+# aegis-honeypot and aegis-box first and runs rpmbuild with _sourcedir at the
 # repository root and aegis_bindir at dist/<arch>. It also defines
 # aegis_version from the workspace version in Cargo.toml.
 
 # The binaries come prebuilt from cargo; there's no debuginfo to split.
 %global debug_package %{nil}
 %global selinuxtype targeted
+# rpm strips the binaries once they're installed, which changes the
+# helper's hash, so its pin is filled in after that, last of all.
+%global __spec_install_post %{__spec_install_post}\
+sed -i "s/@AEGIS_BOX_SHA256@/$(sha256sum < $RPM_BUILD_ROOT%{_libexecdir}/aegis-v2/aegis-box | cut -c1-64)/" $RPM_BUILD_ROOT%{_sysconfdir}/aegis-v2/allowlist.d/01-aegis-box.toml\
+grep -Eq '"[0-9a-f]{64}"$' $RPM_BUILD_ROOT%{_sysconfdir}/aegis-v2/allowlist.d/01-aegis-box.toml
 %{!?aegis_version:%{error:aegis_version is unset; build with cargo xtask rpm}}
 
 Name:           aegis-v2
@@ -17,7 +22,7 @@ Summary:        Runtime threat detection for Rocky Linux, built on eBPF
 # Aegis itself, the GPL-2.0-only eBPF object aegisd embeds, then every
 # licence of the crates statically linked in (THIRD-PARTY-LICENSES has
 # their texts). Refresh it when Cargo.lock changes:
-#   cargo tree -p aegisd -p aegisctl -p aegis-honeypot -e normal,no-proc-macro \
+#   cargo tree -p aegisd -p aegisctl -p aegis-honeypot -p aegis-box -e normal,no-proc-macro \
 #     --target x86_64-unknown-linux-gnu --prefix none -f '{l}' | sort -u
 License:        (MIT OR Apache-2.0) AND GPL-2.0-only AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND MIT AND (Apache-2.0 OR ISC OR MIT) AND (MIT OR Unlicense) AND Zlib
 URL:            https://github.com/jamesconwaydev/aegis-v2
@@ -27,6 +32,7 @@ BuildRequires:  selinux-policy-devel
 BuildRequires:  systemd-rpm-macros
 Requires:       nftables
 Requires:       criu
+Requires:       iproute
 Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-%{selinuxtype})
 %{?systemd_requires}
 %{?sysusers_requires_compat}
@@ -39,7 +45,9 @@ when one crosses the line. In enforce mode it also throttles or
 quarantines the process tree. aegisctl asks it what it has seen, and
 releases or kills what it holds. aegis-honeypot, off until you enable
 aegis-honeypot.socket, answers what a quarantined tree tries to reach
-and records it.
+and records it. aegis-box, used only with filesystem = "overlay", moves
+a quarantined tree into a box with criu; its units are off until you
+enable them.
 
 %package selinux
 Summary:        SELinux policy module for aegisd
@@ -61,7 +69,9 @@ and nftables calls enforce mode makes. Outbound network for OTLP and
 webhooks sits behind the aegisd_can_network_connect boolean, off by
 default. aegis-honeypot runs in aegis_honeypot_t: it serves the sockets
 systemd passes it on its two ports, and can open no network socket of
-its own.
+its own. The box helper runs unconfined in aegis_box_t, entered only
+from systemd; aegisd may start, stop and ask about its unit and nothing
+more.
 
 %prep
 
@@ -74,11 +84,16 @@ install -Dpm 0755 %{aegis_bindir}/aegisd %{buildroot}%{_sbindir}/aegisd
 install -Dpm 0755 %{aegis_bindir}/aegisctl %{buildroot}%{_bindir}/aegisctl
 install -Dpm 0755 %{aegis_bindir}/aegis-honeypot \
     %{buildroot}%{_libexecdir}/aegis-v2/aegis-honeypot
+install -Dpm 0755 %{aegis_bindir}/aegis-box \
+    %{buildroot}%{_libexecdir}/aegis-v2/aegis-box
 install -Dpm 0644 %{_sourcedir}/packaging/aegisd.service \
     %{buildroot}%{_unitdir}/aegisd.service
 install -Dpm 0644 -t %{buildroot}%{_unitdir} \
     %{_sourcedir}/packaging/aegis-honeypot.socket \
-    %{_sourcedir}/packaging/aegis-honeypot.service
+    %{_sourcedir}/packaging/aegis-honeypot.service \
+    %{_sourcedir}/packaging/aegis-box@.service \
+    %{_sourcedir}/packaging/aegis-honeypot-netns.service \
+    %{_sourcedir}/packaging/aegis-honeypot-box.socket
 install -Dpm 0644 %{_sourcedir}/packaging/aegis-honeypot.sysusers \
     %{buildroot}%{_sysusersdir}/aegis-honeypot.conf
 install -Dpm 0644 %{_sourcedir}/packaging/aegis-honeypot.tmpfiles \
@@ -89,6 +104,9 @@ install -Dpm 0644 %{_sourcedir}/packaging/config.toml \
     %{buildroot}%{_sysconfdir}/aegis-v2/config.toml
 install -Dpm 0644 %{_sourcedir}/packaging/allowlist.d/00-default.toml \
     %{buildroot}%{_sysconfdir}/aegis-v2/allowlist.d/00-default.toml
+# The helper's pin, its hash filled in by __spec_install_post above.
+install -Dpm 0644 %{_sourcedir}/packaging/allowlist.d/01-aegis-box.toml.in \
+    %{buildroot}%{_sysconfdir}/aegis-v2/allowlist.d/01-aegis-box.toml
 install -dm 0700 %{buildroot}%{_sharedstatedir}/aegis-v2
 install -dm 0700 %{buildroot}%{_localstatedir}/log/aegis-v2
 # Here before either service starts: aegisd's unit opens the spool to
@@ -125,11 +143,25 @@ if [ $1 -eq 0 ] && [ -n "$(systemctl list-units --all --plain --no-legend 'aegis
     echo "aegis-v2: aegis-incident-* scopes exist; removal will leave them in place." >&2
     echo "aegis-v2: next time, kill or release them with aegisctl before removing." >&2
 fi
-%systemd_preun aegisd.service aegis-honeypot.socket aegis-honeypot.service
+# The same for what boxed trees wrote: never deleted, by this or rpm.
+# Under the default incidents directory and any [incidents] dir set in
+# the config.
+if [ $1 -eq 0 ]; then
+    custom=$(sed -n '/^\[incidents\]/,/^\[/s/^[[:space:]]*dir[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' %{_sysconfdir}/aegis-v2/config.toml 2>/dev/null | head -n 1)
+    for base in %{_sharedstatedir}/aegis-v2/incidents ${custom:+"$custom"}; do
+        for img in "$base"/*/box/upper.img; do
+            [ -e "$img" ] || continue
+            echo "aegis-v2: $base holds unmerged changes from boxed trees (*/box/upper.img); removal leaves them." >&2
+            echo "aegis-v2: next time, merge or discard them with aegisctl before removing." >&2
+            break 2
+        done
+    done
+fi
+%systemd_preun aegisd.service aegis-honeypot.socket aegis-honeypot.service aegis-honeypot-box.socket aegis-honeypot-netns.service
 
 %postun
 %systemd_postun_with_restart aegisd.service aegis-honeypot.service
-%systemd_postun aegis-honeypot.socket
+%systemd_postun aegis-honeypot.socket aegis-honeypot-box.socket aegis-honeypot-netns.service
 # On erase, enforce mode's slices and nftables table outlive the package.
 # Clean them up only when no incident scope is left: stopping the slice
 # would kill a held tree, and deleting the table would free a
@@ -170,16 +202,24 @@ systemctl try-restart aegisd.service aegis-honeypot.service 2>/dev/null || :
 %{_unitdir}/aegisd.service
 %{_unitdir}/aegis-honeypot.socket
 %{_unitdir}/aegis-honeypot.service
+# The box units. None is preset: each stays off until you enable it.
+%{_unitdir}/aegis-box@.service
+%{_unitdir}/aegis-honeypot-netns.service
+%{_unitdir}/aegis-honeypot-box.socket
 %{_sysusersdir}/aegis-honeypot.conf
 %{_tmpfilesdir}/aegis-honeypot.conf
 %dir %{_libexecdir}/aegis-v2
 %{_libexecdir}/aegis-v2/freeze-quarantine
 %{_libexecdir}/aegis-v2/aegis-honeypot
+%{_libexecdir}/aegis-v2/aegis-box
 # config.toml may hold an OTLP bearer token.
 %dir %attr(0750,root,root) %{_sysconfdir}/aegis-v2
 %dir %{_sysconfdir}/aegis-v2/allowlist.d
 %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/aegis-v2/config.toml
 %config(noreplace) %{_sysconfdir}/aegis-v2/allowlist.d/00-default.toml
+# Not config: it pins the helper this package ships, so it must change
+# with it on every upgrade.
+%{_sysconfdir}/aegis-v2/allowlist.d/01-aegis-box.toml
 %dir %attr(0700,root,root) %{_sharedstatedir}/aegis-v2
 %dir %attr(0700,root,root) %{_localstatedir}/log/aegis-v2
 # The honeypot's CA and SSH keys, and its spool, which aegisd clears

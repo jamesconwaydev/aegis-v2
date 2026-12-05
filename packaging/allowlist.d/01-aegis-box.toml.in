@@ -1,0 +1,14 @@
+# Shipped with the package, and replaced with the box helper on every
+# upgrade: don't edit it. To change what it says, re-pin the path in a
+# drop-in that sorts later.
+#
+# The helper copies itself into a sealed memfd and starts the box from
+# it, so it calls memfd_create and executes a memfd. It's forgiven both
+# only while its file is this exact build, by SHA-256: a name alone
+# never is.
+
+[allowlist]
+memfd_callers = ["/usr/libexec/aegis-v2/aegis-box"]
+
+[allowlist.pinned]
+"/usr/libexec/aegis-v2/aegis-box" = "@AEGIS_BOX_SHA256@"

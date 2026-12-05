@@ -59,3 +59,6 @@ RUN arch=$(uname -m) \
     && tar -xzf "/tmp/$d.tar.gz" -C /usr/local/cargo/bin --strip-components=1 "$d/cargo-about" \
     && rm "/tmp/$d.tar.gz" \
     && cargo about --version
+
+# sesearch, for `cargo xtask rpm`'s check of the policy it built.
+RUN dnf -y install setools-console && dnf clean all

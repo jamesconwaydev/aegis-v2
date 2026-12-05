@@ -1141,7 +1141,7 @@ impl Enforcer {
         if r.ok && ended.is_none() {
             // The helper is done with -q; every other path unmarks it
             // only once its stop lands.
-            self.unmark(&q_unit(id));
+            self.unmark_q(id);
             let mut acts = self.dump_off(&m);
             acts.extend(stage_acts(&r, &b));
             return self.arm_and_cut(id, m.job, &r, acts);
@@ -1181,7 +1181,7 @@ impl Enforcer {
         let q = q_unit(id);
         match self.helper.stop(id) {
             Ok(()) => {
-                self.unmark(&q);
+                self.unmark_q(id);
                 Vec::new()
             }
             Err(e) => {
@@ -1193,6 +1193,15 @@ impl Enforcer {
                     Err(e.context("stopping the helper")),
                 )]
             }
+        }
+    }
+
+    /// The -q marker off once the helper is done with it, unless the
+    /// record of this incident couldn't be written: then it may lack that
+    /// criu was let run, and the marker is the only proof a restart finds.
+    fn unmark_q(&self, id: &str) {
+        if !self.unsaved.contains_key(id) {
+            self.unmark(&q_unit(id));
         }
     }
 
@@ -5283,6 +5292,51 @@ pub(crate) mod tests {
         let a = act_of(&f, "dumping");
         assert!(a.ok, "{a:?}");
         assert_eq!(a.detail.as_deref(), Some(DUMP_UNRECORDED));
+    }
+
+    /// Every write to the record fails from here, and its box directory
+    /// still works: a directory where incident.json was.
+    fn disk_full(f: &Fx) {
+        let d = f.e.store.dir_of(&IncidentId(f.id.clone())).unwrap();
+        let j = d.join("incident.json");
+        std::fs::remove_file(&j).unwrap();
+        std::fs::create_dir_all(j.join("full")).unwrap();
+    }
+
+    #[test]
+    fn a_q_marker_whose_proof_is_unsaved_outlives_the_start_up_stop() {
+        let mut f = bx("box-start-unsaved-q-kept");
+        quarantine(&mut f);
+        let m = f.dir.join("observing");
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(m.join(q_unit(&f.id)), "").unwrap();
+        disk_full(&f);
+        restart(&mut f);
+        assert!(f.e.unsaved.contains_key(&f.id), "the write failed");
+        assert!(
+            m.join(q_unit(&f.id)).exists(),
+            "the only proof criu may have run went with the stop"
+        );
+        f.e.close_observing();
+        assert!(m.join(q_unit(&f.id)).exists(), "close_observing took it");
+    }
+
+    #[test]
+    fn a_q_marker_whose_dump_is_unsaved_outlives_the_helper_stop() {
+        let mut f = bx("box-arm-unsaved-q-kept");
+        quarantine(&mut f);
+        disk_full(&f);
+        arm(&mut f);
+        let m = f.dir.join("observing").join(q_unit(&f.id));
+        assert!(m.exists(), "marked for the dump");
+        assert!(f.e.unsaved.contains_key(&f.id), "the write failed");
+        let mut r = BoxResult::failure(Stage::Dump, "criu: exit 1");
+        r.resumable = false;
+        answer(&mut f, &r);
+        assert!(
+            m.exists(),
+            "the only proof criu may have run went with the stop"
+        );
     }
 
     #[test]
