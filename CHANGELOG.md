@@ -67,8 +67,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   capabilities only with `--allow-privileged`, and a host path that
   changed since the quarantine, or sits behind a link, is skipped as a
   conflict unless you `--confirm` it. Every step goes into
-  `box/merge.log`, which `incidents show` now adds up. `--allow` pins
-  the root executable in `allowlist.d/custom.toml`.
+  `box/merge.log`, which `incidents show` now adds up by path. Each
+  plan line shows the owner, mode, ACL, size or link target you're
+  approving; sparse files stay sparse; a target is looked at again just
+  before its rename and never replaced if it appeared since; labels
+  are reset with `restorecon -F`; and a merge with anything left undone
+  exits 1. `--allow` pins the root executable in
+  `allowlist.d/10-aegisctl.toml`, a file aegisctl owns, and lists it only
+  for signals the root process fired itself, naming the rest.
   `aegisctl incidents discard <id>` deletes a dead box after saying
   how much of it was never merged.
 

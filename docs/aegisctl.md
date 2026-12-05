@@ -16,9 +16,10 @@ aegisctl [--socket <path>] [--config <path>] [--json] <command>
 - `--json`: print JSON instead of a table.
 - `--config <path>` (from v0.4.0): aegisd's config, read only for
   `[incidents] dir`, which `incidents diff`, `merge`, `discard` and the
-  box section of `incidents show` need. `merge --allow` writes to the
-  `allowlist.d` beside it. Default `/etc/aegis-v2/config.toml`; without
-  one, the default directory, `/var/lib/aegis-v2/incidents`.
+  box section of `incidents show` need. `merge --allow` writes to
+  `10-aegisctl.toml` in the `allowlist.d` beside it. Default
+  `/etc/aegis-v2/config.toml`; without one, the default directory,
+  `/var/lib/aegis-v2/incidents`.
 - `--help`, `--version`.
 
 `--json` works on every command and can go before or after it.
@@ -33,8 +34,9 @@ aegisctl [--socket <path>] [--config <path>] [--json] <command>
 
 A refused `incidents release` or `incidents kill` is an error too, and
 so is any refusal from `incidents merge` or `incidents discard`. A
-merge that ran but whose `--allow` couldn't be written exits 1 after
-printing what it merged.
+merge that ran exits 1 after printing what it did if any step failed,
+turned into a conflict while it ran, or wasn't relabelled, or if its
+`--allow` couldn't be written.
 
 ## `status`
 
@@ -276,10 +278,10 @@ the image read-only. `changes` counts the paths
 [`incidents diff`](#incidents-diff-id) would list, and says when that
 walk was cut short. It reads no file to get there, so it can't tell a
 modified file from one whose bytes are the same; `diff` does that.
-`merge log` adds up `box/merge.log`: the
-operations [`incidents merge`](#incidents-merge-id) carried out, the
-paths it skipped, the conflicts, and any that failed; `none` before
-the first merge. A migration that failed
+`merge log` adds up `box/merge.log` by path, each path counted once by
+its latest line: merged by [`incidents merge`](#incidents-merge-id),
+skipped, in conflict, failed, and not relabelled; `none` before the
+first merge. A migration that failed
 before the box existed shows `no box image`. The section is text only:
 `--json` is `incident.json` as before.
 
@@ -539,22 +541,26 @@ walks through it.
   conflict: the host's copy changed since the quarantine, or the box
   made one where the host now has one.
 - `--allow`: also add an allowlist pin for the incident's root
-  executable to `allowlist.d/custom.toml`, and print the reload line.
+  executable to `allowlist.d/10-aegisctl.toml`, and the lists for the
+  signals the root process fired itself, and print the reload line.
 
 With neither `--approve` nor `--approve-all`, and a terminal on stdin,
-merge asks about each operation: `y`, `n` or `q`. Without a terminal,
-nothing is approved.
+merge asks about each path, showing every operation on it: `y`, `n` or
+`q`. Without a terminal, nothing is approved.
 
-Each line of output is one operation, `write`, `mkdir`, `symlink` or
-`delete`, or a skip, `skip`, `conflict` or `failed`, then the host path,
-escaped as `diff` escapes it, and why. A real run ends with
-`<n> done, <m> skipped` and the lines of anything that failed or
-changed under it.
+Each line of output is one operation, `write`, `mkdir`, `chown/chmod`,
+`symlink` or `delete`, or a skip, `skip`, `conflict` or `failed`, then
+the host path, escaped as `diff` escapes it, and what it brings (owner,
+mode, `+acl`, size, a link's target) or why it's skipped. A real run
+ends with `<n> done, <m> skipped`, `<k> not relabelled` if `restorecon`
+failed anywhere, and the lines of anything that failed or changed
+under it; then it exits 1.
 
 It refuses, changing nothing:
 
 - a box that's still running: `the box of <id> is still running; kill
-  it first (aegisctl incidents kill <id>)`;
+  it first (aegisctl incidents kill <id>)`, or whose image is still
+  mounted at `box/upper`;
 - an image whose log wasn't replayed, or a box `diff` couldn't walk all
   of;
 - with `--allow`, an executable that no longer hashes to what the box

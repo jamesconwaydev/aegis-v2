@@ -630,6 +630,28 @@ pub struct Change {
     /// opened one component at a time.
     #[serde(skip)]
     pub src: Vec<u8>,
+    /// The box's entry as merge would copy it, for the plan's lines.
+    #[serde(skip)]
+    pub meta: Meta,
+}
+
+/// What a box's entry would bring to the host: owner, mode, whether it
+/// carries a POSIX ACL, its size and, for a link, its target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Meta {
+    pub uid: u32,
+    pub gid: u32,
+    /// The permission bits, setuid, setgid and sticky included.
+    pub mode: u32,
+    pub size: u64,
+    pub acl: bool,
+    pub target: Option<Vec<u8>>,
+}
+
+/// Whether `fd` carries a POSIX ACL, access or default.
+fn has_acl(fd: BorrowedFd) -> bool {
+    xattr(fd, c"system.posix_acl_access").is_some()
+        || xattr(fd, c"system.posix_acl_default").is_some()
 }
 
 /// Something about the walk worth saying that isn't a change.
@@ -943,6 +965,16 @@ impl Walker {
                 setid: ft == FileType::File && st.st_mode & (libc::S_ISUID | libc::S_ISGID) != 0,
                 fcaps: false,
                 src: join(src, &name),
+                meta: Meta {
+                    uid: st.st_uid,
+                    gid: st.st_gid,
+                    mode: st.st_mode & 0o7777,
+                    size: st.st_size as u64,
+                    acl: false,
+                    target: (ft == FileType::Symlink)
+                        .then(|| readlink(up.as_fd(), &cname))
+                        .flatten(),
+                },
             };
             if whiteout {
                 c.kind = Kind::Deleted;
@@ -959,6 +991,7 @@ impl Walker {
                     continue;
                 };
                 let opaque = xattr(sub.as_fd(), c"trusted.overlay.opaque").as_deref() == Some(b"y");
+                c.meta.acl = has_acl(sub.as_fd());
                 let host_is_dir = hst.map(|h| file_type(h.st_mode) == FileType::Dir);
                 let kind = match host_is_dir {
                     // Nothing on the host: new, opaque or not.
@@ -1031,8 +1064,10 @@ impl Walker {
                 (_, None) => Kind::Added,
             };
             if ft == FileType::File {
-                c.fcaps = open_file(up.as_fd(), &cname)
-                    .is_some_and(|f| xattr(f.as_fd(), c"security.capability").is_some());
+                if let Some(f) = open_file(up.as_fd(), &cname) {
+                    c.fcaps = xattr(f.as_fd(), c"security.capability").is_some();
+                    c.meta.acl = has_acl(f.as_fd());
+                }
             }
             if !self.push(c) {
                 return false;
@@ -1292,7 +1327,8 @@ pub struct BoxView {
     pub merge_log: Result<Option<crate::merge::LogSummary>, String>,
 }
 
-/// `merge.log` in the box directory `b`, if it's there.
+/// `merge.log` in the box directory `b`, if it's there: at most
+/// `MAX_LOG + 1` bytes of it, so a reader can tell it was cut.
 pub fn merge_log(b: BorrowedFd) -> Result<Option<Vec<u8>>, String> {
     let f = match openat(b, c"merge.log", FILE_FLAGS) {
         Ok(f) => f,
@@ -1301,6 +1337,7 @@ pub fn merge_log(b: BorrowedFd) -> Result<Option<Vec<u8>>, String> {
     };
     let mut v = Vec::new();
     File::from(f)
+        .take(crate::merge::MAX_LOG as u64 + 1)
         .read_to_end(&mut v)
         .map_err(|e| format!("box/merge.log: {e}"))?;
     Ok(Some(v))

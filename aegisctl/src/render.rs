@@ -600,6 +600,7 @@ mod tests {
             setid: false,
             fcaps: false,
             src: Vec::new(),
+            meta: Default::default(),
         }
     }
 
@@ -623,6 +624,8 @@ mod tests {
                 skipped: 1,
                 conflicts: 1,
                 failed: 0,
+                unlabelled: 0,
+                cut: false,
             })),
         };
         let o = box_section("AEG-1", &b);

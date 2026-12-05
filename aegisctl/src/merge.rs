@@ -7,7 +7,6 @@
 //! with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, its ctime is
 //! read again just before it is replaced, and a file lands by rename.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fmt;
@@ -20,7 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::boxfs::{self, shown, FileType, Kind, Upper, Walk};
+use crate::boxfs::{self, shown, FileType, Kind, Meta, Upper, Walk};
 
 /// Which changes the admin said yes to, by host path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +92,8 @@ pub enum Skip {
     Privileged,
     /// A filesystem only the box had: no host path.
     BoxOnly,
+    /// A file the helper put in the box (its CA), never the tree's.
+    Seeded,
     /// It couldn't be done; the host path is as it was.
     Error(String),
 }
@@ -108,6 +109,7 @@ pub enum Step {
         src: Vec<u8>,
         was: Option<u64>,
         privileged: bool,
+        meta: Meta,
     },
     /// A directory made, or one already there given the box's owner,
     /// mode, times and ACLs.
@@ -115,12 +117,14 @@ pub enum Step {
         path: Vec<u8>,
         src: Vec<u8>,
         was: Option<u64>,
+        meta: Meta,
     },
     /// The box's link, made beside the path and renamed over it.
     Symlink {
         path: Vec<u8>,
         src: Vec<u8>,
         was: Option<u64>,
+        meta: Meta,
     },
     /// The host's entry removed; a directory only if it's empty.
     Delete {
@@ -157,6 +161,8 @@ impl Step {
 pub struct HostStat {
     pub ctime_ns: u64,
     pub file_type: FileType,
+    /// When it was made, where the filesystem records it.
+    pub btime_ns: Option<u64>,
 }
 
 /// The host as the planner sees it, so it can be tested without one.
@@ -168,14 +174,10 @@ pub trait HostView {
     fn list(&self, path: &[u8], max: usize) -> Result<Vec<Vec<u8>>, Conflict>;
 }
 
+#[cfg(test)]
 thread_local! {
     /// Calls to `plan` on this thread, so a test can see the CLI plans once.
-    static PLANS: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Calls to `plan` on this thread so far.
-pub fn plans() -> usize {
-    PLANS.with(|p| p.get())
+    static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The directory a path is in.
@@ -198,6 +200,7 @@ pub fn plan(
     approve: &Approve,
     opts: &Opts,
 ) -> Vec<Step> {
+    #[cfg(test)]
     PLANS.with(|p| p.set(p.get() + 1));
     let mut uppers: BTreeMap<&[u8], usize> = BTreeMap::new();
     for h in walk.changes.iter().filter_map(|c| c.host_path.as_deref()) {
@@ -233,6 +236,10 @@ pub fn plan(
             };
         if device {
             out.push(Step::skip(hp, Skip::Device));
+            continue;
+        }
+        if walk.hidden.contains(hp) {
+            out.push(Step::skip(hp, Skip::Seeded));
             continue;
         }
         if !approve.has(hp) {
@@ -271,6 +278,13 @@ pub fn plan(
         }
         let k = match (kind, now) {
             (Kind::Added, Some(_)) => Some(Conflict::ExistsWhereBoxCreated),
+            // Made on the host since: the box's copy is new too, whatever
+            // the walk, which compares with today's host, calls it.
+            (_, Some(s))
+                if kind != Kind::Deleted && s.btime_ns.is_some_and(|b| b > baseline_ns) =>
+            {
+                Some(Conflict::ExistsWhereBoxCreated)
+            }
             (Kind::Modified | Kind::Meta, None) => Some(Conflict::ChangedSinceQuarantine),
             (_, Some(s)) if s.ctime_ns > baseline_ns => Some(Conflict::ChangedSinceQuarantine),
             _ => None,
@@ -313,6 +327,7 @@ pub fn plan(
                 path: hp.to_vec(),
                 src: c.src.clone(),
                 was,
+                meta: c.meta.clone(),
             });
             made.insert(hp.to_vec());
             replaced.insert(hp.to_vec());
@@ -358,7 +373,7 @@ pub fn plan(
             });
             create_was = None;
         }
-        let (path, src) = (hp.to_vec(), c.src.clone());
+        let (path, src, meta) = (hp.to_vec(), c.src.clone(), c.meta.clone());
         out.push(match c.file_type {
             FileType::Dir => {
                 made.insert(path.clone());
@@ -369,18 +384,21 @@ pub fn plan(
                     path,
                     src,
                     was: create_was,
+                    meta,
                 }
             }
             FileType::Symlink => Step::Symlink {
                 path,
                 src,
                 was: create_was,
+                meta,
             },
             _ => Step::Write {
                 path,
                 src,
                 was: create_was,
                 privileged,
+                meta,
             },
         });
     }
@@ -390,15 +408,44 @@ pub fn plan(
 /// One step as a line, without a timestamp.
 pub fn line(s: &Step) -> String {
     let p = shown(s.path());
+    let own = |m: &Meta| {
+        format!(
+            "{}:{} {:04o}{}",
+            m.uid,
+            m.gid,
+            m.mode,
+            if m.acl { " +acl" } else { "" }
+        )
+    };
     match s {
-        Step::Write { .. } => format!("write {p}"),
-        Step::Mkdir { .. } => format!("mkdir {p}"),
-        Step::Symlink { .. } => format!("symlink {p}"),
+        Step::Write {
+            meta, privileged, ..
+        } => format!(
+            "write {p} ({}, {} bytes){}",
+            own(meta),
+            meta.size,
+            if *privileged {
+                "; privileged: setuid/setgid/caps kept"
+            } else {
+                ""
+            }
+        ),
+        Step::Mkdir {
+            meta, was: None, ..
+        } => format!("mkdir {p} ({})", own(meta)),
+        Step::Mkdir { meta, .. } => format!("chown/chmod {p} ({})", own(meta)),
+        Step::Symlink { meta, .. } => format!(
+            "symlink {p} -> {} ({}:{})",
+            shown(meta.target.as_deref().unwrap_or_default()),
+            meta.uid,
+            meta.gid
+        ),
         Step::Delete { was: None, .. } => format!("delete {p} (nothing there)"),
         Step::Delete { .. } => format!("delete {p}"),
         Step::Skip { why, .. } => match why {
             Skip::Unapproved => format!("skip {p} not approved"),
             Skip::BoxOnly => format!("skip {p} box only, no host path"),
+            Skip::Seeded => format!("skip {p} put there by the box helper, never merged"),
             Skip::Device => format!("skip {p} a device node, FIFO or socket, never merged"),
             Skip::Privileged => {
                 format!("skip {p} setuid, setgid or file capabilities; needs --allow-privileged")
@@ -445,36 +492,41 @@ pub fn answer(s: &str) -> Answer {
 }
 
 /// `steps` with every path `ask` doesn't say yes to made a skip. Asks
-/// once a path; after a quit, the rest are no.
-pub fn ask_each(steps: Vec<Step>, ask: &mut dyn FnMut(&Step) -> Answer) -> Vec<Step> {
+/// once a path, showing every operation on it (a delete and the create
+/// that follows it, say); after a quit, the rest are no. Also says
+/// whether it was quit.
+pub fn ask_each(steps: Vec<Step>, ask: &mut dyn FnMut(&str) -> Answer) -> (Vec<Step>, bool) {
+    let mut ops: BTreeMap<&[u8], Vec<String>> = BTreeMap::new();
+    for s in steps.iter().filter(|s| !matches!(s, Step::Skip { .. })) {
+        ops.entry(s.path()).or_default().push(line(s));
+    }
     let mut said: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
     let mut quit = false;
-    steps
+    for s in steps.iter().filter(|s| !matches!(s, Step::Skip { .. })) {
+        if said.contains_key(s.path()) {
+            continue;
+        }
+        let yes = !quit
+            && match ask(&ops[s.path()].join(", then ")) {
+                Answer::Yes => true,
+                Answer::No => false,
+                Answer::Quit => {
+                    quit = true;
+                    false
+                }
+            };
+        said.insert(s.path().to_vec(), yes);
+    }
+    let steps = steps
         .into_iter()
-        .map(|s| {
-            if matches!(s, Step::Skip { .. }) {
-                return s;
-            }
-            let yes = *said.entry(s.path().to_vec()).or_insert_with(|| {
-                if quit {
-                    return false;
-                }
-                match ask(&s) {
-                    Answer::Yes => true,
-                    Answer::No => false,
-                    Answer::Quit => {
-                        quit = true;
-                        false
-                    }
-                }
-            });
-            if yes {
-                s
-            } else {
+        .map(|s| match said.get(s.path()) {
+            Some(false) if !matches!(s, Step::Skip { .. }) => {
                 Step::skip(s.path(), Skip::Unapproved)
             }
+            _ => s,
         })
-        .collect()
+        .collect();
+    (steps, quit)
 }
 
 /// Why `walk` is no view to merge from, if it isn't: an image whose log
@@ -494,43 +546,69 @@ pub fn mergeable(walk: &Walk) -> Result<(), String> {
 /// What a merge does with its plan: prints it, or carries it out.
 pub enum Run<'a> {
     DryRun,
-    Execute(&'a mut dyn FnMut(&[Step]) -> Vec<Step>),
+    Execute(&'a mut dyn FnMut(&[Step]) -> Outcome),
+}
+
+/// What `execute` couldn't do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Steps that became skips: they failed, or the host moved under them.
+    pub turned: Vec<Step>,
+    /// Merged paths `restorecon` failed on, and its error.
+    pub unlabelled: Vec<(Vec<u8>, String)>,
 }
 
 /// `incidents merge` past its checks: plans once, asks about each step if
 /// `ask` is given, then renders that list or executes it, so the two
-/// can't disagree.
+/// can't disagree. What to print, and whether everything planned was
+/// done and labelled.
 pub fn run(
     walk: &Walk,
     host: &dyn HostView,
     baseline_ns: u64,
     approve: &Approve,
     opts: &Opts,
-    ask: Option<&mut dyn FnMut(&Step) -> Answer>,
+    ask: Option<&mut dyn FnMut(&str) -> Answer>,
     how: Run,
-) -> String {
+) -> (String, bool) {
     let mut steps = plan(walk, host, baseline_ns, approve, opts);
+    let mut o = String::new();
     if let Some(ask) = ask {
-        steps = ask_each(steps, ask);
+        let quit;
+        (steps, quit) = ask_each(steps, ask);
+        if quit {
+            let n = steps
+                .iter()
+                .filter(|s| !matches!(s, Step::Skip { .. }))
+                .count();
+            o += &format!("merging {n} approved\n");
+            // Said now, before the work, not with the summary after it.
+            eprint!("{o}");
+            o.clear();
+        }
     }
     match how {
-        Run::DryRun => render(&steps),
+        Run::DryRun => (o + &render(&steps), true),
         Run::Execute(exec) => {
-            let failed = exec(&steps);
+            let out = exec(&steps);
             let done = steps
                 .iter()
                 .filter(|s| !matches!(s, Step::Skip { .. }))
                 .count()
-                - failed.len();
-            let mut o = format!(
-                "{done} done, {} skipped; each is in box/merge.log\n",
-                steps.len() - done
-            );
-            for s in &failed {
+                - out.turned.len();
+            o += &format!("{done} done, {} skipped", steps.len() - done);
+            if !out.unlabelled.is_empty() {
+                o += &format!(", {} not relabelled", out.unlabelled.len());
+            }
+            o += "; each is in box/merge.log\n";
+            for s in &out.turned {
                 o += &line(s);
                 o.push('\n');
             }
-            o
+            for (p, e) in &out.unlabelled {
+                o += &format!("restorecon failed {} {}\n", shown(p), aegis_proto::clean(e));
+            }
+            (o, out == Outcome::default())
         }
     }
 }
@@ -542,6 +620,10 @@ pub struct LogSummary {
     pub skipped: u64,
     pub conflicts: u64,
     pub failed: u64,
+    /// Merged paths `restorecon` failed on.
+    pub unlabelled: u64,
+    /// The log was over `MAX_LOG`; only that much was counted.
+    pub cut: bool,
 }
 
 impl fmt::Display for LogSummary {
@@ -558,23 +640,46 @@ impl fmt::Display for LogSummary {
         if self.failed > 0 {
             write!(f, ", {} failed", self.failed)?;
         }
+        if self.unlabelled > 0 {
+            write!(f, ", {} not relabelled", self.unlabelled)?;
+        }
+        if self.cut {
+            write!(f, " (in its first {} MiB)", MAX_LOG >> 20)?;
+        }
         Ok(())
     }
 }
 
-const MERGED: [&str; 4] = ["write", "mkdir", "symlink", "delete"];
+const MERGED: [&str; 5] = ["write", "mkdir", "chown/chmod", "symlink", "delete"];
 
-/// The second word of each `merge.log` line, counted.
+/// Most of `merge.log` read for `show` and `discard`.
+pub const MAX_LOG: usize = 16 << 20;
+
+/// `merge.log` by path: each path counted once, by its latest line,
+/// so the counts are the box's state now, however many runs it took.
 pub fn summarize(log: &[u8]) -> LogSummary {
-    let mut s = LogSummary::default();
-    for l in log.split(|&b| b == b'\n') {
-        match l.split(|&b| b == b' ').nth(1) {
-            Some(w) if MERGED.iter().any(|m| m.as_bytes() == w) => s.merged += 1,
-            Some(b"skip") => s.skipped += 1,
-            Some(b"conflict") => s.conflicts += 1,
-            Some(b"failed") => s.failed += 1,
-            _ => {}
+    let mut s = LogSummary {
+        cut: log.len() > MAX_LOG,
+        ..LogSummary::default()
+    };
+    let log = String::from_utf8_lossy(&log[..log.len().min(MAX_LOG)]);
+    let mut last: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    for l in log.lines() {
+        let mut w = l.splitn(3, ' ').skip(1);
+        let (Some(word), Some(rest)) = (w.next(), w.next()) else {
+            continue;
+        };
+        last.insert(logged_path(rest), (word, rest.contains(" (restorecon:")));
+    }
+    for (word, unlabelled) in last.into_values() {
+        match word {
+            w if MERGED.contains(&w) => s.merged += 1,
+            "skip" => s.skipped += 1,
+            "conflict" => s.conflicts += 1,
+            "failed" => s.failed += 1,
+            _ => continue,
         }
+        s.unlabelled += u64::from(unlabelled);
     }
     s
 }
@@ -668,7 +773,11 @@ fn reach(root: BorrowedFd, path: &[u8]) -> Result<(OwnedFd, CString), Skip> {
     let bad = || Skip::Error("not a path merge writes".into());
     let i = path.iter().rposition(|&b| b == b'/').ok_or_else(bad)?;
     let name = &path[i + 1..];
-    if path[0] != b'/' || name.is_empty() || name == b"." || name == b".." {
+    // Every component a name: none empty, `.` or `..`.
+    let odd = path[1..]
+        .split(|&b| b == b'/')
+        .any(|c| c.is_empty() || c == b"." || c == b"..");
+    if path[0] != b'/' || odd {
         return Err(bad());
     }
     let rel = path[..i].strip_prefix(b"/").unwrap_or(&path[..i]);
@@ -711,14 +820,27 @@ fn conflict_of(s: Skip) -> Conflict {
 impl HostView for Host {
     fn stat(&self, path: &[u8]) -> Result<Option<HostStat>, Conflict> {
         let (dir, name) = reach(self.fd(), path).map_err(conflict_of)?;
-        match boxfs::lstatat(dir.as_fd(), &name) {
-            Ok(st) => Ok(Some(HostStat {
-                ctime_ns: ctime_ns(&st),
-                file_type: boxfs::file_type(st.st_mode),
-            })),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(Conflict::ParentGone),
+        // SAFETY: plain old data, filled by statx.
+        let mut x: libc::statx = unsafe { std::mem::zeroed() };
+        let flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
+        let mask = libc::STATX_BASIC_STATS | libc::STATX_BTIME;
+        // SAFETY: a valid fd, a NUL-terminated name, an out-pointer we own.
+        if unsafe { libc::statx(dir.as_raw_fd(), name.as_ptr(), flags, mask, &mut x) } != 0 {
+            return match boxfs::last_err().kind() {
+                ErrorKind::NotFound => Ok(None),
+                _ => Err(Conflict::ParentGone),
+            };
         }
+        let ns = |t: libc::statx_timestamp| {
+            (t.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(t.tv_nsec as u64)
+        };
+        Ok(Some(HostStat {
+            ctime_ns: ns(x.stx_ctime),
+            file_type: boxfs::file_type(x.stx_mode.into()),
+            btime_ns: (x.stx_mask & libc::STATX_BTIME != 0).then(|| ns(x.stx_btime)),
+        }))
     }
 
     fn list(&self, path: &[u8], max: usize) -> Result<Vec<Vec<u8>>, Conflict> {
@@ -874,14 +996,125 @@ fn attrs(dst: BorrowedFd, src: BorrowedFd, st: &libc::stat, privileged: bool) ->
     sys(unsafe { libc::futimens(dst.as_raw_fd(), times.as_ptr()) })
 }
 
+// Test-only: runs between a step's copy and its rename (stage 1,
+// before the target is checked again; stage 2, after).
+#[cfg(test)]
+type Hook = Option<Box<dyn FnMut(u8)>>;
+
+#[cfg(test)]
+thread_local! {
+    static HOOK: std::cell::RefCell<Hook> = const { std::cell::RefCell::new(None) };
+}
+
+fn hook(_stage: u8) {
+    #[cfg(test)]
+    HOOK.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f(_stage)
+        }
+    });
+}
+
+/// The target still as the plan saw it, read again on its name in the
+/// held directory just before it is replaced.
+fn still(dir: BorrowedFd, name: &CStr, was: Option<u64>) -> Result<(), Skip> {
+    let now = match boxfs::lstatat(dir, name) {
+        Ok(st) => Some(ctime_ns(&st)),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(failed(e)),
+    };
+    if now == was {
+        return Ok(());
+    }
+    Err(Skip::Conflict(match was {
+        None => Conflict::ExistsWhereBoxCreated,
+        Some(_) => Conflict::ChangedSinceQuarantine,
+    }))
+}
+
+const RENAME_NOREPLACE: libc::c_uint = 1;
+
+/// `tmp` renamed to `name` in `dir`, after one last look at `name`. If the
+/// plan saw nothing there, it never replaces something that appeared.
+fn put(dir: BorrowedFd, tmp: &CStr, name: &CStr, was: Option<u64>) -> Result<(), Skip> {
+    hook(1);
+    still(dir, name, was)?;
+    hook(2);
+    let d = dir.as_raw_fd();
+    let flags = if was.is_none() { RENAME_NOREPLACE } else { 0 };
+    // SAFETY: a valid fd and NUL-terminated names.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            d,
+            tmp.as_ptr(),
+            d,
+            name.as_ptr(),
+            flags,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = boxfs::last_err();
+    Err(if errno(&e) == libc::EEXIST {
+        Skip::Conflict(Conflict::ExistsWhereBoxCreated)
+    } else {
+        failed(e)
+    })
+}
+
+/// `src` into `dst` as it is, holes included: only the ranges that hold
+/// data are copied, so a sparse file takes no more room on the host than
+/// it did in the box.
+fn copy_sparse(src: &File, dst: &File, size: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let seek = |off: u64, whence| {
+        // SAFETY: a valid fd.
+        let r = unsafe { libc::lseek(src.as_raw_fd(), off as libc::off_t, whence) };
+        if r < 0 {
+            Err(boxfs::last_err())
+        } else {
+            Ok(r as u64)
+        }
+    };
+    let mut buf = vec![0u8; 1 << 16];
+    let mut off = 0;
+    while off < size {
+        let data = match seek(off, libc::SEEK_DATA) {
+            Ok(d) => d,
+            // No data past `off`: the rest is a hole.
+            Err(e) if errno(&e) == libc::ENXIO => break,
+            // No hole support: all of it is data.
+            Err(e) if errno(&e) == libc::EINVAL => off,
+            Err(e) => return Err(e),
+        };
+        let end = seek(data, libc::SEEK_HOLE).unwrap_or(size).min(size);
+        let mut p = data;
+        while p < end {
+            let k = ((end - p) as usize).min(buf.len());
+            let n = src.read_at(&mut buf[..k], p)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all_at(&buf[..n], p)?;
+            p += n as u64;
+        }
+        off = end.max(data + 1);
+    }
+    dst.set_len(size)
+}
+
 /// The box's regular file `src`, written to a temporary name in `dir`,
-/// given its attributes, synced, and renamed over `name`. On any failure
-/// the temporary is removed and `name` is as it was.
+/// given its attributes, synced, and renamed over `name`, which must
+/// still be as `was` says. On any failure the temporary is removed and
+/// `name` is as it was.
 fn write(
     dir: BorrowedFd,
     name: &CStr,
     upper: &Upper,
     src: &[u8],
+    was: Option<u64>,
     privileged: bool,
 ) -> Result<(), Skip> {
     let (sdir, sname) = src_at(upper, src)?;
@@ -898,21 +1131,13 @@ fn write(
         return Err(failed(boxfs::last_err()));
     }
     // SAFETY: t was just returned to us and nothing else owns it.
-    let mut t = File::from(unsafe { OwnedFd::from_raw_fd(t) });
-    let mut f = File::from(f);
+    let t = File::from(unsafe { OwnedFd::from_raw_fd(t) });
+    let f = File::from(f);
     let r = (|| {
-        std::io::copy(&mut f, &mut t).map_err(failed)?;
+        copy_sparse(&f, &t, st.st_size as u64).map_err(failed)?;
         attrs(t.as_fd(), f.as_fd(), &st, privileged)?;
         t.sync_all().map_err(failed)?;
-        // SAFETY: a valid fd and NUL-terminated names.
-        sys(unsafe {
-            libc::renameat(
-                dir.as_raw_fd(),
-                tmp.as_ptr(),
-                dir.as_raw_fd(),
-                name.as_ptr(),
-            )
-        })
+        put(dir, &tmp, name, was)
     })();
     if r.is_err() {
         // SAFETY: a valid fd and a NUL-terminated name.
@@ -922,8 +1147,15 @@ fn write(
 }
 
 /// The box's link `src`, made under a temporary name in `dir`, given its
-/// owner and times, and renamed over `name`. Never followed.
-fn symlink(dir: BorrowedFd, name: &CStr, upper: &Upper, src: &[u8]) -> Result<(), Skip> {
+/// owner and times, and renamed over `name`, which must still be as
+/// `was` says. Never followed.
+fn symlink(
+    dir: BorrowedFd,
+    name: &CStr,
+    upper: &Upper,
+    src: &[u8],
+    was: Option<u64>,
+) -> Result<(), Skip> {
     let (sdir, sname) = src_at(upper, src)?;
     let st = boxfs::lstatat(sdir.as_fd(), &sname).map_err(failed)?;
     if st.st_mode & libc::S_IFMT != libc::S_IFLNK {
@@ -949,7 +1181,7 @@ fn symlink(dir: BorrowedFd, name: &CStr, upper: &Upper, src: &[u8]) -> Result<()
     // SAFETY: a valid fd, NUL-terminated names, two timespecs.
     let r = sys(unsafe { libc::fchownat(d, tmp.as_ptr(), st.st_uid, st.st_gid, nofollow) })
         .and_then(|_| sys(unsafe { libc::utimensat(d, tmp.as_ptr(), times.as_ptr(), nofollow) }))
-        .and_then(|_| sys(unsafe { libc::renameat(d, tmp.as_ptr(), d, name.as_ptr()) }));
+        .and_then(|_| put(dir, &tmp, name, was));
     if r.is_err() {
         // SAFETY: a valid fd and a NUL-terminated name.
         unsafe { libc::unlinkat(d, tmp.as_ptr(), 0) };
@@ -971,7 +1203,14 @@ fn mkdir(
     let st = boxfs::fstat(s.as_fd()).map_err(failed)?;
     if was.is_none() {
         // SAFETY: a valid fd and a NUL-terminated name.
-        sys(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) })?;
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
+            let e = boxfs::last_err();
+            return Err(if errno(&e) == libc::EEXIST {
+                Skip::Conflict(Conflict::ExistsWhereBoxCreated)
+            } else {
+                failed(e)
+            });
+        }
     }
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let d = boxfs::openat(dir, name, flags).map_err(|e| match errno(&e) {
@@ -1008,9 +1247,12 @@ fn apply(s: &Step, upper: &Upper, root: BorrowedFd) -> Result<(), Skip> {
     let d = dir.as_fd();
     match s {
         Step::Write {
-            src, privileged, ..
-        } => write(d, &name, upper, src, *privileged),
-        Step::Symlink { src, .. } => symlink(d, &name, upper, src),
+            src,
+            was,
+            privileged,
+            ..
+        } => write(d, &name, upper, src, *was, *privileged),
+        Step::Symlink { src, was, .. } => symlink(d, &name, upper, src, *was),
         Step::Mkdir { src, was, .. } => mkdir(d, &name, upper, src, *was),
         Step::Delete { .. } => match now {
             None => Ok(()),
@@ -1039,15 +1281,17 @@ pub type Relabel<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), String>;
 
 /// Carries out `steps` on the host below `host_root`, reading the box's
 /// side from `upper`, and logs each step and each skip to `log`, a line
-/// each. Returns the steps it couldn't do, as the skips they became.
+/// each. Returns what it couldn't do: steps turned into skips, and
+/// paths `restorecon` failed on.
 pub fn execute(
     steps: &[Step],
     upper: &Upper,
     host_root: BorrowedFd,
     log: &mut impl Write,
     restorecon: Relabel,
-) -> Vec<Step> {
+) -> Outcome {
     let mut turned = Vec::new();
+    let mut unlabelled = Vec::new();
     for (i, s) in steps.iter().enumerate() {
         let entry = match apply(s, upper, host_root) {
             Ok(()) => {
@@ -1058,6 +1302,7 @@ pub fn execute(
                 ) {
                     if let Err(e) = restorecon(s.path()) {
                         l += &format!(" (restorecon: {})", aegis_proto::clean(&e));
+                        unlabelled.push((s.path().to_vec(), e));
                     }
                 }
                 l
@@ -1089,7 +1334,17 @@ pub fn execute(
             break;
         }
     }
-    turned
+    Outcome { turned, unlabelled }
+}
+
+/// Whether `exe` runs other programs' code for them (a shell or a
+/// language runtime): allowing it forgives every script it runs.
+pub fn interpreter(exe: &str) -> bool {
+    let b = exe.rsplit('/').next().unwrap_or(exe);
+    matches!(b, "sh" | "bash" | "dash" | "zsh" | "busybox")
+        || ["python", "perl", "ruby", "node", "php", "lua"]
+            .iter()
+            .any(|p| b.starts_with(p))
 }
 
 /// The incident's root executable, from `incident.json`.
@@ -1100,15 +1355,37 @@ pub fn root_exe(incident: &Value) -> Result<&str, String> {
         .ok_or_else(|| "the incident names no root executable".into())
 }
 
+/// The list that forgives `signal`, if one does.
+fn list_for(signal: &str) -> Option<&'static str> {
+    match signal {
+        "memfd_create" | "memfd_exec" => Some("memfd_callers"),
+        "ptrace_system_daemon" => Some("ptrace_tracers"),
+        "egress_scan" => Some("scan_binaries"),
+        _ => None,
+    }
+}
+
+/// A process's (tgid, start time), as the incident and its timeline
+/// write them.
+fn key(v: &Value) -> Option<(u64, u64)> {
+    Some((v["tgid"].as_u64()?, v["start_time_ns"].as_u64()?))
+}
+
 /// The allowlist entry `merge --allow` adds for the incident's root
-/// executable: a SHA-256 pin, and the list that forgives each signal that
-/// fired. Refused unless the box's result carries the hash it saw before
-/// the dump and the file still hashes to it (`exe_sha256_now`).
+/// executable: always a SHA-256 pin, and the list that forgives a
+/// signal only when the timeline shows the root process itself fired
+/// it. The evidence in `incident.json` doesn't say which process fired
+/// what; each `timeline.jsonl` line does (its `tgid` and
+/// `start_time_ns`, with the evidence that decision added). Every other
+/// signal that fired gets a note naming where it came from, for a rule
+/// by hand. Refused unless the box's result carries the hash it saw
+/// before the dump and the file still hashes to it (`exe_sha256_now`).
 pub fn allow_rule(
     incident: &Value,
+    timeline: &[Value],
     exe_sha256_now: &str,
     seen: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let exe = root_exe(incident)?;
     let seen = seen.ok_or("the box's result.json carries no hash of the root executable")?;
     if exe_sha256_now != seen {
@@ -1116,14 +1393,54 @@ pub fn allow_rule(
             "{exe} hashes to {exe_sha256_now} now, not the {seen} the box saw; not allowing it"
         ));
     }
+    let root = key(&incident["root"]);
+    let fired: BTreeSet<&str> = incident["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["signal"].as_str())
+        .collect();
+    let exe_of = |k: (u64, u64)| {
+        incident["process_tree"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| key(p) == Some(k))
+            .and_then(|p| p["exe"].as_str())
+            .unwrap_or("an unknown executable")
+    };
     let mut lists = BTreeSet::new();
-    for e in incident["evidence"].as_array().into_iter().flatten() {
-        match e["signal"].as_str() {
-            Some("memfd_create" | "memfd_exec") => lists.insert("memfd_callers"),
-            Some("ptrace_system_daemon") => lists.insert("ptrace_tracers"),
-            Some("egress_scan") => lists.insert("scan_binaries"),
-            _ => false,
-        };
+    let mut notes = Vec::new();
+    for sig in fired {
+        let by: BTreeSet<(u64, u64)> = timeline
+            .iter()
+            .filter(|l| {
+                l["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e["signal"] == sig)
+            })
+            .filter_map(key)
+            .collect();
+        if root.is_some_and(|r| by.contains(&r)) {
+            if let Some(l) = list_for(sig) {
+                lists.insert(l);
+            }
+            continue;
+        }
+        let from: Vec<String> = by
+            .iter()
+            .map(|&(pid, st)| format!("{} (pid {pid})", exe_of((pid, st))))
+            .collect();
+        notes.push(format!(
+            "{sig}: not allowed, {}",
+            if from.is_empty() {
+                "the timeline doesn't say which process fired it".to_string()
+            } else {
+                format!("fired by {}, not the root process", from.join(", "))
+            }
+        ));
     }
     let mut al = toml::Table::new();
     for l in lists {
@@ -1134,7 +1451,7 @@ pub fn allow_rule(
     al.insert("pinned".into(), pinned.into());
     let mut t = toml::Table::new();
     t.insert("allowlist".into(), al.into());
-    toml::to_string(&t).map_err(|e| e.to_string())
+    Ok((toml::to_string(&t).map_err(|e| e.to_string())?, notes))
 }
 
 fn merge_tables(a: &mut toml::Table, b: toml::Table) {
@@ -1218,6 +1535,7 @@ mod tests {
                 HostStat {
                     ctime_ns,
                     file_type: t,
+                    btime_ns: None,
                 },
             );
             self
@@ -1263,7 +1581,12 @@ mod tests {
             setid: false,
             fcaps: false,
             src: format!("u/0{p}").into_bytes(),
+            meta: Meta::default(),
         }
+    }
+
+    fn plans() -> usize {
+        PLANS.with(|p| p.get())
     }
 
     fn walk_of(changes: Vec<Change>) -> Walk {
@@ -1287,6 +1610,7 @@ mod tests {
             src: format!("u/0{p}").into_bytes(),
             was,
             privileged: false,
+            meta: Meta::default(),
         }
     }
 
@@ -1397,6 +1721,44 @@ mod tests {
     }
 
     #[test]
+    fn a_host_entry_made_since_the_quarantine_is_one_the_box_also_made() {
+        // The walk, comparing with today's host, says modified.
+        let w = walk_of(vec![ch(Kind::Modified, "/f", FileType::File)]);
+        let mut h = Fake::default().with("/f", FileType::File, BASE + 5);
+        h.0.get_mut(&b"/f"[..]).unwrap().btime_ns = Some(BASE + 5);
+        assert_eq!(
+            plan(&w, &h, BASE, &Approve::All, &Opts::default()),
+            [sk("/f", Skip::Conflict(Conflict::ExistsWhereBoxCreated))]
+        );
+        // Made before it and changed since: changed.
+        h.0.get_mut(&b"/f"[..]).unwrap().btime_ns = Some(BASE - 5);
+        assert_eq!(
+            plan(&w, &h, BASE, &Approve::All, &Opts::default()),
+            [sk("/f", Skip::Conflict(Conflict::ChangedSinceQuarantine))]
+        );
+        // An added one over a host entry is that conflict whatever its times.
+        let w = walk_of(vec![ch(Kind::Added, "/f", FileType::File)]);
+        let h = Fake::default().with("/f", FileType::File, BASE + 5);
+        assert_eq!(
+            plan(&w, &h, BASE, &Approve::All, &Opts::default()),
+            [sk("/f", Skip::Conflict(Conflict::ExistsWhereBoxCreated))]
+        );
+    }
+
+    #[test]
+    fn the_host_view_reads_when_a_file_was_made() {
+        let f = Fx::new("btime");
+        let before = far() - 3_600_000_000_000 - 1_000_000_000;
+        fs::write(f.host("x"), "x").unwrap();
+        let s = f.hostv().stat(b"/x").unwrap().unwrap();
+        match s.btime_ns {
+            Some(b) => assert!(b > before, "{b} {before}"),
+            None => eprintln!("skipped: this filesystem records no birth time"),
+        }
+        assert_eq!(s.file_type, FileType::File);
+    }
+
+    #[test]
     fn a_missing_parent_is_a_conflict() {
         let w = walk_of(vec![ch(Kind::Modified, "/gone/f", FileType::File)]);
         assert_eq!(
@@ -1501,6 +1863,7 @@ mod tests {
                     path: b"/d".to_vec(),
                     src: b"u/0/d".to_vec(),
                     was: Some(BASE),
+                    meta: Meta::default(),
                 },
                 del("/d/a", Some(BASE)),
                 sk("/d/b", Skip::Unapproved),
@@ -1521,6 +1884,22 @@ mod tests {
         assert_eq!(
             plan(&w, &h, BASE, &Approve::All, &Opts::default()),
             [del("/f", Some(BASE)), del("/never", None)]
+        );
+    }
+
+    #[test]
+    fn a_seeded_path_is_never_touched() {
+        let mut w = walk_of(vec![
+            ch(Kind::Deleted, "/ca", FileType::File),
+            ch(Kind::Modified, "/ca2", FileType::File),
+        ]);
+        w.hidden.extend([b"/ca".to_vec(), b"/ca2".to_vec()]);
+        let h = Fake::default()
+            .with("/ca", FileType::File, 1)
+            .with("/ca2", FileType::File, 1);
+        assert_eq!(
+            plan(&w, &h, BASE, &Approve::All, &Opts::default()),
+            [sk("/ca", Skip::Seeded), sk("/ca2", Skip::Seeded)]
         );
     }
 
@@ -1604,14 +1983,15 @@ mod tests {
         let (w, h) = mixed();
         let opts = Opts::default();
         let before = plans();
-        let dry = run(&w, &h, BASE, &Approve::All, &opts, None, Run::DryRun);
+        let (dry, ok) = run(&w, &h, BASE, &Approve::All, &opts, None, Run::DryRun);
+        assert!(ok);
         assert_eq!(plans(), before + 1);
         let mut got = Vec::new();
         let mut exec = |s: &[Step]| {
             got = s.to_vec();
-            Vec::new()
+            Outcome::default()
         };
-        let out = run(
+        let (out, ok) = run(
             &w,
             &h,
             BASE,
@@ -1620,10 +2000,11 @@ mod tests {
             None,
             Run::Execute(&mut exec),
         );
+        assert!(ok);
         assert_eq!(plans(), before + 2, "one plan a run");
         assert_eq!(render(&got), dry);
         assert!(
-            dry.contains("write /mod\n") && dry.contains("delete /gone\n"),
+            dry.contains("write /mod (") && dry.contains("delete /gone\n"),
             "{dry}"
         );
         assert!(
@@ -1632,7 +2013,7 @@ mod tests {
         );
         // Asked one at a time, the steps are still that one plan's.
         let mut n = 0;
-        let mut ask = |_: &Step| {
+        let mut ask = |_: &str| {
             n += 1;
             if n == 1 {
                 Answer::Yes
@@ -1640,7 +2021,7 @@ mod tests {
                 Answer::Quit
             }
         };
-        let dry = run(
+        let (dry, _) = run(
             &w,
             &h,
             BASE,
@@ -1688,11 +2069,18 @@ mod tests {
         // Each path is asked once, a delete and a write on it alike.
         let s = vec![del("/x", Some(1)), write("/x", None), write("/y", None)];
         let mut asked = Vec::new();
-        let out = ask_each(s, &mut |s| {
-            asked.push(s.path().to_vec());
+        let (out, quit) = ask_each(s, &mut |s| {
+            asked.push(s.to_string());
             Answer::No
         });
-        assert_eq!(asked, [b"/x".to_vec(), b"/y".to_vec()]);
+        assert!(!quit);
+        // Both halves of the pair are shown in the one question.
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(
+            asked[0].starts_with("delete /x, then write /x ("),
+            "{asked:?}"
+        );
+        assert!(asked[1].starts_with("write /y ("), "{asked:?}");
         assert!(out.iter().all(|s| matches!(
             s,
             Step::Skip {
@@ -1712,12 +2100,14 @@ mod tests {
                 merged: 3,
                 skipped: 1,
                 conflicts: 1,
-                failed: 1
+                failed: 1,
+                unlabelled: 1,
+                cut: false,
             }
         );
         assert_eq!(
             summarize(log).to_string(),
-            "3 merged, 1 skipped, 1 conflict, 1 failed"
+            "3 merged, 1 skipped, 1 conflict, 1 failed, 1 not relabelled"
         );
         let w = walk_of(
             ["/a", "/b", "/c", "/e f", "/g", "/a2"]
@@ -1727,6 +2117,28 @@ mod tests {
         );
         // /a, "/e f" and /g are merged; /a2 isn't, though /a is its prefix.
         assert_eq!(unmerged(&w, log), 3);
+        // Eleven runs over two paths: each counted once, by its last line.
+        let mut runs = Vec::new();
+        for i in 0..10 {
+            runs.extend(format!("{i} skip /x not approved\n{i} skip /y not approved\n").bytes());
+        }
+        runs.extend(b"11 conflict /x changed\n12 write /x (0:0 0644, 1 bytes)\n");
+        let s = summarize(&runs);
+        assert_eq!((s.merged, s.skipped, s.conflicts), (1, 1, 0), "{s}");
+    }
+
+    /// The root (pid 10) fired `sig`; so did pid 20, `/tmp/other`.
+    fn fired_by_root(exe: &str, sig: &str) -> (Value, Vec<Value>) {
+        let inc = json!({
+            "root": {"tgid": 10, "start_time_ns": 1, "exe": exe},
+            "process_tree": [
+                {"tgid": 10, "start_time_ns": 1, "exe": exe},
+                {"tgid": 20, "start_time_ns": 2, "exe": "/tmp/other"}
+            ],
+            "evidence": [{"signal": sig}]
+        });
+        let tl = vec![json!({"tgid": 10, "start_time_ns": 1, "evidence": [{"signal": sig}]})];
+        (inc, tl)
     }
 
     #[test]
@@ -1739,8 +2151,9 @@ mod tests {
             ("egress_scan", Some("scan_binaries")),
             ("tmp_exec", None),
         ] {
-            let inc = json!({"root": {"exe": "/opt/a \"b\"\n"}, "evidence": [{"signal": sig}]});
-            let r = allow_rule(&inc, &h, Some(&h)).unwrap();
+            let (inc, tl) = fired_by_root("/opt/a \"b\"\n", sig);
+            let (r, notes) = allow_rule(&inc, &tl, &h, Some(&h)).unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
             let t: toml::Table = toml::from_str(&r).unwrap();
             let al = t["allowlist"].as_table().unwrap();
             assert_eq!(
@@ -1758,12 +2171,12 @@ mod tests {
             }
         }
         // Added twice to one file: the lists join, the pin is replaced.
-        let a = json!({"root": {"exe": "/opt/a"}, "evidence": [{"signal": "memfd_exec"}]});
-        let b = json!({"root": {"exe": "/opt/b"}, "evidence": [{"signal": "memfd_exec"}]});
+        let (a, ta) = fired_by_root("/opt/a", "memfd_exec");
+        let (b, tb) = fired_by_root("/opt/b", "memfd_exec");
         let hb = "cd".repeat(32);
-        let mut f = add_rule("", &allow_rule(&a, &h, Some(&h)).unwrap()).unwrap();
-        f = add_rule(&f, &allow_rule(&b, &hb, Some(&hb)).unwrap()).unwrap();
-        f = add_rule(&f, &allow_rule(&a, &hb, Some(&hb)).unwrap()).unwrap();
+        let mut f = add_rule("", &allow_rule(&a, &ta, &h, Some(&h)).unwrap().0).unwrap();
+        f = add_rule(&f, &allow_rule(&b, &tb, &hb, Some(&hb)).unwrap().0).unwrap();
+        f = add_rule(&f, &allow_rule(&a, &ta, &hb, Some(&hb)).unwrap().0).unwrap();
         let t: toml::Table = toml::from_str(&f).unwrap();
         let al = t["allowlist"].as_table().unwrap();
         assert_eq!(al["memfd_callers"].as_array().unwrap().len(), 2, "{f}");
@@ -1772,14 +2185,54 @@ mod tests {
     }
 
     #[test]
+    fn allow_lists_only_what_the_root_process_fired() {
+        let h = "ab".repeat(32);
+        let (mut inc, mut tl) = fired_by_root("/opt/a", "egress_scan");
+        inc["evidence"] = json!([
+            {"signal": "egress_scan"},
+            {"signal": "ptrace_system_daemon"},
+            {"signal": "memfd_create"}
+        ]);
+        // Another member traced a daemon; nobody's line says who made the memfd.
+        tl.push(json!({"tgid": 20, "start_time_ns": 2,
+            "evidence": [{"signal": "ptrace_system_daemon"}]}));
+        let (r, notes) = allow_rule(&inc, &tl, &h, Some(&h)).unwrap();
+        let t: toml::Table = toml::from_str(&r).unwrap();
+        let al = t["allowlist"].as_table().unwrap();
+        let lists: Vec<&String> = al.keys().filter(|k| *k != "pinned").collect();
+        assert_eq!(lists, ["scan_binaries"], "{r}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].starts_with("memfd_create: not allowed, the timeline doesn't say"),
+            "{notes:?}"
+        );
+        assert_eq!(
+            notes[1],
+            "ptrace_system_daemon: not allowed, fired by /tmp/other (pid 20), not the root process"
+        );
+        // No timeline at all: the pin alone, and every signal named.
+        let (r, notes) = allow_rule(&inc, &[], &h, Some(&h)).unwrap();
+        let t: toml::Table = toml::from_str(&r).unwrap();
+        assert_eq!(
+            t["allowlist"]
+                .as_table()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["pinned"]
+        );
+        assert_eq!(notes.len(), 3);
+    }
+
+    #[test]
     fn allow_refuses_when_the_executable_hashes_differently() {
         let inc = json!({"root": {"exe": "/opt/a"}, "evidence": []});
         let (a, b) = ("ab".repeat(32), "cd".repeat(32));
-        let e = allow_rule(&inc, &a, Some(&b)).unwrap_err();
+        let e = allow_rule(&inc, &[], &a, Some(&b)).unwrap_err();
         assert!(e.contains("not allowing"), "{e}");
-        let e = allow_rule(&inc, &a, None).unwrap_err();
+        let e = allow_rule(&inc, &[], &a, None).unwrap_err();
         assert!(e.contains("no hash"), "{e}");
-        let e = allow_rule(&json!({"root": {}}), &a, Some(&a)).unwrap_err();
+        let e = allow_rule(&json!({"root": {}}), &[], &a, Some(&a)).unwrap_err();
         assert!(e.contains("no root executable"), "{e}");
     }
 
@@ -1850,7 +2303,8 @@ mod tests {
             };
             let h = self.hostv();
             let t = execute(steps, &self.upper(), h.fd(), &mut log, &mut relabel);
-            (t, relabelled, String::from_utf8(log).unwrap())
+            assert!(t.unlabelled.is_empty());
+            (t.turned, relabelled, String::from_utf8(log).unwrap())
         }
         fn temps(&self, rel: &str) -> Vec<String> {
             fs::read_dir(self.host(rel))
@@ -2086,12 +2540,9 @@ mod tests {
         fs::set_permissions(f.up("d"), fs::metadata(f.host("d")).unwrap().permissions()).unwrap();
         fs::write(f.up("d/f"), "new").unwrap();
         let s = f.plan();
-        assert_eq!(
-            acts(&s),
-            [&write(
-                "/d/f",
-                Some(ctime_ns(&boxfs::lstatat(f.hostv().fd(), c"d/f").unwrap()))
-            )]
+        assert!(
+            matches!(&acts(&s)[..], [Step::Write { path, was: Some(_), .. }] if path == b"/d/f"),
+            "{s:?}"
         );
         // The parent swapped for a link to another directory after the plan.
         let elsewhere = f.base.join("elsewhere");
@@ -2130,7 +2581,7 @@ mod tests {
         assert_eq!(t, [sk("/no/such", Skip::Conflict(Conflict::ParentGone))]);
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), s.len(), "{log}");
-        assert!(lines[0].ends_with(" write /ok"), "{log}");
+        assert!(lines[0].contains(" write /ok ("), "{log}");
         assert!(
             lines[1].ends_with(" skip /x\\x1b[2J\\x0ay not approved"),
             "{log}"
@@ -2165,6 +2616,7 @@ mod tests {
                 path: b"/new".to_vec(),
                 src: b"u/0/new".to_vec(),
                 was: None,
+                meta: Meta::default(),
             },
             del("/gone", c("gone")),
             del("/full", c("full")),
@@ -2207,6 +2659,7 @@ mod tests {
             src: b"u/0/s".to_vec(),
             was: None,
             privileged: p,
+            meta: Meta::default(),
         };
         let (t, _, _) = f.exec(&[src(false)]);
         assert!(t.is_empty(), "{t:?}");
@@ -2242,6 +2695,269 @@ mod tests {
         assert_eq!(t, [sk("/dev", Skip::Device), sk("/dev", Skip::Device)]);
         let m = fs::symlink_metadata(f.host("dev")).unwrap();
         assert_eq!(m.mode() & libc::S_IFMT, libc::S_IFCHR);
+    }
+
+    /// Runs `f` at `stage` of the next copy-then-rename on this thread.
+    fn at_stage(stage: u8, f: impl FnMut() + 'static) {
+        let mut f = f;
+        HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |s| {
+                if s == stage {
+                    f()
+                }
+            }))
+        });
+    }
+
+    fn no_hook() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_target_changed_between_copy_and_rename_is_a_conflict() {
+        let f = Fx::new("late-change");
+        fs::write(f.host("f"), "old").unwrap();
+        fs::write(f.up("f"), "new").unwrap();
+        ln("/new", f.up("l")).unwrap();
+        ln("/old", f.host("l")).unwrap();
+        let s = f.plan();
+        assert_eq!(acts(&s).len(), 2, "{s:?}");
+        let (hf, hl) = (f.host("f"), f.host("l"));
+        at_stage(1, move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::set_permissions(&hf, fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = fs::remove_file(&hl);
+            ln("/moved", &hl).unwrap();
+        });
+        let (t, relabelled, _) = f.exec(&s);
+        no_hook();
+        let k = Skip::Conflict(Conflict::ChangedSinceQuarantine);
+        assert_eq!(t, [sk("/f", k.clone()), sk("/l", k)]);
+        assert_eq!(fs::read(f.host("f")).unwrap(), b"old");
+        assert_eq!(fs::read_link(f.host("l")).unwrap(), Path::new("/moved"));
+        assert!(relabelled.is_empty());
+        assert!(f.temps("").is_empty(), "{:?}", f.temps(""));
+    }
+
+    #[test]
+    fn a_target_that_appears_before_the_rename_is_never_replaced() {
+        let f = Fx::new("appears");
+        fs::write(f.up("f"), "box").unwrap();
+        ln("/box", f.up("l")).unwrap();
+        let s = f.plan();
+        assert_eq!(acts(&s).len(), 2, "{s:?}");
+        // After the last look, before the rename: only NOREPLACE stops it.
+        let (hf, hl) = (f.host("f"), f.host("l"));
+        at_stage(2, move || {
+            if !hf.exists() {
+                fs::write(&hf, "host").unwrap();
+            }
+            if fs::symlink_metadata(&hl).is_err() {
+                fs::write(&hl, "host").unwrap();
+            }
+        });
+        let (t, _, _) = f.exec(&s);
+        no_hook();
+        let k = Skip::Conflict(Conflict::ExistsWhereBoxCreated);
+        assert_eq!(t, [sk("/f", k.clone()), sk("/l", k)]);
+        assert_eq!(fs::read(f.host("f")).unwrap(), b"host");
+        assert_eq!(fs::read(f.host("l")).unwrap(), b"host");
+        assert!(f.temps("").is_empty(), "{:?}", f.temps(""));
+    }
+
+    #[test]
+    fn a_sparse_file_lands_sparse() {
+        let f = Fx::new("sparse");
+        let size = 1u64 << 30;
+        {
+            use std::os::unix::fs::FileExt;
+            let g = fs::File::create(f.up("big")).unwrap();
+            g.set_len(size).unwrap();
+            g.write_all_at(b"data in the middle", size / 2).unwrap();
+        }
+        let s = f.plan();
+        assert!(
+            render(&s).contains("write /big (") && render(&s).contains(&format!("{size} bytes)")),
+            "{}",
+            render(&s)
+        );
+        let (t, _, _) = f.exec(&s);
+        assert!(t.is_empty(), "{t:?}");
+        let m = fs::metadata(f.host("big")).unwrap();
+        assert_eq!(m.len(), size);
+        assert!(m.blocks() * 512 < 1 << 20, "{} blocks", m.blocks());
+        let mut b = [0u8; 18];
+        use std::os::unix::fs::FileExt;
+        fs::File::open(f.host("big"))
+            .unwrap()
+            .read_exact_at(&mut b, size / 2)
+            .unwrap();
+        assert_eq!(&b, b"data in the middle");
+    }
+
+    #[test]
+    fn plan_lines_show_what_is_approved() {
+        let m = |uid, mode, acl, size| Meta {
+            uid,
+            gid: uid,
+            mode,
+            size,
+            acl,
+            target: None,
+        };
+        let s = [
+            Step::Write {
+                path: b"/w".to_vec(),
+                src: b"u/0/w".to_vec(),
+                was: None,
+                privileged: true,
+                meta: m(0, 0o4755, true, 10),
+            },
+            Step::Write {
+                path: b"/plain".to_vec(),
+                src: b"u/0/plain".to_vec(),
+                was: Some(1),
+                privileged: false,
+                meta: m(0, 0o644, false, 3),
+            },
+            Step::Mkdir {
+                path: b"/new".to_vec(),
+                src: b"u/0/new".to_vec(),
+                was: None,
+                meta: m(1000, 0o750, false, 0),
+            },
+            Step::Mkdir {
+                path: b"/old".to_vec(),
+                src: b"u/0/old".to_vec(),
+                was: Some(1),
+                meta: m(1000, 0o2775, true, 0),
+            },
+            Step::Symlink {
+                path: b"/l".to_vec(),
+                src: b"u/0/l".to_vec(),
+                was: None,
+                meta: Meta {
+                    target: Some(b"/etc/\x1b]0;x".to_vec()),
+                    ..m(0, 0o777, false, 12)
+                },
+            },
+        ];
+        let lines: Vec<String> = s.iter().map(line).collect();
+        assert_eq!(
+            lines[0],
+            "write /w (0:0 4755 +acl, 10 bytes); privileged: setuid/setgid/caps kept"
+        );
+        assert_eq!(lines[1], "write /plain (0:0 0644, 3 bytes)");
+        assert_eq!(lines[2], "mkdir /new (1000:1000 0750)");
+        assert_eq!(lines[3], "chown/chmod /old (1000:1000 2775 +acl)");
+        assert_eq!(lines[4], "symlink /l -> /etc/\\x1b]0;x (0:0)");
+        // The walk fills them in from the box's own entries.
+        let f = Fx::new("meta");
+        fs::write(f.up("a"), "abc").unwrap();
+        fs::set_permissions(f.up("a"), fs::Permissions::from_mode(0o640)).unwrap();
+        let acl_ok = set_x(&f.up("a"), ACL_ACCESS, &acl());
+        ln("/etc/shadow", f.up("l")).unwrap();
+        let w = f.walk();
+        let a = w.changes.iter().find(|c| c.tree_path == b"/a").unwrap();
+        assert_eq!((a.meta.size, a.meta.acl), (3, acl_ok));
+        assert_eq!(a.meta.mode & 0o7, 0, "{:o}", a.meta.mode);
+        let l = w.changes.iter().find(|c| c.tree_path == b"/l").unwrap();
+        assert_eq!(l.meta.target.as_deref(), Some(&b"/etc/shadow"[..]));
+    }
+
+    #[test]
+    fn a_failed_restorecon_is_printed_counted_and_fails_the_run() {
+        let f = Fx::new("relabel");
+        fs::write(f.up("a"), "box").unwrap();
+        let s = f.plan();
+        let mut log = Vec::new();
+        let mut relabel = |_: &[u8]| Err("no policy".to_string());
+        let h = f.hostv();
+        let o = execute(&s, &f.upper(), h.fd(), &mut log, &mut relabel);
+        assert!(o.turned.is_empty());
+        assert_eq!(o.unlabelled, [(b"/a".to_vec(), "no policy".to_string())]);
+        assert_eq!(summarize(&log).unlabelled, 1);
+        let (w, hv) = mixed();
+        let mut exec = |_: &[Step]| o.clone();
+        let (out, ok) = run(
+            &w,
+            &hv,
+            BASE,
+            &Approve::All,
+            &Opts::default(),
+            None,
+            Run::Execute(&mut exec),
+        );
+        assert!(!ok);
+        assert!(out.contains(", 1 not relabelled;"), "{out}");
+        assert!(out.contains("restorecon failed /a no policy\n"), "{out}");
+    }
+
+    #[test]
+    fn steps_that_turn_into_skips_fail_the_run() {
+        let (w, h) = mixed();
+        let mut exec = |_: &[Step]| Outcome {
+            turned: vec![sk("/mod", Skip::Conflict(Conflict::ChangedSinceQuarantine))],
+            unlabelled: Vec::new(),
+        };
+        let (out, ok) = run(
+            &w,
+            &h,
+            BASE,
+            &Approve::All,
+            &Opts::default(),
+            None,
+            Run::Execute(&mut exec),
+        );
+        assert!(!ok);
+        assert!(out.contains("conflict /mod changed"), "{out}");
+    }
+
+    #[test]
+    fn reach_refuses_any_odd_component() {
+        let f = Fx::new("reach");
+        fs::create_dir(f.host("a")).unwrap();
+        let h = f.hostv();
+        for p in [
+            &b"/a/../x"[..],
+            b"/a//x",
+            b"/./x",
+            b"/a/./x",
+            b"a/x",
+            b"/a/",
+        ] {
+            assert!(matches!(reach(h.fd(), p), Err(Skip::Error(_))), "{p:?}");
+        }
+        assert!(reach(h.fd(), b"/a/x").is_ok());
+    }
+
+    #[test]
+    fn a_huge_merge_log_is_counted_to_its_cap_and_says_so() {
+        let mut log = b"1 write /a\n".repeat(MAX_LOG / 11 + 2);
+        log.truncate(MAX_LOG + 1);
+        let s = summarize(&log);
+        assert!(s.cut);
+        assert_eq!(s.merged, 1);
+        assert!(s.to_string().ends_with(" (in its first 16 MiB)"), "{s}");
+    }
+
+    #[test]
+    fn interpreters_are_told_apart() {
+        for i in [
+            "/bin/sh",
+            "/usr/bin/bash",
+            "/usr/bin/python3.12",
+            "/usr/bin/perl",
+            "/usr/bin/node",
+            "/usr/sbin/busybox",
+            "/usr/bin/lua5.4",
+            "/usr/bin/php8",
+        ] {
+            assert!(interpreter(i), "{i}");
+        }
+        for i in ["/usr/bin/backup", "/usr/local/bin/shred", "/opt/rsync"] {
+            assert!(!interpreter(i), "{i}");
+        }
     }
 
     #[test]

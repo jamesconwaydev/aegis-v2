@@ -44,13 +44,21 @@ sudo aegisctl incidents merge AEG-20261019-093000-0123456789abcdef \
 
 <!-- markdownlint-disable MD013 -->
 ```text
-write /etc/crontab
+write /etc/crontab (0:0 0644 +acl, 451 bytes)
 skip /etc/passwd not approved
 conflict /usr/local/bin/report changed on the host since the quarantine; --confirm /usr/local/bin/report merges it anyway
 skip /usr/local/bin/.u setuid, setgid or file capabilities; needs --allow-privileged
 1 to do, 3 skipped
 ```
 <!-- markdownlint-enable MD013 -->
+
+Each operation says what you'd be agreeing to. A file shows the owner
+and group (as numbers: the box's, which are the host's too), its mode
+in octal, `+acl` if a POSIX ACL comes with it, and its size. A link
+shows where it points. A directory that's already on the host shows as
+`chown/chmod`, since only its owner, mode and times change. With
+`--allow-privileged`, a privileged file adds
+`privileged: setuid/setgid/caps kept`.
 
 Run it again without `--dry-run`, with the same flags, and merge does
 exactly that list. The two come from one plan, built once per run, so
@@ -65,10 +73,13 @@ yes:
 
 - `--approve <path>...`: these host paths, as `diff` prints them.
 - `--approve-all`: every change. The refusals below still apply.
-- Neither, at a terminal: merge asks about each operation in turn.
-  `y` merges it, `n` skips it, `q` skips it and everything after it.
-  Anything else counts as `n`. With no terminal and no approvals,
-  nothing is merged, and the log says so for every path.
+- Neither, at a terminal: merge plans the whole box and asks about
+  each path in turn, showing every operation on it (a delete and the
+  write that replaces it come as one question). `y` merges it, `n`
+  skips it, `q` skips it and everything after it, and so does the end
+  of input. Anything else counts as `n`. After a `q`, merge says how
+  many it's about to merge and gets on with it. With no terminal and no
+  approvals, nothing is merged, and the log says so for every path.
 
 ## What merge does
 
@@ -84,14 +95,25 @@ yes:
 
 A file arrives whole or not at all. Merge writes it under a temporary
 name in the same directory, gives it the box copy's owner, mode,
-timestamps, POSIX ACLs and `user.*` extended attributes, syncs it, and
-renames it over the target. If any of that fails, the temporary file
-is removed and your file is as it was.
+timestamps, POSIX ACLs and `user.*` extended attributes, syncs it,
+looks at the target one last time, and renames it over. If the target
+changed in the meantime, or something appeared where the plan saw
+nothing, that path is a conflict and nothing replaces it. If any of
+that fails, the temporary file is removed and your file is as it was.
+The one exception is merge itself being killed mid-write, which can
+leave a `.aegis-merge.<pid>.<n>` file beside the target; delete it.
+
+Holes in a sparse file stay holes. A box that made a 200 GB file with
+`truncate` and wrote a few bytes takes a few bytes on the host, not
+200 GB, and the size in the plan line tells you what you're getting.
 
 Two attributes never come across. `trusted.overlay.*` is the overlay's
 own bookkeeping. `security.selinux` is the box's say on the label, and
-the box doesn't get a say: merge runs `restorecon` on every path it
-writes, so your policy decides.
+the box doesn't get a say: merge runs `restorecon -F` on every path it
+writes, so your policy decides the whole label, SELinux user included,
+exactly as `matchpathcon` gives it. If `restorecon` fails on a path,
+merge prints it with the failures, counts it as not relabelled, and
+exits 1.
 
 A directory the box replaced whole (it deleted everything in it, then
 wrote some of it again) shows up as the deletions that implies, one per
@@ -113,7 +135,8 @@ Some changes never leave the box, whatever you approve:
 
 And some boxes it won't merge from at all:
 
-- A box that's still running.
+- A box that's still running, or whose image is still mounted at
+  `box/upper`.
 - An image that wasn't unmounted cleanly. Its log was never replayed,
   so its newest changes may be missing, and a merge from it could put
   half a file's history on your host.
@@ -128,7 +151,10 @@ changes with the box's without asking, so these are conflicts:
 
 - The host path changed after the tree was frozen: its ctime is later
   than the incident's baseline.
-- The box made something where the host now has one.
+- The box made something where the host now has one. That includes a
+  file the host made after the quarantine at a path the box also wrote:
+  where the filesystem records when a file was born (XFS does), merge
+  tells the two apart, whatever `diff` calls the change.
 - The directory it goes in has gone from the host.
 - A link sits somewhere on the host path. Merge reaches every target
   from `/`, a component at a time, and never follows a link to get
@@ -140,9 +166,26 @@ and want the box's copy anyway, approve it and add
 `--confirm <path>...`. The other three can't be confirmed: there's
 nowhere safe to write, or no one copy to write there.
 
-Merge checks again just before it touches each path. If the target
-changed between the plan and the write, even by a `chmod`, that path
-becomes a conflict and the rest go ahead.
+Merge checks again just before it touches each path, and once more
+just before a rename. If the target changed between the plan and the
+write, even by a `chmod`, that path becomes a conflict and the rest go
+ahead.
+
+A few things that look odd and are on purpose:
+
+- If a directory on the host path was swapped for a link, the link
+  itself shows up as a conflict you can confirm. Confirming deletes the
+  link and makes a real directory there; nothing is ever written
+  through it. Its contents then wait for a second run, since this one
+  planned them while the link was still there.
+- Run merge again after a merge and the files it wrote show up as
+  conflicts: writing them changed their ctime, after the baseline.
+  That's merge refusing to overwrite what it can't tell from your own
+  later change. Skip them.
+- Merge follows the host's own mounts. If another filesystem is
+  mounted on the host below a mount the tree used, a change below that
+  point is written to that filesystem, as anything at that path would
+  be.
 
 Why ctime? You can set a file's mtime back, but not its ctime, and
 ctime moves on any change to the bytes, owner, mode or extended
@@ -168,15 +211,26 @@ names escaped as `diff` escapes them:
 
 A `restorecon` that failed is noted at the end of its path's line.
 [`incidents show`](aegisctl.md#incidents-show-id) adds the log up in its
-box section, such as `2 merged, 1 skipped, 1 conflict`.
+box section, such as `2 merged, 1 skipped, 1 conflict`. It counts each
+path once, by its latest line, so after several runs the counts say
+where the box stands now, not how many times you asked. It reads the
+first 16 MiB of the log, and says so if there's more.
+
+Merge exits 0 when it did everything it planned. If any step failed,
+became a conflict under it, or wasn't relabelled, it exits 1 and lists
+those after its summary.
 
 ## Allowlisting the executable
 
 If the incident was a false positive, `--allow` also stops aegisd
-flagging that program again. It adds two things to
-`/etc/aegis-v2/allowlist.d/custom.toml`: a SHA-256 pin for the
-incident's root executable, and the list entry that forgives the signal
-that fired.
+flagging that program again. It writes to
+`/etc/aegis-v2/allowlist.d/10-aegisctl.toml`, a file that belongs to
+aegisctl: it rewrites it whole each time and never touches a drop-in
+you wrote. Drop-ins load in name order and a later one wins, so any
+rule of yours in a file that sorts after it, `custom.toml` included,
+overrides what `--allow` wrote. It adds a SHA-256 pin for the incident's root executable,
+always. It adds the root executable to a list only for a signal the
+root process fired itself:
 
 | Signal                          | List             |
 | ------------------------------- | ---------------- |
@@ -185,15 +239,24 @@ that fired.
 | `egress_scan`                   | `scan_binaries`  |
 | anything else                   | the pin alone    |
 
+The incident's evidence doesn't say which process fired what, but its
+timeline does: each line names the process that made that decision.
+So if another process in the tree fired a signal (a tracer it started,
+say), the root executable doesn't go on that list. Instead, merge
+prints a line for that signal naming the executable and pid that fired
+it, so you can write a rule for it by hand if you trust it. If the
+timeline doesn't say, the line says that, and you get the pin alone.
+
+If the root executable is a shell or a language runtime (`sh`, `bash`,
+`python3`, `node` and the like), merge warns you: a list entry for it
+forgives every script it runs.
+
 The pin is the hash the box took of the executable before it moved the
 tree. `--allow` refuses if the file on the host no longer hashes to
 that, checked both before the merge and after it, or if the box never
 recorded a hash. Then nothing is added.
 
-aegisctl rewrites `custom.toml` whole each time, so comments in it don't
-survive. Keep the rules you write by hand in another file in
-`allowlist.d`. It doesn't reload aegisd for you; it prints the line
-that does:
+It doesn't reload aegisd for you; it prints the line that does:
 
 ```sh
 sudo systemctl reload aegisd

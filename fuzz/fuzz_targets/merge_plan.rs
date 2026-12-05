@@ -125,6 +125,7 @@ fuzz_target!(|data: &[u8]| {
             HostStat {
                 ctime_ns: ctime,
                 file_type: t,
+                btime_ns: (b & 0x40 != 0).then_some(ctime),
             },
         );
     }
@@ -152,13 +153,60 @@ fuzz_target!(|data: &[u8]| {
             setid: c[2] & 2 != 0,
             fcaps: c[2] & 4 != 0,
             src: [b"u/0", &p[..]].concat(),
+            meta: Default::default(),
         });
     }
     let steps = plan(&walk, &host, BASE, &approve, &opts);
+    let mut named: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for c in &walk.changes {
+        if let Some(h) = c.host_path.as_deref() {
+            *named.entry(h).or_default() += 1;
+        }
+    }
+    // Directories the plan made, and those it replaced whole, so far.
+    let mut made: BTreeSet<&[u8]> = BTreeSet::new();
+    let mut replaced: BTreeSet<&[u8]> = BTreeSet::new();
     for s in &steps {
         let p = s.path();
         if matches!(s, Step::Skip { .. }) {
             continue;
+        }
+        assert!(
+            !(matches!(s, Step::Delete { .. }) && walk.hidden.contains(p)),
+            "deletes a seeded path {s:?}"
+        );
+        assert!(named.get(p).copied().unwrap_or(0) <= 1, "two changes name it {s:?}");
+        let up = parent(p);
+        match host.stat(p) {
+            Err(Conflict::SymlinkOnPath) => panic!("through a link {s:?}"),
+            Err(Conflict::ParentGone) => {
+                assert!(up.is_some_and(|u| made.contains(u)), "no parent {s:?}")
+            }
+            _ => {}
+        }
+        let under = up.is_some_and(|u| replaced.contains(u));
+        let added = walk
+            .changes
+            .iter()
+            .any(|c| c.host_path.as_deref() == Some(p) && c.kind == Kind::Added);
+        if added && matches!(host.stat(p), Ok(Some(_))) {
+            assert!(
+                under || opts.confirmed_conflicts.contains(p),
+                "over a host entry, unconfirmed {s:?}"
+            );
+        }
+        if let Step::Mkdir { .. } = s {
+            made.insert(p);
+            let kind = walk
+                .changes
+                .iter()
+                .find(|c| c.host_path.as_deref() == Some(p))
+                .map(|c| c.kind);
+            if kind == Some(Kind::Replaced)
+                || (kind == Some(Kind::Added) && under && matches!(host.stat(p), Ok(Some(_))))
+            {
+                replaced.insert(p);
+            }
         }
         let approved = match &approve {
             Approve::None => false,
