@@ -35,8 +35,9 @@ aegisctl [--socket <path>] [--config <path>] [--json] <command>
 A refused `incidents release` or `incidents kill` is an error too, and
 so is any refusal from `incidents merge` or `incidents discard`. A
 merge that ran exits 1 after printing what it did if any step failed,
-turned into a conflict while it ran, or wasn't relabelled, or if its
-`--allow` couldn't be written.
+turned into a conflict while it ran, or wasn't relabelled, if a path
+named with `--approve` was skipped for any reason, or if its `--allow`
+couldn't be written.
 
 ## `status`
 
@@ -553,8 +554,9 @@ Each line of output is one operation, `write`, `mkdir`, `chown/chmod`,
 the host path, escaped as `diff` escapes it, and what it brings (owner,
 mode, `+acl`, size, a link's target) or why it's skipped. A real run
 ends with `<n> done, <m> skipped`, `<k> not relabelled` if `restorecon`
-failed anywhere, and the lines of anything that failed or changed
-under it; then it exits 1.
+failed anywhere, the lines of anything that failed or changed under
+it, and `approved but not merged:` for each path named with `--approve`
+that was skipped; then it exits 1.
 
 It refuses, changing nothing:
 

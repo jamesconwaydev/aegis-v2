@@ -286,7 +286,7 @@ impl Upper {
 /// read-only, `nosuid,nodev,noexec`, in a private mount namespace of
 /// this process. Leaves this process in that namespace.
 pub fn open(box_dir: &Path) -> Result<Upper, String> {
-    open_at(open_path_dir(box_dir)?.as_fd())
+    open_at(open_path_dir(box_dir)?.as_fd(), true)
 }
 
 /// Why `upper.img` with this `st` isn't to be mounted, if it isn't.
@@ -323,8 +323,11 @@ fn dirty_log(errno: i32) -> bool {
 }
 
 /// `open`, for the box directory open at `b`.
-fn open_at(b: BorrowedFd) -> Result<Upper, String> {
+fn open_at(b: BorrowedFd, live: bool) -> Result<Upper, String> {
     if let Some(u) = mounted_upper(b)? {
+        if !live {
+            return Err(STILL_MOUNTED.into());
+        }
         return Ok(Upper {
             root: u,
             stale: false,
@@ -548,7 +551,25 @@ pub fn open_box(box_dir: &Path) -> Result<OwnedFd, String> {
 }
 
 /// `load`, for the box directory open at `b`.
+/// `load_at` for merge and discard, which must never read a box whose
+/// image is still mounted at `box/upper`: decided once, here, and
+/// refused.
+pub fn load_dead(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
+    if mounted_upper(b)?.is_some() {
+        return Err(STILL_MOUNTED.into());
+    }
+    load_with(b, false)
+}
+
+/// What `load_dead` says of a box whose image is still mounted.
+pub const STILL_MOUNTED: &str = "box/upper is still mounted";
+
 pub fn load_at(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
+    load_with(b, true)
+}
+
+/// `load_at`, reading a mounted `box/upper` only if `live` allows it.
+fn load_with(b: BorrowedFd, live: bool) -> Result<(Upper, Mounts, Seeded), String> {
     match lstatat(b, c"upper.img") {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return Err("has no box".into()),
@@ -559,7 +580,7 @@ pub fn load_at(b: BorrowedFd) -> Result<(Upper, Mounts, Seeded), String> {
         Err(e) if e.kind() == ErrorKind::NotFound => Seeded::default(),
         _ => read_capped(b, "seeded.json")?,
     };
-    Ok((open_at(b)?, mounts, seeded))
+    Ok((open_at(b, live)?, mounts, seeded))
 }
 
 /// How an upper entry differs from the host.
@@ -854,7 +875,10 @@ impl Walker {
             }
             return true;
         }
-        let n = rendered(&c.tree_path) + c.host_path.as_deref().map_or(0, rendered);
+        // A link's target is printed too, so it's charged as a path is.
+        let n = rendered(&c.tree_path)
+            + c.host_path.as_deref().map_or(0, rendered)
+            + c.meta.target.as_deref().map_or(0, rendered);
         if self.path_bytes + n > MAX_PATH_BYTES {
             self.out.cut(Cut::PathBytes);
             return false;
@@ -1517,6 +1541,56 @@ mod tests {
             p.display(),
             std::io::Error::last_os_error()
         );
+    }
+
+    #[test]
+    fn link_targets_count_against_the_path_budget() {
+        let f = Fx::new("long-targets");
+        let target = "a".repeat(4095);
+        for i in 0..3000 {
+            symlink(&target, f.up(&format!("l{i}"))).unwrap();
+        }
+        let w = f.walk();
+        assert!(w.cut_why.contains(&Cut::PathBytes), "{:?}", w.cut_why);
+        let kept: usize = w
+            .changes
+            .iter()
+            .map(|c| {
+                rendered(&c.tree_path)
+                    + c.host_path.as_deref().map_or(0, rendered)
+                    + c.meta.target.as_deref().map_or(0, rendered)
+            })
+            .sum();
+        assert!(kept <= MAX_PATH_BYTES, "{kept}");
+        assert!(w.changes.len() < 3000);
+    }
+
+    #[test]
+    fn a_dead_load_refuses_a_mounted_upper() {
+        let f = Fx::new("dead-load");
+        let b = f.base.join("box");
+        fs::create_dir_all(b.join("upper")).unwrap();
+        fs::write(b.join("upper.img"), "").unwrap();
+        let t = CString::new(b.join("upper").as_os_str().as_bytes()).unwrap();
+        // SAFETY: NUL-terminated strings; no data.
+        let r = unsafe {
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                t.as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if r != 0 {
+            eprintln!("skipped: mounting needs CAP_SYS_ADMIN");
+            return;
+        }
+        let d = open_path_dir(&b).unwrap();
+        let e = load_dead(d.as_fd()).err();
+        // SAFETY: a NUL-terminated path.
+        unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) };
+        assert_eq!(e.as_deref(), Some(STILL_MOUNTED));
     }
 
     #[test]

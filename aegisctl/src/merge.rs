@@ -608,7 +608,22 @@ pub fn run(
             for (p, e) in &out.unlabelled {
                 o += &format!("restorecon failed {} {}\n", shown(p), aegis_proto::clean(e));
             }
-            (o, out == Outcome::default())
+            // A path approved by name that didn't land is a failure a
+            // script must see; --approve-all promises no single path.
+            let missed: Vec<&Step> = match approve {
+                Approve::Paths(_) => steps
+                    .iter()
+                    .filter(|s| {
+                        matches!(s, Step::Skip { why, .. } if *why != Skip::Unapproved)
+                            && approve.has(s.path())
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for s in &missed {
+                o += &format!("approved but not merged: {}\n", line(s));
+            }
+            (o, out == Outcome::default() && missed.is_empty())
         }
     }
 }
@@ -652,6 +667,10 @@ impl fmt::Display for LogSummary {
 
 const MERGED: [&str; 5] = ["write", "mkdir", "chown/chmod", "symlink", "delete"];
 
+/// How a log line says `restorecon` failed: after a tab, which no name
+/// or error text can hold (each is escaped before it's written).
+const RELABEL: &str = "\t(restorecon: ";
+
 /// Most of `merge.log` read for `show` and `discard`.
 pub const MAX_LOG: usize = 16 << 20;
 
@@ -669,7 +688,10 @@ pub fn summarize(log: &[u8]) -> LogSummary {
         let (Some(word), Some(rest)) = (w.next(), w.next()) else {
             continue;
         };
-        last.insert(logged_path(rest), (word, rest.contains(" (restorecon:")));
+        last.insert(
+            logged_path(rest),
+            (word, rest.ends_with(')') && rest.contains(RELABEL)),
+        );
     }
     for (word, unlabelled) in last.into_values() {
         match word {
@@ -698,7 +720,7 @@ fn logged_path(rest: &str) -> &str {
         }
         rest
     } else {
-        rest.split(' ').next().unwrap_or("")
+        rest.split([' ', '\t']).next().unwrap_or("")
     }
 }
 
@@ -997,7 +1019,8 @@ fn attrs(dst: BorrowedFd, src: BorrowedFd, st: &libc::stat, privileged: bool) ->
 }
 
 // Test-only: runs between a step's copy and its rename (stage 1,
-// before the target is checked again; stage 2, after).
+// before the target is checked again; stage 2, after), and between a
+// new directory's lookup and its open (stage 3).
 #[cfg(test)]
 type Hook = Option<Box<dyn FnMut(u8)>>;
 
@@ -1212,11 +1235,25 @@ fn mkdir(
             });
         }
     }
+    // The one just made: looked up by name, then opened, and the two the
+    // same inode, or someone swapped it in between.
+    let made = if was.is_none() {
+        Some(boxfs::lstatat(dir, name).map_err(failed)?)
+    } else {
+        None
+    };
+    hook(3);
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let d = boxfs::openat(dir, name, flags).map_err(|e| match errno(&e) {
         libc::ELOOP | libc::ENOTDIR => Skip::Conflict(Conflict::ChangedSinceQuarantine),
         _ => failed(e),
     })?;
+    if let Some(m) = made {
+        let o = boxfs::fstat(d.as_fd()).map_err(failed)?;
+        if (o.st_dev, o.st_ino) != (m.st_dev, m.st_ino) {
+            return Err(Skip::Conflict(Conflict::ExistsWhereBoxCreated));
+        }
+    }
     if was.is_some() && Some(ctime_ns(&boxfs::fstat(d.as_fd()).map_err(failed)?)) != was {
         return Err(Skip::Conflict(Conflict::ChangedSinceQuarantine));
     }
@@ -1301,7 +1338,7 @@ pub fn execute(
                     Step::Write { .. } | Step::Mkdir { .. } | Step::Symlink { .. }
                 ) {
                     if let Err(e) = restorecon(s.path()) {
-                        l += &format!(" (restorecon: {})", aegis_proto::clean(&e));
+                        l += &format!("{RELABEL}{})", aegis_proto::clean(&e));
                         unlabelled.push((s.path().to_vec(), e));
                     }
                 }
@@ -1341,10 +1378,34 @@ pub fn execute(
 /// language runtime): allowing it forgives every script it runs.
 pub fn interpreter(exe: &str) -> bool {
     let b = exe.rsplit('/').next().unwrap_or(exe);
-    matches!(b, "sh" | "bash" | "dash" | "zsh" | "busybox")
-        || ["python", "perl", "ruby", "node", "php", "lua"]
-            .iter()
-            .any(|p| b.starts_with(p))
+    matches!(
+        b,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "fish"
+            | "tcsh"
+            | "csh"
+            | "busybox"
+            | "java"
+            | "env"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "deno"
+            | "bun"
+            | "pwsh"
+            | "osascript"
+            | "R"
+            | "Rscript"
+            | "julia"
+    ) || [
+        "python", "perl", "ruby", "node", "php", "lua", "tclsh", "wish", "guile",
+    ]
+    .iter()
+    .any(|p| b.starts_with(p))
 }
 
 /// The incident's root executable, from `incident.json`.
@@ -2093,7 +2154,7 @@ mod tests {
     #[test]
     fn the_merge_log_adds_up_and_names_what_was_merged() {
         let log = b"1 write /a\n2 skip /b not approved\n3 conflict /c changed\n\
-                    4 failed /d boom\n5 delete \"/e f\" (nothing there)\n6 write /g (restorecon: x)\n";
+                    4 failed /d boom\n5 delete \"/e f\" (nothing there)\n6 write /g\t(restorecon: x)\n";
         assert_eq!(
             summarize(log),
             LogSummary {
@@ -2942,6 +3003,113 @@ mod tests {
     }
 
     #[test]
+    fn a_path_approved_by_name_that_doesnt_land_fails_the_run() {
+        let mut suid = ch(Kind::Added, "/suid", FileType::File);
+        suid.setid = true;
+        let w = walk_of(vec![suid, ch(Kind::Added, "/ok", FileType::File)]);
+        let h = Fake::default();
+        let mut exec = |_: &[Step]| Outcome::default();
+        let (out, ok) = run(
+            &w,
+            &h,
+            BASE,
+            &paths(&["/suid", "/ok"]),
+            &Opts::default(),
+            None,
+            Run::Execute(&mut exec),
+        );
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains("approved but not merged: skip /suid setuid"),
+            "{out}"
+        );
+        // Not asked for by name: only the ones that were count.
+        let (out, ok) = run(
+            &w,
+            &h,
+            BASE,
+            &paths(&["/ok"]),
+            &Opts::default(),
+            None,
+            Run::Execute(&mut exec),
+        );
+        assert!(ok, "{out}");
+        // --approve-all names no path.
+        let (_, ok) = run(
+            &w,
+            &h,
+            BASE,
+            &Approve::All,
+            &Opts::default(),
+            None,
+            Run::Execute(&mut exec),
+        );
+        assert!(ok);
+    }
+
+    #[test]
+    fn a_directory_swapped_after_mkdir_is_left_alone() {
+        let f = Fx::new("mkdir-swap");
+        fs::create_dir(f.up("new")).unwrap();
+        fs::set_permissions(f.up("new"), fs::Permissions::from_mode(0o750)).unwrap();
+        let s = f.plan();
+        assert!(
+            matches!(&acts(&s)[..], [Step::Mkdir { was: None, .. }]),
+            "{s:?}"
+        );
+        let hn = f.host("new");
+        at_stage(3, move || {
+            fs::remove_dir(&hn).unwrap();
+            fs::create_dir(&hn).unwrap();
+            fs::set_permissions(&hn, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+        let (t, relabelled, _) = f.exec(&s);
+        no_hook();
+        assert_eq!(
+            t,
+            [sk("/new", Skip::Conflict(Conflict::ExistsWhereBoxCreated))]
+        );
+        assert_eq!(fs::metadata(f.host("new")).unwrap().mode() & 0o7777, 0o755);
+        assert!(relabelled.is_empty());
+    }
+
+    #[test]
+    fn a_name_cannot_fake_a_failed_restorecon() {
+        let fake = Step::Write {
+            path: b"/x (restorecon: y)".to_vec(),
+            src: b"u/0/x".to_vec(),
+            was: None,
+            privileged: false,
+            meta: Meta::default(),
+        };
+        let link = Step::Symlink {
+            path: b"/l".to_vec(),
+            src: b"u/0/l".to_vec(),
+            was: None,
+            meta: Meta {
+                target: Some(b"t (restorecon: y)".to_vec()),
+                ..Meta::default()
+            },
+        };
+        let log = format!("1 {}\n2 {}\n", line(&fake), line(&link));
+        assert_eq!(summarize(log.as_bytes()).unlabelled, 0, "{log}");
+        assert_eq!(summarize(log.as_bytes()).merged, 2, "{log}");
+        // A real failure, as execute writes it, still counts.
+        let f = Fx::new("relabel-field");
+        fs::write(f.up("a"), "x").unwrap();
+        let mut log = Vec::new();
+        let mut relabel = |_: &[u8]| Err("no) (restorecon: x".to_string());
+        let h = f.hostv();
+        execute(&f.plan(), &f.upper(), h.fd(), &mut log, &mut relabel);
+        assert_eq!(
+            summarize(&log).unlabelled,
+            1,
+            "{}",
+            String::from_utf8_lossy(&log)
+        );
+    }
+
+    #[test]
     fn interpreters_are_told_apart() {
         for i in [
             "/bin/sh",
@@ -2952,6 +3120,13 @@ mod tests {
             "/usr/sbin/busybox",
             "/usr/bin/lua5.4",
             "/usr/bin/php8",
+            "/usr/bin/ksh",
+            "/usr/bin/env",
+            "/usr/bin/gawk",
+            "/usr/bin/tclsh8.6",
+            "/usr/bin/Rscript",
+            "/usr/bin/java",
+            "/usr/bin/guile3.0",
         ] {
             assert!(interpreter(i), "{i}");
         }

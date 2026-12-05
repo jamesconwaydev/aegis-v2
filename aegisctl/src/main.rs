@@ -279,10 +279,16 @@ fn no_box(id: &str) -> impl Fn(String) -> String + '_ {
     move |e| {
         if e == "has no box" {
             format!("{id} has no box")
+        } else if e == boxfs::STILL_MOUNTED {
+            mounted(id)
         } else {
             e
         }
     }
+}
+
+fn mounted(id: &str) -> String {
+    format!("box/upper is still mounted; `aegisctl incidents kill {id}` takes the box down")
 }
 
 /// The incident directory of `id`, which must be there.
@@ -490,8 +496,8 @@ fn merge(config: &Path, a: &MergeArgs, euid: u32, alive: bool) -> Result<(String
     }
     let dir = incident(config, id)?;
     let b = boxfs::open_box(&dir.join("box")).map_err(no_box(id))?;
-    up_mounted(b.as_fd(), id)?;
-    let (up, mounts, seeded) = boxfs::load_at(b.as_fd()).map_err(no_box(id))?;
+    // One decision: a mounted box/upper is refused, never read.
+    let (up, mounts, seeded) = boxfs::load_dead(b.as_fd()).map_err(no_box(id))?;
     let job = aegis_proto::boxed::read_job(b.as_fd(), "job.json")?;
     let w = boxfs::walk(&up, &mounts, &seeded, Path::new("/"));
     merge::mergeable(&w)?;
@@ -571,16 +577,14 @@ fn merge(config: &Path, a: &MergeArgs, euid: u32, alive: bool) -> Result<(String
 /// still be written to, whatever its scope says.
 fn up_mounted(b: BorrowedFd, id: &str) -> Result<(), String> {
     if boxfs::mounted_upper(b)?.is_some() {
-        return Err(format!(
-            "box/upper is still mounted; `aegisctl incidents kill {id}` takes the box down"
-        ));
+        return Err(mounted(id));
     }
     Ok(())
 }
 
 /// How many changes in the box open at `b` aren't merged, in words.
 fn count_unmerged(b: BorrowedFd) -> String {
-    match boxfs::load_at(b) {
+    match boxfs::load_dead(b) {
         Ok((up, m, s)) => {
             let w = boxfs::walk_paths(&up, &m, &s, Path::new("/"));
             let log = boxfs::merge_log(b).ok().flatten().unwrap_or_default();

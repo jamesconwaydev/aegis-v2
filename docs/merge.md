@@ -171,6 +171,16 @@ just before a rename. If the target changed between the plan and the
 write, even by a `chmod`, that path becomes a conflict and the rest go
 ahead.
 
+That last look and the rename are still two system calls, and Linux has
+no rename that first checks what it replaces. So a host process that
+writes the target in that sliver of time loses its write. Only your
+host's own processes can do that; the box is dead. Where nothing was
+there at the plan, the rename refuses to replace whatever appeared,
+and that path is a conflict. A filesystem that can't rename that way
+(NFS, some FUSE ones) fails the step rather than fall back to a plain
+rename. A directory merge makes is checked to be the one it made
+before anything is set on it.
+
 A few things that look odd and are on purpose:
 
 - If a directory on the host path was swapped for a link, the link
@@ -218,7 +228,11 @@ first 16 MiB of the log, and says so if there's more.
 
 Merge exits 0 when it did everything it planned. If any step failed,
 became a conflict under it, or wasn't relabelled, it exits 1 and lists
-those after its summary.
+those after its summary. A path you named with `--approve` that didn't
+land for any reason (a conflict, a device, setuid without
+`--allow-privileged`, box only, seeded) also makes it exit 1, with a
+line saying so, so a script can tell. `--approve-all` names no single
+path, so there only the failures above count.
 
 ## Allowlisting the executable
 
