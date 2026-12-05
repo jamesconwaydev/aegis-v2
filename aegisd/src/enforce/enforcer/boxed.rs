@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use aegis_proto::boxed::{read_capped, read_job, read_result, BoxResult, Job, JobOp, Proc, Stage};
 use anyhow::{anyhow, Context, Result};
 
-use super::honeypot::{cgroup_dir, open_addr, pick_addr};
+use super::honeypot::{cgroup_dir, cgroup_id, open_addr, pick_addr};
 use super::{act, q_unit, state, tgids, EnforceJob, Enforcer, QUARANTINE_SLICE};
 use crate::config::{Config, FilesystemMode};
 use crate::enforce::systemd::{in_unit, Systemd};
@@ -174,6 +174,11 @@ pub fn b_unit(id: &str) -> String {
 /// The helper unit's cgroup directory.
 fn helper_cgroup(id: &str) -> String {
     format!("/sys/fs/cgroup/system.slice/system-aegis\\x2dbox.slice/aegis-box@{id}.service")
+}
+
+/// The kernel cgroup id of incident `id`'s helper unit, while it runs.
+pub fn helper_cgroup_id(id: &str) -> Option<u64> {
+    cgroup_id(&helper_cgroup(id)).ok()
 }
 
 /// What a migration reads from the host. Tests pass fakes.
@@ -781,11 +786,26 @@ impl Enforcer {
             }
             None => None,
         };
-        let rss: u64 = all
-            .iter()
-            .map(|k| (self.reads.rss)(k.tgid))
-            .sum::<Option<u64>>()
-            .ok_or("the tree's resident size could not be read")?;
+        // A member that has exited since the pipeline named it isn't in
+        // the tree any more: neither its size nor its place in the job.
+        // The read counts only if the process is still there after it.
+        // Gone only when /proc says so: a read aegisd can't make counts as
+        // alive, and so refuses with this member named.
+        let (mut rss, mut live) = (0u64, Vec::with_capacity(all.len()));
+        for k in all {
+            let read = (self.reads.rss)(k.tgid);
+            if (self.reads.gone)(k.tgid, k.start_time_ns) {
+                continue;
+            }
+            let b =
+                read.ok_or_else(|| format!("the resident size of {} could not be read", k.tgid))?;
+            rss = rss.saturating_add(b);
+            live.push(*k);
+        }
+        if live.is_empty() {
+            return Err("the tree has exited".into());
+        }
+        let all = &live[..];
         let rss_mb = rss.div_ceil(1 << 20);
         let avail = (self.reads.avail_mb)().ok_or("MemAvailable could not be read")?;
         let high = admit(rss_mb, s.max_memory_mb.into(), avail)?;
@@ -2948,6 +2968,33 @@ pub(crate) mod tests {
         refused(&f, "max_memory_mb");
         assert!(f.kinds().contains(&("honeypot_open".into(), true)));
         assert!(!f.kinds().iter().any(|k| k.0 == "freeze"));
+    }
+
+    #[test]
+    fn a_member_gone_before_the_plan_is_left_out_of_the_box() {
+        // The pipeline named a process that exited before the plan: its
+        // statm is gone, and so is it from the tree.
+        let mut f = bx("box-plan-gone");
+        f.e.reads.rss = |t| (t != 12).then_some(50 << 20);
+        f.e.reads.gone = |t, _| t == 12;
+        f.e.run(EnforceJob::Quarantine {
+            id: f.id.clone(),
+            pids: vec![k(10), k(11), k(12)],
+        });
+        let a = act_of(&f, "box");
+        assert!(a.ok, "{:?}", a.error);
+        let j = job(&f);
+        let procs: Vec<u32> = j.procs.iter().map(|p| p.tgid).collect();
+        assert_eq!(
+            (j.root.tgid, procs, j.memory_high_mb),
+            (10, vec![10, 11], 228)
+        );
+
+        // One still there that can't be read is refused, and named.
+        let mut f = bx("box-plan-unread");
+        f.e.reads.rss = |t| (t != 11).then_some(50 << 20);
+        quarantine(&mut f);
+        refused(&f, "the resident size of 11 could not be read");
     }
 
     fn job_for(id: &str) -> Job {

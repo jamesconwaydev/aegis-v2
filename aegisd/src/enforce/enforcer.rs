@@ -26,8 +26,8 @@ use crate::telemetry::{now_ns, rfc3339, Sinks, TelemetryRecord};
 
 mod boxed;
 mod honeypot;
+pub use boxed::{helper_cgroup_id, BoxParts, BoxSettings, Helper, SystemdHelper};
 use boxed::{Armed, Migration, Reads};
-pub use boxed::{BoxParts, BoxSettings, Helper, SystemdHelper};
 use honeypot::Observed;
 pub use honeypot::{freeze_marked, Guard, Honeypot, HoneypotParts, MARKS};
 

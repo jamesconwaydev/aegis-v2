@@ -218,6 +218,9 @@ pub struct Pipeline {
     /// its own. A verified criu exec'd in the helper's unit or the box's
     /// scope of one of these is the helper's: nothing it does is scored.
     pub migrations: Migrations,
+    /// The kernel cgroup id of incident `id`'s helper unit, for a
+    /// migration whose helper id the enforcer hasn't read yet.
+    pub helper_cgroup: fn(&str) -> Option<u64>,
     /// Verifications in flight, by what is being verified: who is
     /// waiting, and the exe each had when it asked.
     pending: HashMap<ExeKey, Vec<(ProcKey, PathBuf)>>,
@@ -296,6 +299,7 @@ impl Pipeline {
             enforcing: Arc::new((cfg.general.mode == Mode::Enforce).into()),
             dumpers: Dumpers::default(),
             migrations: Migrations::default(),
+            helper_cgroup: crate::enforce::enforcer::helper_cgroup_id,
             pending: HashMap::new(),
             deferred: HashMap::new(),
             next_id: 0,
@@ -817,7 +821,8 @@ impl Pipeline {
 
     /// Whether `p` is the helper's criu for a migration under way: a
     /// process that itself exec'd the verified, untainted criu in the
-    /// helper's unit (the dump) or the box's scope (the restore), going
+    /// helper's unit (`criu check`, the dump) or the box's scope (the
+    /// restore), going
     /// by the cgroup id the kernel gave at exec, and whose parent is the
     /// helper in its unit (the restore's parent is a fork of the helper
     /// that never exec'd, so it keeps the helper's). The parent's exe is
@@ -846,8 +851,13 @@ impl Pipeline {
         self.migrations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|m| {
+            .iter_mut()
+            .any(|(id, m)| {
+                // The helper's `criu check` runs before the dump is armed,
+                // which is when the enforcer reads the unit's id.
+                if m.helper.is_none() {
+                    m.helper = (self.helper_cgroup)(id);
+                }
                 m.helper == Some(parent.cgroup_id)
                     && (m.helper == Some(p.cgroup_id) || m.b == Some(p.cgroup_id))
             })
@@ -1392,6 +1402,7 @@ mod tests {
         // environment.
         p.env_auto = Some(|_| Some(b"PATH=/usr/bin\0".to_vec()));
         p.table.host_pidns = |_| true;
+        p.helper_cgroup = |_| None;
         (p, Dir(d))
     }
 
@@ -1628,6 +1639,36 @@ mod tests {
             assert!(unscored(&p, 71), "{cg}: {:?}", p.store().list());
             assert_eq!(p.criu_unscored, 3);
         }
+    }
+
+    #[test]
+    fn the_helpers_criu_check_before_the_dump_is_armed_is_not_scored() {
+        // The helper's checks run `criu check` before it names the dump's
+        // criu: the migration is under way, its cgroup ids not yet read.
+        // criu probes memfds and attaches to a child of its own: 65.
+        let (mut p, _d) = box_pipeline("box-criu-check");
+        p.migrations
+            .lock()
+            .unwrap()
+            .insert("m1".into(), BoxCgroups::default());
+        p.helper_cgroup = |id| (id == "m1").then_some(HELPER);
+        criu_restore(&mut p, 71, CRIU, HELPER, rpm("criu"));
+        assert!(unscored(&p, 71), "{:?}", p.store().list());
+        assert_eq!(p.migrations.lock().unwrap()["m1"].helper, Some(HELPER));
+        // criu's fork is scored as ever.
+        p.handle(&fork(71, 90));
+        restore_signals(&mut p, 90);
+        assert_eq!(score_of(&p, 90), 65.0);
+
+        // A unit whose id can't be read proves nothing.
+        let (mut p, _d) = box_pipeline("box-criu-check-unread");
+        p.migrations
+            .lock()
+            .unwrap()
+            .insert("m1".into(), BoxCgroups::default());
+        p.helper_cgroup = |_| None;
+        criu_restore(&mut p, 71, CRIU, HELPER, rpm("criu"));
+        assert_eq!(score_of(&p, 71), 65.0);
     }
 
     #[test]

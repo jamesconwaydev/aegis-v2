@@ -108,6 +108,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verifies criu for this though no allowlist names it. Root that puts
   itself in one of those two cgroups and runs criu still gets through;
   root can do worse already.
+- The helper's own `criu check`, which runs before the dump, was still
+  scored. It runs before aegisd has read the helper unit's cgroup id,
+  so the rule above couldn't match it yet. On a host where criu probes
+  the kernel afresh (its memfds and an attach to a child of its own),
+  that came to 65 and aegisd tried to throttle criu mid-migration. aegisd
+  now reads the helper unit's id the moment it needs it. The same
+  conditions apply, and criu's forks are still scored.
+- A tree started as a systemd service was never boxed: "the tree's
+  resident size could not be read", and it stayed quarantined in the
+  v0.3 way. A process aegisd had counted in the tree could be gone by
+  the time the box was planned, and then its size couldn't be read, so
+  the whole tree was refused. A process that
+  has gone is now left out of the box and its job. One that is still
+  there and can't be read still keeps the tree out, and the reason
+  names its pid.
 - After a `systemctl daemon-reload`, aegisd could no longer kill or
   release a tree it had quarantined: both failed with "Access denied"
   and the scope stayed frozen. The reload gives the scope a unit file
