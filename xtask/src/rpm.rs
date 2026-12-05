@@ -109,9 +109,13 @@ const ENTER_BY_DYNTRANSITION: &[(&str, &str)] = &[
 fn check(engine: &str, arch: Arch) -> Result<()> {
     let version = env!("CARGO_PKG_VERSION");
     let dir = root().join("dist/check");
-    let base = dir.join(BASELINE);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&base)?;
+    // The container made dist/ as its own root, which a Linux host user
+    // can't write in; the baseline's sources go under target/ and the
+    // container copies them over. What it extracts keeps the RPM's modes,
+    // so it opens dist/check up for the host to read.
+    let base = root().join("target/rpm-check").join(BASELINE);
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).with_context(|| format!("{}", base.display()))?;
     for f in ["aegis.te", "aegis.fc", "aegis.if"] {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -131,7 +135,8 @@ fn check(engine: &str, arch: Arch) -> Result<()> {
     // with it: the baseline module in, aegisd_t's rules out, then the
     // shipped module over it, and the same again.
     let script = format!(
-        "set -eu; c=dist/check; mkdir -p $c/x \
+        "set -eu; c=dist/check; rm -rf $c && mkdir -p $c/x \
+         && cp -r target/rpm-check/{BASELINE} $c/ \
          && main=$(ls dist/rpm/aegis-v2-{version}-*.{arch}.rpm) \
          && sel=$(ls dist/rpm/aegis-v2-selinux-{version}-*.noarch.rpm) \
          && rpm -qp --dump $main > $c/dump \
@@ -151,7 +156,8 @@ fn check(engine: &str, arch: Arch) -> Result<()> {
          && sesearch -A -t aegis_box_t -c process -p transition $p > $c/transition.rules \
          && sesearch -A -t aegis_box_t -c process -p dyntransition $p > $c/dyntransition.rules \
          && sesearch -A -s aegisd_t -t aegis_box_unit_file_t -c service $p > $c/unit.rules \
-         && sesearch -T -D aegis_box_t $p > $c/enter.rules"
+         && sesearch -T -D aegis_box_t $p > $c/enter.rules \
+         && chmod -R a+rX $c"
     );
     in_container(engine, arch, &script)?;
     let read =
