@@ -96,7 +96,9 @@ brings its own bundle, or pins a certificate, still fails.
    original, and only then lets the copy run. The incident says
    `boxed`.
 5. After `auto_expire_seconds` (an hour by default) the box is frozen.
-   Nothing in it is killed.
+   Nothing in it is killed. If every process in it exits before then,
+   aegisd sees the empty box at its next 10-second tick, records a
+   `box_close` "gone" and tears the box down. The image stays.
 
 The two copies never run at once. The original stays frozen until its copy
 is checked and contained, and the copy stays stopped until the original
@@ -142,6 +144,11 @@ What comes across, inside the box:
 
 Its TCP connections come back closed.
 
+Aegis's own directories don't come across. `/etc/aegis-v2`,
+`/var/lib/aegis-v2` and `/var/lib/aegis-honeypot` are empty inside
+the box, so a root tree can't read your telemetry tokens, other
+incidents or the honeypot's CA key.
+
 ### What doesn't
 
 A tree the box can't take stays at the floor of step 2: held, frozen
@@ -166,19 +173,22 @@ boxed:
 - **A terminal session led from outside the tree.** A command started
   from an interactive shell, or from a script running on a terminal,
   has that terminal as its controlling terminal, and the session's
-  leader is the shell, which isn't in the tree. criu can't restore
-  that session. This one isn't caught by the check: criu dumps the
-  tree and the restore fails, with `tty: No task found with sid` in the
-  failed `box_restore`, and the tree stays at the floor. A payload that
-  detaches itself (`setsid`, a double fork) has no controlling terminal
-  and is boxed.
+  leader is the shell, which isn't in the tree. criu restores a
+  terminal only through its session's leader, so the check refuses
+  such a tree, naming the process, the terminal and the session. A
+  payload that detaches itself (`setsid`, a double fork) has no
+  controlling terminal and is boxed.
 - **A process running from a memfd.** An executable with no file
   behind it.
 - **io_uring and SysV shared memory.**
 - **A device the box doesn't have.** The box has `null`, `zero`,
   `full`, `random`, `urandom`, `tty`, `ptmx` and its own ptys.
 - **A file on a filesystem the box doesn't mount.** cgroupfs, bpffs,
-  tracefs, debugfs, securityfs, configfs and efivarfs. Or a file on a
+  tracefs, debugfs, securityfs, configfs and efivarfs. Or one on
+  procfs, sysfs, devtmpfs, devpts, mqueue or selinuxfs mounted
+  anywhere but its usual place, such as a chroot's `/proc` or an rbind
+  of `/proc`, or on any mount under one of those three hidden directories: the
+  box leaves those out, and the check names the mount. Or a file on a
   writable mount the box can't overlay. It overlays XFS, ext4, btrfs,
   tmpfs and NFSv4 directories; a writable mount of anything else, or a
   single file bound read-write, is left out of the box, which is fine
@@ -201,7 +211,7 @@ boxed:
   the image and 1 GiB to spare.
 
 The helper checks all of that from `/proc` before anything is dumped,
-except the terminal session, which only the restore finds out.
+so criu never touches a tree it can't take.
 
 aegisd turns a few more away before it starts the helper at all:
 `[box] max_incidents` boxes running already, a process in the tree it
@@ -264,8 +274,9 @@ Some of what the tree sees is different, and a careful one can tell:
 - PID 1 is `aegis-box init`, not systemd, and the rest of the host's
   processes are gone from `ps`.
 - `/proc/self/cgroup` reads `0::/`, `/proc/1/exe` is a memfd,
-  `/var/lib/aegis-v2` is an empty directory, and a dozen `/proc` and
-  `/sys` paths a container runtime masks are masked here too.
+  `/etc/aegis-v2`, `/var/lib/aegis-v2` and `/var/lib/aegis-honeypot`
+  are empty directories, and a dozen `/proc` and `/sys` paths a
+  container runtime masks are masked here too.
 - `/proc/self/mountinfo` shows overlays, and the network interface and
   its addresses aren't the host's.
 - A process with a `SIGCONT` handler sees one, once, when the box opens.

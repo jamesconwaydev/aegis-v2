@@ -415,9 +415,12 @@ What the error tends to say:
 - `runs from a memfd`, `has an io_uring`, `is being traced`, `has SysV
   shared memory mapped`, `runs in a container`: classes the box can't
   take; [the box](box.md#what-doesnt) lists them all.
-- `tty: No task found with sid` at `box_restore`: the tree's controlling
-  terminal belongs to a shell outside it. A command started from an
-  interactive shell can't be boxed; one that detached itself can.
+- `has ... as its controlling terminal, in session ..., which is led
+  from outside the tree`: a command started from an interactive shell
+  without `setsid`. It can't be boxed; one that detached itself can.
+- `the tree uses "...", a mount the box leaves out`: a kernel
+  filesystem mounted away from its usual place, or a mount under one of
+  the paths the box hides.
 - `there isn't room for the image, the dump and 1 GiB to spare`: free
   space on `/var/lib/aegis-v2`.
 - `criu: No such file or directory`: criu is gone. `dnf install criu`.
@@ -434,14 +437,13 @@ kill works.
 
 Its `box_close` says why. `memory bound` means the tree grew to a
 quarter past its `memory.high`. That bound is set once, at quarantine,
-from the tree's resident size then: half as much again, at least
-128 MiB more, and at most `[box] max_memory_mb`. So raising
-`max_memory_mb` only helps a tree whose bound was cut short by it,
-which `job.json`'s `memory_high_mb` shows: if it equals
-`max_memory_mb`, the ceiling capped it. A small tree that grew a lot
-after it was caught gets the same bound whatever the ceiling. `filesystem mode changed`
-or `audit mode` means a reload. Nothing in a frozen box was killed;
-`diff` still works.
+from the tree's resident size then: half as much again, at least 128 MiB
+more, and at most `[box] max_memory_mb`. So raising `max_memory_mb` only
+helps a tree whose bound was cut short by it, which `job.json`'s
+`memory_high_mb` shows: if it equals `max_memory_mb`, the ceiling capped
+it. A small tree that grew a lot after it was caught gets the same bound
+whatever the ceiling. `filesystem mode changed` or `audit mode` means a
+reload. Nothing in a frozen box was killed; `diff` still works.
 
 ### Merge or discard says the image is still mounted
 

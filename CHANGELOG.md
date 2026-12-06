@@ -51,15 +51,19 @@ change them.
   restoring it in the box. It has to be the packaged criu, verified by
   rpm or a pin, with nothing preloaded or attached, started by the
   helper in that migration's own unit or box scope. The scope is
-  matched by the kernel's cgroup id, not by name.
+  matched by the kernel's cgroup id, not by name. While the dump is
+  armed, a member's own `memfd_create` goes unscored too, since that is
+  criu's parasite at work inside it; nothing else the tree does is let
+  off.
 - criu's forks, the copies among them, are scored as usual, and so is
   any other criu. Root that puts itself in one of those cgroups and
   runs criu gets through; root can do worse already.
 - What runs in a box belongs to its incident. aegisd knows each box by
   its `-b` scope's cgroup, so a copy that scans or drops a payload is
-  scored and lands on the incident's timeline under its own pid. It's
-  recorded and nothing more: the box already contains it, so it is
-  never given a scope of its own.
+  scored and lands on the incident's timeline under its own pid, after
+  a line that reads `aegis-box (<pid>) joined`. It's recorded and
+  nothing more: the box already contains it, so it is never given a
+  scope of its own.
 - A box now ends without killing anything: at the end of
   `auto_expire_seconds`, at its `memory.high` plus a quarter, or at the
   next tick after a reload to `filesystem = "refuse"` or audit mode,
@@ -71,7 +75,8 @@ change them.
   what is still alive, and never lets one run again. A box that was
   running when the host went down gets a `box_close` with `detail`
   "host rebooted" at aegisd's next start; its image survives the
-  reboot.
+  reboot. A box whose processes have all exited is closed at the next
+  tick with a `box_close` "gone" and torn down, its image kept.
 - In honeypot mode, a box now reaches the honeypot. Two new units, off
   until you enable them, give it the way: `aegis-honeypot-netns.service`
   makes the `aegis-hp` network namespace, and
@@ -136,8 +141,17 @@ change them.
   be restored. The tree stays quarantined as in v0.3. So does a tree
   with its own mount namespace (a sandboxed service, which most
   packaged ones are), a container, a tree running from a memfd, one
-  holding an io_uring, and the rest of the classes
+  holding an io_uring, one whose controlling terminal belongs to a
+  shell outside it (started without `setsid`), naming the process, the
+  terminal and the session, and the rest of the classes
   [the box](docs/box.md#what-doesnt) lists.
+- The box hides Aegis's own config and state from the tree:
+  `/etc/aegis-v2`, `/var/lib/aegis-v2` and `/var/lib/aegis-honeypot`
+  are empty directories inside it. A kernel filesystem mounted away
+  from its usual place (a chroot's `/proc`, an rbind of `/proc`) is
+  left out of the box, as is any mount under a hidden path; a tree with
+  a file, a mapping or its working directory on one is refused before
+  the dump, naming the mount.
 - `aegis_box_t`, the box helper's unconfined domain, is never an
   exclusion: like `unconfined_t`, it's ignored in
   `excluded_selinux_domains`, and listing it prints a warning. Any
@@ -192,8 +206,9 @@ change them.
   SELinux domain, and containers aren't boxed. They stay frozen, as in
   v0.2.
 - A command started from an interactive shell, with that shell's
-  terminal as its controlling terminal, fails at restore and stays
-  frozen. One that detached itself from its terminal is boxed.
+  terminal as its controlling terminal, isn't boxed: the helper refuses
+  it before the dump and it stays frozen. One that detached itself from
+  its terminal is boxed.
 - A boxed process's core dump goes to the host's systemd-coredump, and
   a boxed process can write to a host FIFO on a mount it had read-only.
 - A box has no hard memory limit: past `memory.high` it's slowed, then

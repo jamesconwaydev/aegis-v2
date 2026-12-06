@@ -21,9 +21,9 @@ run Rocky Linux 10 with Aegis installed and running in audit mode (see
 It takes about 15 seconds. `PACE=0` drops the pauses between steps. The
 script reads like a shell script because it is one, so read it first.
 To watch enforce mode do it for real, see
-[in enforce mode](#in-enforce-mode); to watch the caught tree call
-home, [in honeypot mode](#in-honeypot-mode); and to watch it write
-where the host never sees it, [in a box](#in-a-box). The GIF above is that last
+[in enforce mode](#in-enforce-mode); to watch the caught tree call home,
+[in honeypot mode](#in-honeypot-mode); and to watch it write where the
+host never sees it, [in a box](#in-a-box). The GIF above is that last
 one.
 
 ## What it does
@@ -154,9 +154,9 @@ merge would make and makes none, and deletes the box with
 `aegisctl incidents discard`.
 
 In this mode the payload starts in a session of its own, as a payload
-that detaches from its terminal does. A tree whose terminal session is
-led by a shell outside it, such as this script, can't be restored in a
-box; [the box](../../docs/box.md#what-doesnt) says why.
+that detaches from its terminal does. The helper refuses a tree whose
+terminal session is led by a shell outside it, such as this script;
+[the box](../../docs/box.md#what-doesnt) says why.
 
 ## A captured run
 

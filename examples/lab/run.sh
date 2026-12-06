@@ -166,7 +166,7 @@ mkfifo "$WORK/wait"
 # incident, so aegisd holds it with the rest: honeypot mode observes
 # only a tree it holds all of.
 # In box mode it starts a session of its own, as a payload that
-# daemonizes does: criu can't restore a tree whose terminal session is
+# daemonizes does: the helper refuses a tree whose terminal session is
 # led by a process outside it, such as this script.
 LAUNCH=()
 [ "$FILESYSTEM" = refuse ] || LAUNCH=(setsid)
