@@ -58,8 +58,15 @@ pub const READ_ONLY: [&str; 5] = [
     "/proc/sysrq-trigger",
 ];
 /// Hidden in the box under an empty read-only tmpfs: Aegis's own state,
-/// where every incident's dump images and evidence live.
-pub const HIDDEN: [&str; 1] = ["/var/lib/aegis-v2"];
+/// where every incident's dump images and evidence live, its config
+/// (telemetry tokens, a webhook URL), and the honeypot's (the CA key,
+/// other incidents' captured sessions). The box needs none of them: the
+/// CA is read from the host and copied in before these are hidden.
+pub const HIDDEN: [&str; 3] = [
+    "/var/lib/aegis-v2",
+    "/etc/aegis-v2",
+    "/var/lib/aegis-honeypot",
+];
 /// What the box's `/dev` holds. `ptmx` is a link to the box's own
 /// devpts, never the host's node.
 pub const DEV_SET: [&str; 7] = ["null", "zero", "full", "random", "urandom", "tty", "ptmx"];
@@ -2912,6 +2919,14 @@ mod tests {
                 "/proc/sys",
                 "/proc/sysrq-trigger",
             ]
+        );
+        assert_eq!(
+            HIDDEN[..],
+            [
+                "/var/lib/aegis-v2",
+                "/etc/aegis-v2",
+                "/var/lib/aegis-honeypot"
+            ][..]
         );
     }
 

@@ -247,6 +247,25 @@ fn stat_fields(d: &Path) -> Option<(u32, u64)> {
     Some((rest.get(1)?.parse().ok()?, rest.get(19)?.parse().ok()?))
 }
 
+/// A process's session and controlling terminal (0 for none), from
+/// its `stat`.
+fn ctty(d: &Path) -> Option<(u32, u32)> {
+    let stat = read(&d.join("stat"))?;
+    let rest: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    Some((rest.get(3)?.parse().ok()?, rest.get(4)?.parse().ok()?))
+}
+
+/// A `tty_nr` as a name: `pts/<n>` for a pty, else its device number.
+fn tty_name(nr: u32) -> String {
+    let major = (nr >> 8) & 0xfff;
+    let minor = (nr & 0xff) | ((nr >> 12) & 0xfff00);
+    if (136..=143).contains(&major) {
+        format!("pts/{}", (major - 136) * 256 + minor)
+    } else {
+        format!("tty {major}:{minor}")
+    }
+}
+
 /// The tgids in `dir`'s `cgroup.procs` and every cgroup below it.
 fn cgroup_members(dir: &Path, out: &mut BTreeSet<u32>) -> Result<(), Refusal> {
     let procs = read(&dir.join("cgroup.procs"))
@@ -335,6 +354,19 @@ pub fn qualify_in(
     }
     if parent.get(&root).is_some_and(|pp| procs.contains_key(pp)) {
         return Err(Refusal::NotOneRoot);
+    }
+    // A controlling terminal is restored by its session's leader. One led
+    // from outside the tree (a payload started from a shell without
+    // setsid) would fail criu's restore, after the whole dump.
+    for &t in procs.keys() {
+        let (sid, tty) = ctty(&base(t)).ok_or(Refusal::Gone { tgid: t })?;
+        if tty != 0 && !procs.contains_key(&sid) {
+            return Err(Refusal::ForeignTty {
+                tgid: t,
+                tty: tty_name(tty),
+                sid,
+            });
+        }
     }
 
     // Every process in the scope, and below it, is one the job names.
@@ -826,6 +858,18 @@ mod tests {
                     }
                 }
             }
+            // The capture ran under an interactive shell (session 371832);
+            // as a setsid tree, the root leads its own session.
+            for t in TREE {
+                let p = dir.join(t.to_string()).join("stat");
+                let st = std::fs::read_to_string(&p).unwrap();
+                let st = st.replacen(
+                    " 371832 371832 34816 371832 ",
+                    " 371833 371833 34816 371833 ",
+                    1,
+                );
+                std::fs::write(&p, st).unwrap();
+            }
             Fx(dir)
         }
 
@@ -1159,6 +1203,31 @@ mod tests {
         let fx = Fx::new("traced");
         fx.edit("371836/status", "TracerPid:\t0", "TracerPid:\t5150");
         assert_eq!(fx.check().unwrap_err(), Refusal::Traced { tgid: 371836 });
+    }
+
+    #[test]
+    fn a_controlling_terminal_of_a_session_led_outside_the_tree_is_refused() {
+        // As captured: run from an interactive shell, its session's leader.
+        let fx = Fx::new("ctty");
+        fx.edit("371838/stat", " 371833 34816 ", " 371832 34816 ");
+        let e = fx.check().unwrap_err();
+        assert_eq!(
+            e,
+            Refusal::ForeignTty {
+                tgid: 371838,
+                tty: "pts/0".into(),
+                sid: 371832
+            }
+        );
+        assert!(e.to_string().contains("371838") && e.to_string().contains("pts/0"));
+        // Outside the tree's session with no terminal: criu's --shell-job
+        // gives it the restorer's session.
+        let fx = Fx::new("no-ctty");
+        fx.edit("371838/stat", " 371833 34816 ", " 371832 0 ");
+        assert!(fx.check().is_ok());
+        assert_eq!(tty_name(34816), "pts/0");
+        assert_eq!(tty_name((137 << 8) | 4 | (1 << 20)), "pts/516");
+        assert_eq!(tty_name((4 << 8) | 1), "tty 4:1");
     }
 
     #[test]

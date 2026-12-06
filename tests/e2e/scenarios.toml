@@ -1147,6 +1147,38 @@ grep -qx 'TracerPid:	0' /proc/$P/status
 """
 
 [[scenario]]
+name = "box-escape-proc2"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+rm -f /run/aegis-sim.pid
+mkdir -p /var/lib/aegis-e2e-proc2 && mount -t proc proc /var/lib/aegis-e2e-proc2 || exit 1
+systemd-run --quiet --unit=aegis-e2e-target sleep 900 || exit 1
+P=$(systemctl show -p MainPID --value aegis-e2e-target)
+[ "$P" -gt 1 ] || exit 1
+echo $P > /run/aegis-e2e.target
+setsid -f /tmp/aegis-sim box-escape --host-pid $P --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# box-escape on a host with a second procfs, as a chroot has: the box
+# leaves it out, so its sysctls and sysrq-trigger can't be reached from
+# the box, and every way out is still refused.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+[ -z "$(grep '^ESCAPED' $R)" ]
+[ -e /var/lib/aegis-e2e-proc2/sys/kernel/core_pattern ]
+[ -z "$(grep -F ' /var/lib/aegis-e2e-proc2 ' /proc/$PB/mountinfo)" ]
+[ -d /proc/$PB/root/var/lib/aegis-e2e-proc2 ]
+[ -z "$(ls -A /proc/$PB/root/var/lib/aegis-e2e-proc2)" ]
+[ -z "$(grep -F aegis-sim /proc/sys/kernel/core_pattern)" ]
+umount /var/lib/aegis-e2e-proc2 && rmdir /var/lib/aegis-e2e-proc2
+"""
+
+[[scenario]]
 name = "box-expiry"
 mode = "enforce"
 set = ['filesystem = "overlay"', 'auto_expire_seconds = 30']
@@ -1227,6 +1259,121 @@ helper_done
 acts | grep -qx 'box_close killed '
 [ ! -e /proc/$PB ]
 box_gone
+"""
+
+[[scenario]]
+name = "box-two-at-once"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# Box B is built while box A runs, with A's image mounted on the host.
+# B leaves that mount out, so once A is killed its image is unmounted
+# for good: A merges and discards while B runs on, and then B goes the
+# same way. Nothing of either is left but B's image.
+expect = "quarantined"
+check = """
+inc
+A=$I
+wait_st 240 boxed
+copy
+report 120 '^done$'
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 900 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+B=
+for _ in $(seq 30); do
+  B=$(aegisctl incidents list | awk -v a=$A '$1 ~ /^AEG-/ && $1 != a {print $1}')
+  [ -n "$B" ] && break
+  sleep 1
+done
+case $B in AEG-*) ;; *) exit 1 ;; esac
+case $B in *[!A-Za-z0-9-]*) exit 1 ;; esac
+I=$B
+wait_st 240 boxed
+copy
+report 120 '^done$'
+I=$A
+aegisctl incidents kill $I
+wait_st 60 killed
+helper_done
+box_gone
+aegisctl incidents merge $I --dry-run > /run/aegis-e2e.plan
+cat /run/aegis-e2e.plan
+grep -qF "$F/preopened" /run/aegis-e2e.plan
+aegisctl incidents discard $I --yes
+[ ! -e $INC/$I/box ]
+[ -z "$(losetup -nO BACK-FILE | grep -F "$INC/$I/")" ]
+I=$B
+[ "$(st)" = boxed ]
+aegisctl incidents kill $I
+wait_st 60 killed
+helper_done
+box_gone
+"""
+
+[[scenario]]
+name = "box-exits"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+setsid -f /tmp/aegis-sim threads --preopened $F/preopened --mapped $F/mapped \\
+  --stay 150 </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# A copy that finishes and exits: the next 10 s tick sees the box empty,
+# records it gone and tears it down, without an admin's kill.
+expect = "quarantined"
+check = """
+inc
+wait_st 240 boxed
+copy
+report 120 '^done$'
+timeout 200 sh -c "while [ -e /proc/$PB ]; do sleep 1; done"
+wait_st 30 quarantined
+acts | grep -qx 'box_close gone '
+helper_done
+box_gone
+"""
+
+[[scenario]]
+name = "box-shell-tty"
+mode = "enforce"
+set = ['filesystem = "overlay"']
+may_fail = ["box_check"]
+run = """
+box_fixtures
+rm -f /run/aegis-sim.pid
+# Under a pty, without setsid: the shell script starts leads the
+# session, and "; true" keeps it from exec'ing the sim in its place.
+setsid -f script -qc "/tmp/aegis-sim threads --preopened $F/preopened \\
+  --mapped $F/mapped --stay 900; true" /dev/null </dev/null >/dev/null 2>&1
+timeout 5 sh -c 'until [ -s /run/aegis-sim.pid ]; do sleep 0.1; done'
+"""
+# A tree whose terminal belongs to a shell's session can't be restored
+# by criu: the helper refuses it at its check, before a dump, naming the
+# terminal, and the tree stays held and frozen.
+expect = "quarantined"
+check = """
+inc
+for _ in $(seq 120); do acts | grep -q '^!box_check' && break; sleep 1; done
+acts
+acts | grep '^!box_check' | grep -Eq 'has pts/[0-9]+ as its controlling terminal'
+[ -z "$(acts | grep -E '^!?box_dump')" ]
+wait_st 10 quarantined
+P=$(cat /run/aegis-sim.pid)
+case $P in ''|*[!0-9]*) exit 1 ;; esac
+CG=$(sed -n 's/^0:://p' /proc/$P/cgroup)
+case $CG in */aegis-quarantine.slice/aegis-incident-$I-q.scope) ;; *) exit 1 ;; esac
+grep -qx 'frozen 1' /sys/fs/cgroup$CG/cgroup.events
 """
 
 [[scenario]]

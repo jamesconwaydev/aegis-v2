@@ -115,9 +115,49 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to follow a redirect, and any reply other than 2xx counts as a failed
   export and shows up as `http status 302` (or whichever code) in the
   log and the failure count.
+- A procfs, sysfs or other kernel filesystem mounted anywhere but its
+  usual place (a chroot's `/srv/jail/proc`, an rbind of `/proc`) came
+  into the box as a fresh, writable instance with none of the read-only
+  or masked paths a box's `/proc` and `/sys` get. A root tree in the box
+  could write `core_pattern` there and run a command as root on the
+  host. The box now leaves such a mount out, and a tree that has a file,
+  a mapping or its working directory on one is refused before the dump,
+  naming the mount. The same refusal ends a single procfs file bound
+  elsewhere, which used to fail every build on that host.
+- A boxed root tree could read `/etc/aegis-v2` (an OTLP token, a webhook
+  URL) and `/var/lib/aegis-honeypot` (the CA key, other incidents'
+  captured sessions). Both are now hidden in the box, as
+  `/var/lib/aegis-v2` already was.
 
 ### Fixed
 
+- While criu dumped a tree into its box, the memfd its parasite makes
+  inside each process was scored as the tree's own, raising the
+  incident's score by up to 20 for each member. aegisd now leaves a
+  member's `memfd_create` unscored while that incident's dump is armed,
+  and only then; everything else the tree does still scores.
+- `aegisctl incidents timeline` printed "pid null" for the line where a
+  box's first process joins the incident. It now names it, as
+  `aegis-box (<pid>) joined`.
+- A tree run from an interactive shell without `setsid` was dumped
+  whole, then failed criu's restore with "No task found with sid": its
+  controlling terminal belongs to the shell's session, and criu restores
+  a terminal only through its session's leader. The helper's first
+  check now refuses such a tree, naming the process, the terminal and
+  the session, so it stays quarantined as in v0.3 and criu never
+  touches it.
+- A box whose processes all exited was never noticed. The incident
+  stayed `boxed`, holding one of `[box] max_incidents` slots and its
+  honeypot address until you killed it, and at the end of its window
+  aegisd logged a failed freeze every 10 seconds. aegisd now sees the
+  empty box at the next tick, records a `box_close` "gone", and tears
+  the box down; its image stays.
+- A box built while another box was running kept that box's image
+  mounted, under an overlay of its own, until it ended. The first box
+  couldn't be merged meanwhile ("not unmounted cleanly"), `diff` could
+  miss its newest changes, and after `discard` its loop device and
+  blocks stayed allocated. A box now leaves out every mount under a path
+  it hides, Aegis's own state among them.
 - `aegis-honeypot-netns.service` failed to start on a stock Rocky 10
   host, so a box couldn't reach the honeypot at all: `ip netns exec` and
   `ip -n` mount a fresh sysfs over `/sys`, which SELinux refuses there.

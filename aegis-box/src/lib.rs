@@ -122,6 +122,11 @@ pub enum Refusal {
     Traced {
         tgid: u32,
     },
+    ForeignTty {
+        tgid: u32,
+        tty: String,
+        sid: u32,
+    },
     IoUring {
         tgid: u32,
     },
@@ -162,6 +167,9 @@ pub enum Refusal {
         minor: u32,
     },
     MountNotMigrated {
+        mount_point: String,
+    },
+    MountLeftOut {
         mount_point: String,
     },
     Unreadable {
@@ -213,6 +221,11 @@ impl fmt::Display for Refusal {
                  tree, since it sets each task's label before its credentials"
             ),
             Self::Traced { tgid } => write!(f, "process {tgid} is being traced"),
+            Self::ForeignTty { tgid, tty, sid } => write!(
+                f,
+                "process {tgid} has {tty} as its controlling terminal, in session {sid}, \
+                 which is led from outside the tree: criu can't restore that terminal"
+            ),
             Self::IoUring { tgid } => write!(f, "process {tgid} has an io_uring"),
             Self::MemfdExe { tgid } => write!(
                 f,
@@ -262,6 +275,10 @@ impl fmt::Display for Refusal {
             Self::MountNotMigrated { mount_point } => write!(
                 f,
                 "the tree uses {mount_point:?}, a writable mount the box can't overlay"
+            ),
+            Self::MountLeftOut { mount_point } => write!(
+                f,
+                "the tree uses {mount_point:?}, a mount the box leaves out"
             ),
             Self::Unreadable { what } => write!(f, "couldn't read {what}"),
         }
