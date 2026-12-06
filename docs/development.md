@@ -169,8 +169,8 @@ cargo xtask rpm --arch x86_64
 ```
 
 That's a release build, then rpmbuild, both in the container. You get
-two RPMs in `dist/rpm/`: `aegis-v2-0.3.0-1.el10.x86_64.rpm` and the
-noarch `aegis-v2-selinux-0.3.0-1.el10.noarch.rpm`. The spec is
+two RPMs in `dist/rpm/`: `aegis-v2-0.4.0-1.el10.x86_64.rpm` and the
+noarch `aegis-v2-selinux-0.4.0-1.el10.noarch.rpm`. The spec is
 `packaging/aegis-v2.spec`, and the units, the honeypot's sysusers and
 tmpfiles entries and the `freeze-quarantine` script sit beside it in
 `packaging/`. The policy module lives in `selinux/`, with the

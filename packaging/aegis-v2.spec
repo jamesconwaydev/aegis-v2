@@ -233,6 +233,17 @@ systemctl try-restart aegisd.service aegis-honeypot.service 2>/dev/null || :
 %{_datadir}/selinux/packages/%{selinuxtype}/aegis_honeypot_ports.cil
 
 %changelog
+* Sat Dec 05 2026 James Conway <148910373+jamesconwaydev@users.noreply.github.com> - 0.4.0-1
+- Add the box: with filesystem = "overlay", a quarantined tree is
+  moved with CRIU into an overlay box that has no network, or only the
+  honeypot.
+- Add aegisctl incidents diff, merge and discard for what the box
+  changed.
+- Ship the aegis-box helper, its units and the aegis_box_t SELinux
+  domain.
+- Give aegisd CAP_KILL, and SIGKILL on every domain, to finish a
+  cutover.
+
 * Wed Dec 02 2026 James Conway <148910373+jamesconwaydev@users.noreply.github.com> - 0.3.0-1
 - Add honeypot mode: an observed quarantine answered by aegis-honeypot
   on loopback, with sessions filed into the incident.

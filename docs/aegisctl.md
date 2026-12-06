@@ -48,7 +48,7 @@ aegisctl status
 Shows the daemon's version, mode and health counters, then its probes.
 
 ```text
-version                                0.3.0
+version                                0.4.0
 mode                                   enforce
 uptime                                 2h 14m
 events                                 1843920
