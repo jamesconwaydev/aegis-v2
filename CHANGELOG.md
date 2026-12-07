@@ -4,6 +4,15 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `aegisctl incidents timeline` no longer says "no such incident" for
+  an incident that `incidents show` finds but that has no
+  `timeline.jsonl`, as when appending its first line failed. It prints
+  `No timeline records.` instead (#42).
+
 ## [0.4.0] - 2026-12-05
 
 A v0.3 quarantine refused every file write, so a payload that wrote
@@ -675,6 +684,7 @@ the host is stopped, moved or rewritten yet; that starts in v0.2.0.
 
 The [threat model](docs/threat-model.md) has the full list.
 
+[Unreleased]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/jamesconwaydev/aegis-v2/compare/v0.2.2...v0.2.3

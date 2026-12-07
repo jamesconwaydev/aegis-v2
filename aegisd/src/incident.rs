@@ -695,13 +695,21 @@ impl IncidentStore {
         g.incidents.len()
     }
 
-    /// The incident's timeline, one value per line; None if it has none.
+    /// The incident's timeline, one value per line; None if there is no
+    /// such incident. An incident without a `timeline.jsonl` (its first
+    /// append failed, or the file was removed) has an empty one.
     /// A line that doesn't parse is skipped.
     pub fn timeline(&self, id: &IncidentId) -> Option<Vec<serde_json::Value>> {
         if !valid_id(&id.0) {
             return None;
         }
-        let raw = fs::read(self.dir.join(&id.0).join("timeline.jsonl")).ok()?;
+        let raw = match fs::read(self.dir.join(&id.0).join("timeline.jsonl")) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return self.get(id).map(|_| Vec::new());
+            }
+            Err(_) => return None,
+        };
         Some(
             raw.split(|&b| b == b'\n')
                 .filter_map(|l| serde_json::from_slice(l).ok())
@@ -1159,6 +1167,24 @@ mod tests {
         let kinds: Vec<_> = on_disk.actions.iter().map(|a| a.kind.as_str()).collect();
         assert_eq!(kinds, ["hold", "freeze"]);
         assert_eq!(st.get(&id).unwrap().actions.len(), 2);
+    }
+
+    #[test]
+    fn timeline_of_an_incident_without_the_file_is_empty() {
+        let dir = tmp("tl-missing");
+        let st = IncidentStore::open_at(&dir, Some("boot".into()), 0).unwrap();
+        let id = quarantine_incident(&st);
+        fs::remove_file(dir.join(&id.0).join("timeline.jsonl")).unwrap();
+        assert_eq!(st.timeline(&id), Some(vec![]));
+        // Older than 30 days, so only on disk: the same.
+        let later = now_ns() / 1_000_000_000 + 31 * 86400;
+        let st = IncidentStore::open_at(&dir, Some("boot".into()), later).unwrap();
+        assert!(st.list().is_empty());
+        assert_eq!(st.timeline(&id), Some(vec![]));
+        // No incident is still no timeline.
+        let none = IncidentId("AEG-20261019-093000-0123456789abcdef".into());
+        assert_eq!(st.timeline(&none), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
